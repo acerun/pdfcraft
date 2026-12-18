@@ -264,6 +264,8 @@ impl PdfCraftApp {
             text_copies: queue(&host, &wake, "pdfcraft-copy-text"),
             text_copies_inline: cfg!(target_arch = "wasm32"),
             reveal_jobs: queue(&host, &wake, "pdfcraft-reveal"),
+            #[cfg(not(target_arch = "wasm32"))]
+            review_jobs: queue(&host, &wake, "pdfcraft-review"),
             ocr_runs: queue(&host, &wake, "pdfcraft-ocr"),
             ocr_batches: queue(&host, &wake, "pdfcraft-ocr-files"),
             verify_jobs: queue(&host, &wake, "pdfcraft-ocr-verify"),
@@ -927,6 +929,8 @@ impl PdfCraftApp {
         self.poll_optimize();
         self.poll_scan_clean();
         self.poll_action();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_shared_review_jobs(ctx);
         // The OCR Verify screen's runs and re-reads may have finished while no frame was drawn.
         let verify = self.verify_jobs.counts();
         if verify.queued + verify.running + verify.finished > 0 {

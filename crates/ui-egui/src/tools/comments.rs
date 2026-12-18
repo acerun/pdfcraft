@@ -368,6 +368,10 @@ pub fn color32(c: Rgb) -> Color32 {
 pub struct CommentPrefs {
     /// `/T` of new comments (Acrobat: Preferences ▸ Identity, default the login name).
     pub author: String,
+    /// Email address for shared reviews (maps to `{email}.xml` and `Name (email)` authoring).
+    pub email: String,
+    /// Automatically check for new comments when opening a shared-review PDF.
+    pub auto_check_shared_review: bool,
     styles: Vec<(CommentTool, Style)>,
     /// The font size of new text boxes and callouts (Make Properties Default).
     font_sizes: Vec<(CommentTool, f64)>,
@@ -383,6 +387,8 @@ impl Default for CommentPrefs {
     fn default() -> Self {
         Self {
             author: login_name(),
+            email: String::new(),
+            auto_check_shared_review: true,
             styles: ALL.iter().map(|t| (*t, Style::default_for(&t.sample()))).collect(),
             font_sizes: ALL.iter().filter_map(|t| t.default_font_size().map(|s| (*t, s))).collect(),
             pinned: false,
@@ -393,6 +399,29 @@ impl Default for CommentPrefs {
 }
 
 impl CommentPrefs {
+    /// Reviewer identity for shared-review sync when a valid email address is configured.
+    ///
+    /// Uses `author` as the display name, falling back to the email's local part when `author` is empty.
+    pub fn review_identity(&self) -> Option<pdfcraft_engine::shared_review::ReviewerIdentity> {
+        let email = self.email.trim();
+        let (local, _) = email.split_once('@')?;
+        let display = if self.author.trim().is_empty() { local } else { self.author.trim() };
+        let identity = pdfcraft_engine::shared_review::ReviewerIdentity::new(display, email);
+        identity.validate().ok()?;
+        Some(identity)
+    }
+
+    /// Author `/T` string for new comments on `doc`: formats `Name (email)` for shared-review PDFs
+    /// when an email is configured, otherwise keeps `self.author`.
+    pub fn author_for(&self, doc: Option<&pdfcraft_engine::Document>) -> String {
+        let email = self.email.trim();
+        if !email.is_empty() && doc.is_some_and(|d| d.shared_review().is_some()) {
+            pdfcraft_engine::shared_review::format_review_author(&self.author, email)
+        } else {
+            self.author.clone()
+        }
+    }
+
     pub fn style(&self, tool: CommentTool) -> Style {
         self.styles.iter().find(|(t, _)| *t == tool).map(|(_, s)| s.clone()).unwrap_or_default()
     }

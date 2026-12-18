@@ -87,6 +87,10 @@ pub struct Document {
     pub edit_notices: Vec<EditNotice>,
     /// Which parts of pictures with transparency show, for picking them ([`Document::image_shows_at`]).
     pub(crate) alpha: crate::image_alpha::AlphaCache,
+    /// Shared-review metadata discovered from embedded `Collab.registerReview` script, if any.
+    pub(crate) shared_review: Option<crate::shared_review::SharedReviewMetadata>,
+    /// Tracking state for shared-review pull/publish sync.
+    pub(crate) shared_review_sync: crate::shared_review::SyncTracker,
 }
 
 /// Something the last successful edit did that the user should hear about, never left silent

@@ -108,6 +108,8 @@ mod persist;
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod script_dialog;
+mod shared_review;
+pub use shared_review::{ReviewBusy, SharedReviewViewState};
 mod state;
 mod tools;
 mod workflows;
@@ -591,6 +593,9 @@ pub struct PdfCraftApp {
     pub(crate) text_copies_inline: bool,
     /// Reveal-in-file-manager calls, which can block on a slow mount; their failures are shown by `drain_reveals`.
     pub(crate) reveal_jobs: Queue<std::path::PathBuf, Result<(), String>>,
+    /// Shared-review check and publish folder I/O running off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) review_jobs: Queue<DocId, shared_review::ReviewJobResult>,
     pub unlock_prompt: Option<UnlockPrompt>,
     /// Standard, full screen with the menu bar, or full screen.
     pub screen_mode: craft::ui::shell::ScreenMode,

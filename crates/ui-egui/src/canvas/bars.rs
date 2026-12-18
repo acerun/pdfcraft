@@ -71,6 +71,19 @@ pub(super) enum Notice {
     DismissFormReminder,
     /// Lock the placed signatures into the page (#2149).
     LockSignatures,
+    /// Check the shared review folder for new comments.
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewCheck,
+    /// Publish local comments to the shared review folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewPublish {
+        force_delete: bool,
+    },
+    /// Choose a local or mounted shared review folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    ReviewChooseFolder,
+    /// Open Preferences ▸ Comment to configure the email for shared reviews.
+    ReviewSetEmail,
 }
 
 /// One page notice bar with the icon `icon`.
@@ -90,6 +103,11 @@ pub(super) struct NoticeFlags {
     pub repaired: bool,
     /// Offer to lock a signature just placed into the page; false for a digitally signed document.
     pub lock_offer: bool,
+    /// Whether the user has configured a valid email address for shared reviews.
+    pub review_has_email: bool,
+    /// Unpublished local comment changes for the current reviewer (desktop only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub review_pending: pdfcraft_engine::shared_review::PendingChanges,
 }
 
 /// The notices above the pages, one after another: a file changed on disk first, then what a historical
@@ -104,7 +122,15 @@ pub(super) fn notices(
     signed: Option<(&'static str, Tone, &str, String, String)>,
     ui: &mut egui::Ui,
 ) -> Option<Notice> {
-    let NoticeFlags { show_form_field_reminder, secured, repaired, lock_offer } = flags;
+    let NoticeFlags {
+        show_form_field_reminder,
+        secured,
+        repaired,
+        lock_offer,
+        review_has_email,
+        #[cfg(not(target_arch = "wasm32"))]
+        review_pending,
+    } = flags;
     // Full screen shows the page and nothing else (#1459), so the notice bar above the pages waits
     // until it is left; filling the screen, a bar would push the page past its bottom (#576).
     if view.presenting() {
@@ -159,6 +185,14 @@ pub(super) fn notices(
     // missing image isn't mistaken for the page's real appearance.
     if view.reports.warned_pages().iter().any(|(page, _)| !view.warn_notice_dismissed.contains(page)) {
         warned_pages_bar(view, ui);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(action) = shared_review_bar(view, doc, review_has_email, review_pending, ui) {
+        return Some(action);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(action) = shared_review_bar(view, doc, review_has_email, ui) {
+        return Some(action);
     }
     // A signature just placed with Fill & Sign is a comment others can move (#2149): offer to
     // lock it into the page now. `lock_offer` is false for a digitally signed document.
@@ -376,4 +410,121 @@ fn warned_pages_bar(view: &mut DocView, ui: &mut egui::Ui) {
     if bar(Tone::Warn, IconId::new("triangle-alert"), text).dismiss().show(ui).dismissed {
         view.warn_notice_dismissed.extend(warned.iter().map(|(page, _)| *page));
     }
+}
+
+/// The Shared Review bar shown above shared-review PDFs until dismissed.
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_review_bar(
+    view: &mut DocView,
+    doc: &pdfcraft_engine::Document,
+    has_email: bool,
+    pending: pdfcraft_engine::shared_review::PendingChanges,
+    ui: &mut egui::Ui,
+) -> Option<Notice> {
+    let meta = doc.shared_review()?;
+    if view.shared_review.bar_dismissed {
+        return None;
+    }
+    let state = &view.shared_review;
+    let needs_folder = crate::shared_review::effective_folder(meta, state).is_none();
+    let text = shared_review_bar_text(state, doc.shared_review_sync(), pending, has_email, needs_folder);
+    let tone = if state.blocked_deletes > 0 || state.last_error.is_some() { Tone::Warn } else { Tone::Info };
+    let mut notice = bar(tone, IconId::new("messages-square"), text).dismiss();
+    let mut results = Vec::new();
+    if needs_folder || state.last_error.is_some() {
+        notice = notice.action(NoticeAction::new(tl!("Choose folder…").to_string()));
+        results.push(Notice::ReviewChooseFolder);
+    }
+    if !has_email {
+        notice = notice.action(NoticeAction::new(tl!("Set email…").to_string()));
+        results.push(Notice::ReviewSetEmail);
+    }
+    if state.blocked_deletes > 0 {
+        notice = notice.action(NoticeAction::new(tl!("Publish anyway").to_string()).default_action());
+        results.push(Notice::ReviewPublish { force_delete: true });
+    }
+    notice = notice.action(NoticeAction::new(tl!("Check for new comments").to_string()));
+    results.push(Notice::ReviewCheck);
+    let mut publish = NoticeAction::new(tl!("Publish comments").to_string());
+    if pending.total() > 0 && state.blocked_deletes == 0 && has_email {
+        publish = publish.default_action();
+    }
+    notice = notice.action(publish);
+    results.push(Notice::ReviewPublish { force_delete: false });
+    let out = notice.show(ui);
+    if out.dismissed {
+        view.shared_review.bar_dismissed = true;
+    }
+    out.action.and_then(|idx| results.into_iter().nth(idx))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_review_bar_text(
+    state: &crate::SharedReviewViewState,
+    tracker: &pdfcraft_engine::shared_review::SyncTracker,
+    pending: pdfcraft_engine::shared_review::PendingChanges,
+    has_email: bool,
+    needs_folder: bool,
+) -> String {
+    let lang = crate::i18n::current();
+    match state.busy {
+        Some(crate::ReviewBusy::Checking) => return tl!("Shared review: checking for new comments…").to_string(),
+        Some(crate::ReviewBusy::Publishing) => return tl!("Shared review: publishing comments…").to_string(),
+        None => {}
+    }
+    if state.blocked_deletes > 0 {
+        return crate::i18n::trn(
+            lang,
+            state.blocked_deletes as u64,
+            "Shared review: {n} deleted comment has replies from other reviewers and was kept on the server.",
+            "Shared review: {n} deleted comments have replies from other reviewers and were kept on the server.",
+        );
+    }
+    if let Some(error) = state.last_error.as_deref() {
+        return crate::i18n::fmt(tl!("Shared review: {error}"), &[("error", error)]);
+    }
+    if needs_folder {
+        return tl!("Shared review: choose the shared review folder to check for and publish comments.").to_string();
+    }
+    if !has_email {
+        return match state.last_status.as_deref() {
+            Some(status) => crate::i18n::fmt(tl!("Shared review: {status} Set your email to publish comments."), &[("status", status)]),
+            None => tl!("Shared review: set your email to publish your comments.").to_string(),
+        };
+    }
+    if pending.total() > 0 {
+        let count = crate::i18n::trn(lang, pending.total() as u64, "{n} unpublished change", "{n} unpublished changes");
+        return match state.last_status.as_deref() {
+            Some(status) => crate::i18n::fmt(tl!("Shared review: {count} ({status})."), &[("count", &count), ("status", status)]),
+            None => crate::i18n::fmt(tl!("Shared review: {count} ready to publish."), &[("count", &count)]),
+        };
+    }
+    if let Some(status) = state.last_status.as_deref() {
+        return crate::i18n::fmt(tl!("Shared review: {status}"), &[("status", status)]);
+    }
+    if tracker.synced_once {
+        tl!("Shared review: comments are up to date.").to_string()
+    } else {
+        tl!("Shared review: check for new comments or publish yours.").to_string()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn shared_review_bar(view: &mut DocView, doc: &pdfcraft_engine::Document, has_email: bool, ui: &mut egui::Ui) -> Option<Notice> {
+    doc.shared_review()?;
+    if view.shared_review.bar_dismissed {
+        return None;
+    }
+    let text = tl!("Shared review: syncing with a shared review folder is available in the desktop app.").to_string();
+    let mut notice = bar(Tone::Info, IconId::new("messages-square"), text).dismiss();
+    let mut results = Vec::new();
+    if !has_email {
+        notice = notice.action(NoticeAction::new(tl!("Set email…").to_string()));
+        results.push(Notice::ReviewSetEmail);
+    }
+    let out = notice.show(ui);
+    if out.dismissed {
+        view.shared_review.bar_dismissed = true;
+    }
+    out.action.and_then(|idx| results.into_iter().nth(idx))
 }

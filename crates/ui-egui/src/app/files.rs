@@ -513,6 +513,8 @@ impl PdfCraftApp {
             // The field highlight a form asks for isn't about the current document: now.
             self.script_highlight(id, on);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.maybe_auto_check_shared_review(ctx, id);
         Ok(id)
     }
 

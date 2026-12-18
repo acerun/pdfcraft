@@ -358,12 +358,13 @@ impl PdfCraftApp {
     fn add_attachment_comment(&mut self, ctx: &egui::Context, page: usize, at: [f64; 2], file: String, data: Vec<u8>) {
         let tool = crate::comments::CommentTool::Attach;
         let shape = pdfcraft_engine::Shape::Attachment { at, icon: pdfcraft_engine::AttachIcon::PushPin, file, data };
+        let author = self.comment_prefs.author_for(self.active_ids().and_then(|(_, id)| self.session.get(id)));
         let edit = Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
             page,
             shape,
             style: self.comment_prefs.style(tool),
             contents: String::new(),
-            author: self.comment_prefs.author.clone(),
+            author,
         });
         // A one-shot tool: back to Select unless pinned (apply_edit acts on this).
         if let Some((i, _)) = self.active_ids() {

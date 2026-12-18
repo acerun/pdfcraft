@@ -438,6 +438,14 @@ impl PdfCraftApp {
                 };
             }
             ("author", _) => self.comment_prefs.author = value.to_string(),
+            ("email", _) => self.comment_prefs.email = value.trim().chars().take(crate::MAX_AUTHOR_CHARS).collect(),
+            ("auto-check-shared-review", _) => {
+                self.comment_prefs.auto_check_shared_review = match value {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    _ => return Err("auto-check-shared-review must be true or false".into()),
+                };
+            }
             ("folder-collapsed", _) => self.set_folder_collapsed(value)?,
             ("comment-tool-pinned", _) => {
                 self.comment_prefs.pinned = match value {

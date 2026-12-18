@@ -384,6 +384,12 @@ impl Session {
             };
             e.cos.note_repair(line);
         }
+        let shared_review = editor.as_ref().and_then(|e| crate::shared_review::discover_review(&e.cos));
+        let shared_review_sync = if shared_review.is_some() {
+            editor.as_ref().map(|e| crate::shared_review::SyncTracker::from_document(&e.cos)).unwrap_or_default()
+        } else {
+            Default::default()
+        };
         Document {
             id: DocId(0),
             name,
@@ -421,6 +427,8 @@ impl Session {
             xfa_warnings: Vec::new(),
             edit_notices: Vec::new(),
             alpha: Default::default(),
+            shared_review,
+            shared_review_sync,
         }
     }
 }

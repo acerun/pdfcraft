@@ -986,6 +986,10 @@ impl Automation {
             "comment_delete" => self.comment_delete(&a)?,
             "comments_copy" => self.comments_copy(&a)?,
             "comments_paste" => self.comments_paste(&a)?,
+            "shared_review_info" => self.shared_review_info(&a)?,
+            "shared_review_sync" => self.shared_review_sync(&a)?,
+            "shared_review_comments" => self.shared_review_comments(&a)?,
+            "shared_review_publish" => self.shared_review_publish(&a)?,
             other => return Err(ToolError::UnknownTool(other.into())),
         };
         Ok(vec![Content::Json(out)])

@@ -123,7 +123,7 @@ fn read_own_keys(node: &craft_xml::El, ns: &[(String, String)], d: &mut Dict) {
 /// (`leaderLength`, `leaderExtend`, `leader-offset`, `caption`, `caption-style`,
 /// `caption-offset-h`/`-v`), caret (`symbol`) and redaction (`overlay-text`,
 /// `overlay-text-repeat`, `justification`) attributes.
-fn format_attrs(doc: &Document, d: &Dict, sub: &[u8], attrs: &mut String) {
+pub(crate) fn format_attrs(doc: &Document, d: &Dict, sub: &[u8], attrs: &mut String) {
     let num = |k: &[u8]| d.get(k).and_then(|o| doc.resolve(o).as_f64()).filter(|v| v.is_finite());
     let name = |k: &[u8]| d.get(k).and_then(|o| doc.resolve(o).as_name().map(<[u8]>::to_vec));
     // The border: /BS, or (without one) the older /Border array [h v width dashes].
@@ -243,7 +243,7 @@ fn read_format(node: &craft_xml::El, d: &mut Dict) {
 /// (`/IRT`, ISO 32000-2 §12.5.6.2; a Replace Text pair is such a group), a name new to the
 /// document for this export, so the link survives the round trip. Made-up names are never written
 /// into the PDF.
-fn annotation_names(doc: &Document, pages: &[pdfcraft_model::Page], only: Option<&HashSet<(usize, usize)>>) -> HashMap<ObjRef, String> {
+pub(crate) fn annotation_names(doc: &Document, pages: &[pdfcraft_model::Page], only: Option<&HashSet<(usize, usize)>>) -> HashMap<ObjRef, String> {
     let mut names: HashMap<ObjRef, String> = HashMap::new();
     let mut unnamed: Vec<(usize, usize, ObjRef)> = Vec::new();
     let mut targets: HashSet<ObjRef> = HashSet::new();
@@ -878,7 +878,7 @@ pub(crate) fn apply_values(doc: &mut Document, values: &[(String, Vec<String>)],
 }
 
 /// A new annotation dictionary from an XFDF element.
-fn annot_from_xml(node: &craft_xml::El, ns: &[(String, String)], subtype: &str, page_ref: ObjRef) -> Option<Dict> {
+pub(crate) fn annot_from_xml(node: &craft_xml::El, ns: &[(String, String)], subtype: &str, page_ref: ObjRef) -> Option<Dict> {
     let mut d = Dict::new();
     d.set(b"Type".to_vec(), Object::name("Annot"));
     d.set(b"Subtype".to_vec(), Object::name(subtype));
@@ -901,7 +901,7 @@ fn annot_from_xml(node: &craft_xml::El, ns: &[(String, String)], subtype: &str, 
             d.set(key.to_vec(), PdfString::text(v));
         }
     }
-    if let Some(v) = node.attr("replyType") {
+    if let Some(v) = node.attr("replyType").or_else(|| node.attr("reftype")) {
         d.set(b"RT".to_vec(), Object::name(if v.eq_ignore_ascii_case("group") { "Group" } else { "R" }));
     }
     if let Some(v) = node.attr("icon") {

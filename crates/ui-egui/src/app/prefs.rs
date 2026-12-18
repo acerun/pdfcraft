@@ -217,6 +217,8 @@ impl PdfCraftApp {
             date_format: Some(self.session.date_format().to_string()),
             date_language: self.session.date_language().map(str::to_string),
             author: Some(self.comment_prefs.author.clone()),
+            email: Some(self.comment_prefs.email.clone()),
+            auto_check_shared_review: Some(self.comment_prefs.auto_check_shared_review),
             hide_empty_highlight_hover: Some(self.comment_prefs.hide_empty_highlight_hover),
             comment_tool_pinned: Some(self.comment_prefs.pinned),
         };
@@ -587,6 +589,12 @@ impl PdfCraftApp {
         // untrusted, so the name is trimmed and cut to a sane length.
         if let Some(author) = v.author.as_deref() {
             self.comment_prefs.author = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+        }
+        if let Some(email) = v.email.as_deref() {
+            self.comment_prefs.email = email.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+        }
+        if let Some(auto_check) = v.auto_check_shared_review {
+            self.comment_prefs.auto_check_shared_review = auto_check;
         }
         if let Some(hide) = v.hide_empty_highlight_hover {
             self.comment_prefs.hide_empty_highlight_hover = hide;

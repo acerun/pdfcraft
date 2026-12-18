@@ -23,6 +23,7 @@ use pdfcraft_forms::{FieldKind, FieldValue};
 mod appearance;
 mod common;
 mod fdf;
+pub mod shared_review;
 mod xfdf;
 
 #[cfg(test)]

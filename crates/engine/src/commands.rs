@@ -66,6 +66,8 @@ pub enum Needs {
     /// A document is open in two-page view. The engine has no views, so it checks the
     /// document and the frontend checks the view.
     TwoPageView,
+    /// The open document carries embedded shared-review metadata (`Collab.registerReview`).
+    SharedReview,
 }
 
 /// A keyboard shortcut. `command` is ⌘ on macOS and Ctrl elsewhere.
@@ -353,6 +355,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("comment.export", "Export all comments to data file…", None, None, HasCommentsCopying, "file-output"),
     c("comment.hide_all", "Hide all comments", None, None, Document, "eye_off"),
     c("comment.summarize", "Summarize comments", None, None, HasComments, "file-text"),
+    c("comment.review_check", "Check for new comments", None, None, SharedReview, "rotate_cw"),
+    c("comment.review_publish", "Publish comments", None, None, SharedReview, "cloud-upload"),
     c("form.import_data", "Import form data…", None, None, ImportFields, "file-input"),
     c("form.export_data", "Export form data…", None, None, HasFieldsCopying, "file-output"),
     c("standards.pdfa", "PDF/A…", None, None, Document, "file-check"),
@@ -525,6 +529,7 @@ pub fn is_enabled(spec: &CommandSpec, session: &Session, active: Option<DocId>) 
         Unlock => doc.is_some_and(|d| d.can_unlock()),
         Undo => doc.is_some_and(|d| d.can_undo().is_some()),
         Redo => doc.is_some_and(|d| d.can_redo().is_some()),
+        SharedReview => doc.is_some_and(|d| d.shared_review().is_some()),
     }
 }
 

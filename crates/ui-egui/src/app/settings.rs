@@ -128,6 +128,8 @@ pub struct View {
     pub date_format: Option<String>,
     pub date_language: Option<String>,
     pub author: Option<String>,
+    pub email: Option<String>,
+    pub auto_check_shared_review: Option<bool>,
     pub hide_empty_highlight_hover: Option<bool>,
     pub comment_tool_pinned: Option<bool>,
 }
@@ -717,6 +719,8 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
             date_format: r.string("date_format"),
             date_language: r.string("date_language"),
             author: r.string("author"),
+            email: r.string("email"),
+            auto_check_shared_review: r.bool("auto_check_shared_review"),
             hide_empty_highlight_hover: r.bool("hide_empty_highlight_hover"),
             comment_tool_pinned: r.bool("comment_tool_pinned"),
         }

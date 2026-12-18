@@ -158,6 +158,7 @@ fn message(a: &Annotation, deletable: bool) -> craft::review::CommentMessage {
 /// the group's.
 fn threads(doc: &pdfcraft_engine::Document, prefs: &CommentPrefs) -> (Vec<CommentThread>, ThreadMap) {
     let info = &doc.info;
+    let author = prefs.author_for(Some(doc));
     let tops = pdfcraft_render::thread_tops(&info.annotations);
     let states = ReviewStates::new(&info.annotations);
     let mut replies: HashMap<(usize, usize), Vec<&Annotation>> = HashMap::new();
@@ -191,7 +192,7 @@ fn threads(doc: &pdfcraft_engine::Document, prefs: &CommentPrefs) -> (Vec<Commen
             messages,
             statuses: reviewer_statuses(&states, a),
             reply_statuses: replies.iter().flat_map(|r| reviewer_statuses(&states, r)).collect(),
-            marked: states.marked_by(a, &prefs.author),
+            marked: states.marked_by(a, &author),
             locked: a.locked,
             resolved: false,
         });
@@ -324,6 +325,7 @@ pub(crate) fn show(
         view.session.comments.member = None;
     }
     let mut applied = Vec::new();
+    let author = prefs.author_for(Some(doc));
     for e in output.edits {
         match e {
             CommentEdit::Add { text, .. } => {
@@ -335,13 +337,13 @@ pub(crate) fn show(
                         shape: Shape::Note { at: [at[0] as f64, at[1] as f64], icon: NoteIcon::Comment },
                         style: prefs.style(CommentTool::Note),
                         contents: text.trim().to_string(),
-                        author: prefs.author.clone(),
+                        author: author.clone(),
                     }));
                 }
             }
             CommentEdit::Reply { thread, text, .. } => {
                 if let Some((page, index)) = map.key(thread, 0) {
-                    applied.push(Edit::ReplyToAnnotation { page, index, text: text.trim().to_string(), author: prefs.author.clone() });
+                    applied.push(Edit::ReplyToAnnotation { page, index, text: text.trim().to_string(), author: author.clone() });
                 }
             }
             CommentEdit::Edit { thread, index, text, .. } => {
@@ -366,12 +368,12 @@ pub(crate) fn show(
             }
             CommentEdit::SetStatus { thread, status, .. } => {
                 if let Some((page, index)) = map.key(thread, 0) {
-                    applied.push(Edit::SetAnnotationStatus { page, index, state: review_state(status), author: prefs.author.clone() });
+                    applied.push(Edit::SetAnnotationStatus { page, index, state: review_state(status), author: author.clone() });
                 }
             }
             CommentEdit::Mark { thread, marked, .. } => {
                 if let Some((page, index)) = map.key(thread, 0) {
-                    applied.push(Edit::MarkAnnotation { page, index, marked, author: prefs.author.clone() });
+                    applied.push(Edit::MarkAnnotation { page, index, marked, author: author.clone() });
                 }
             }
             CommentEdit::Select(ids) => {
@@ -403,7 +405,7 @@ pub(crate) fn show(
             CardRow::OpenAttachment => view.session.comments.attachment_request = Some((key.0, key.1, true)),
             CardRow::ToggleCheck => {
                 let marked = list.iter().find(|t| t.id == id).is_some_and(|t| t.marked);
-                applied.push(Edit::MarkAnnotation { page: key.0, index: key.1, marked: !marked, author: prefs.author.clone() });
+                applied.push(Edit::MarkAnnotation { page: key.0, index: key.1, marked: !marked, author: author.clone() });
             }
             CardRow::CopyText => {
                 let text = annotation_at(info, key).and_then(|a| a.contents.clone()).unwrap_or_default();
@@ -461,15 +463,20 @@ pub(crate) fn header(
     comments_filter_menu(ui, &filter, &list, state);
     let more = IconButton::new(IconSpec::svg(IconId::new("more"))).size(ControlSize::Sm).label(tl!("More options").to_string()).show(ui);
     let hide_all = if doc.comments_hidden() { tl!("Show all comments") } else { tl!("Hide all comments") };
-    let rows = [
+    let mut rows = vec![
         Entry::new("comment.hide_all", hide_all.to_string()).enabled(enabled("comment.hide_all")),
         Entry::new("comment.summarize", tl!("Create PDF comment summary…").to_string()).enabled(enabled("comment.summarize")),
         Entry::new("comment.export", tl!("Export all to data file…").to_string()).enabled(enabled("comment.export")),
         Entry::new("comment.import", tl!("Import comments…").to_string()).enabled(enabled("comment.import")),
-        // Into the pages, for good once saved: apart from the list's other commands.
-        Entry::separator(),
-        Entry::new("comment.flatten", tl!("Flatten comments").to_string()).enabled(enabled("comment.flatten")),
     ];
+    if doc.shared_review().is_some() {
+        rows.push(Entry::separator());
+        rows.push(Entry::new("comment.review_check", tl!("Check for new comments").to_string()).enabled(enabled("comment.review_check")));
+        rows.push(Entry::new("comment.review_publish", tl!("Publish comments").to_string()).enabled(enabled("comment.review_publish")));
+    }
+    // Into the pages, for good once saved: apart from the list's other commands.
+    rows.push(Entry::separator());
+    rows.push(Entry::new("comment.flatten", tl!("Flatten comments").to_string()).enabled(enabled("comment.flatten")));
     comments_more_menu(ui, &more, &list, state, &rows)
 }
 

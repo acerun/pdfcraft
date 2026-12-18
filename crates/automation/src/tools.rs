@@ -1016,7 +1016,8 @@ pub fn tools() -> Vec<ToolDef> {
         .with(schema(
             json!({
                 "doc": doc(),
-                "page": { "type": "integer", "minimum": 1 },
+                "page": { "type": "integer", "minimum": 1, "description": "1-based physical page number (required unless page_label is given)." },
+                "page_label": { "type": "string", "description": "Target page by its displayed page label instead of 1-based page number. When several pages share the label, `find` disambiguates if given." },
                 "type": { "type": "string", "enum": ["note", "highlight", "underline", "strikeout", "squiggly", "replace", "rectangle", "oval", "line", "arrow", "ink", "freehand_highlight", "textbox", "stamp", "polygon", "cloud", "polyline", "callout", "caret", "attachment"] },
                 "path": { "type": "string", "description": "attachment: the file to attach." },
                 "points": { "type": "array", "items": point(), "minItems": 2 },
@@ -1028,6 +1029,9 @@ pub fn tools() -> Vec<ToolDef> {
                 "from": point(),
                 "to": point(),
                 "find": { "type": "string", "description": "Text on the page to mark up (case-insensitive)." },
+                "context_before": { "type": "string", "description": "With `find`: text appearing before the intended match on the page, used to disambiguate repeated matches." },
+                "context_after": { "type": "string", "description": "With `find`: text appearing after the intended match on the page, used to disambiguate repeated matches." },
+                "occurrence": { "type": "integer", "minimum": 1, "description": "With `find`: 1-based occurrence to mark when the text appears more than once on the page." },
                 "all": { "type": "boolean", "description": "Mark every match of `find` on the page, not just the first." },
                 "quads": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 8, "maxItems": 8 } },
                 "stamp": { "type": "string" },
@@ -1045,7 +1049,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "ortho": { "type": "boolean", "description": "line/arrow/polygon/cloud/polyline: hold each end or corner level or plumb with the one before, whichever is nearer (Shift while drawing)." },
                 "font_size": { "type": "number", "exclusiveMinimum": 0 },
             }),
-            &["doc", "page", "type"],
+            &["doc", "type"],
         )),
         t("comment_reply", "Reply to a comment", "Add a reply to a comment's thread. Undoable.").with(schema(
             comment_ref(json!({ "text": { "type": "string", "minLength": 1 }, "author": { "type": "string" } })),
@@ -1929,6 +1933,46 @@ pub fn tools() -> Vec<ToolDef> {
             .ro().with(schema(json!({"doc":doc()}), &[])),
         t("render_preview", "Render a preview", "Render a PNG bounded by max_side (default 1024), without changing or saving the document. Page defaults to 1; doc may be omitted when exactly one document is open. Render warnings follow the image as page_render gives them.")
             .ro().with(schema(json!({"doc":doc(),"page":{"type":"integer","minimum":1},"max_side":{"type":"integer","minimum":1,"maximum":4096}}), &[])),
+        t("shared_review_info", "Inspect shared review metadata", "Inspect a document's embedded shared-review metadata, server folder accessibility, reviewer XML files, page label ranges, and current session sync state. Pass folder to inspect an explicit shared review folder instead of the one stored in the PDF. Returns mode \"local\" when the PDF has no embedded shared-review metadata.")
+            .ro()
+            .with(schema(json!({
+                "doc": doc(),
+                "folder": { "type": "string", "description": "Optional shared review folder path overriding the folder stored in the PDF." }
+            }), &[])),
+        t("shared_review_sync", "Check for new shared review comments", "Pull comments from all reviewer XML files in the shared review folder and merge additions, edits, replies, review states, and remote deletions into the open document without marking a clean document dirty. Pass email so your own reviewer XML is tracked separately for publishing. Pass folder to override the PDF's stored shared review folder.")
+            .cmd("comment.review_check")
+            .with(schema(json!({
+                "doc": doc(),
+                "folder": { "type": "string", "description": "Optional shared review folder path overriding the folder stored in the PDF." },
+                "email": { "type": "string", "description": "Current reviewer's email address, used to identify your own reviewer XML file." }
+            }), &[])),
+        t("shared_review_comments", "List shared review comments", "Read and group threaded comments, replies, and review status history from reviewer XML files in the shared review folder. Filter by physical page, page_label, author, query, or mine (requires email). With include_anchored_text: true, extracts the page text covered by each comment's coordinates from the open document.")
+            .ro()
+            .with(schema(json!({
+                "doc": doc(),
+                "folder": { "type": "string", "description": "Optional shared review folder path overriding the folder stored in the PDF." },
+                "email": { "type": "string", "description": "Current reviewer's email address, used to tag is_mine and required for mine: true." },
+                "page": { "type": "integer", "minimum": 1, "description": "Filter to comments on this 1-based physical page." },
+                "page_label": { "type": "string", "description": "Filter to comments on pages with this page label (requires an open document)." },
+                "author": { "type": "string", "description": "Case-insensitive substring filter on the thread author." },
+                "query": { "type": "string", "description": "Case-insensitive substring filter across comment text, subject, replies, and anchored text." },
+                "mine": { "type": "boolean", "description": "Return only threads from your own reviewer XML file (requires email)." },
+                "include_anchored_text": { "type": "boolean", "description": "Extract the PDF page text covered by each comment's coordinates (default false; requires an open document)." }
+            }), &[])),
+        t("shared_review_publish", "Publish shared review comments", "Publish your local comment additions, edits, replies, review states, and deletions to your own per-reviewer XML file in the shared review folder using an atomic Read-Modify-Write update that preserves existing channel metadata and never modifies other reviewers' files. Deletions of comments with other reviewers' replies are blocked unless force_delete is true. Use dry_run: true to preview changes without writing, and backup_dir to save a copy of your previous XML file before overwriting.")
+            .destructive()
+            .cmd("comment.review_publish")
+            .with(schema(json!({
+                "doc": doc(),
+                "author": { "type": "string", "minLength": 1, "description": "Reviewer display name." },
+                "email": { "type": "string", "minLength": 3, "description": "Reviewer email address; determines the single XML file written." },
+                "corporation": { "type": "string", "description": "Optional organization name recorded when creating a new reviewer XML file." },
+                "title": { "type": "string", "description": "Optional job title recorded when creating a new reviewer XML file." },
+                "folder": { "type": "string", "description": "Optional shared review folder path overriding the folder stored in the PDF." },
+                "dry_run": { "type": "boolean", "description": "Compute and validate the publish plan without writing any files (default false)." },
+                "force_delete": { "type": "boolean", "description": "Allow deleting comments even when other reviewers have replied to them (default false)." },
+                "backup_dir": { "type": "string", "description": "A file path to a folder where the previous reviewer XML is backed up before overwriting." }
+            }), &["author", "email"])),
     ]
 }
 

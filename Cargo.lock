@@ -7016,6 +7016,7 @@ name = "pdfcraft-xfdf"
 version = "0.23.1"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "craft-csv",
  "craft-xfdf",
  "craft-xml",

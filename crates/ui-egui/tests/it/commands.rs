@@ -114,8 +114,43 @@ const PICKERS: &[&str] = &[
     "measure.export",
 ];
 
+fn shared_review_fixture(source_uri: &str) -> Vec<u8> {
+    use pdfcraft_cos::{Dict, Object, PdfString};
+    let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(fixture(3))).unwrap();
+    let root = doc.root().unwrap();
+    let js = format!(
+        r#"Collab.registerReview({{
+            id: (new String("rev-cmd-1")),
+            initiator: (new String("lead@example.com")),
+            source: (new String("{source_uri}")),
+            driver: (new String("urn://ns.adobe.com/Collaboration/SharedReview/SMB")),
+            versionInfo: (new Number(26))
+        }});"#
+    );
+    let mut action = Dict::new();
+    action.set(b"S".to_vec(), Object::name("JavaScript"));
+    action.set(b"JS".to_vec(), PdfString::text(&js));
+    let action_ref = doc.add(action);
+    let mut js_tree = Dict::new();
+    js_tree.set(b"Names".to_vec(), Object::Array(vec![Object::String(PdfString::text("Collab")), Object::Ref(action_ref)]));
+    let js_tree_ref = doc.add(js_tree);
+    let mut names = Dict::new();
+    names.set(b"JavaScript".to_vec(), Object::Ref(js_tree_ref));
+    let names_ref = doc.add(names);
+    doc.update_dict(root, |d| d.set(b"Names".to_vec(), Object::Ref(names_ref))).unwrap();
+    pdfcraft_cos::write_full(&doc, &Default::default()).unwrap()
+}
+
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    if raw.starts_with('/') { format!("file://{raw}") } else { format!("file:///{raw}") }
+}
+
 #[test]
 fn every_registered_command_is_implemented() {
+    let review_dir = std::env::temp_dir().join(format!("pdfcraft-it-cmd-review-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&review_dir);
+    let review_uri = path_to_file_uri(&review_dir);
     for spec in COMMANDS {
         // Page-text Copy needs a loaded view and egui context, covered by text_select.
         if PICKERS.contains(&spec.id) || spec.id == "edit.copy" {
@@ -141,6 +176,10 @@ fn every_registered_command_is_implemented() {
             })
             .unwrap();
             app.open_bytes(&egui::Context::default(), "restricted.pdf", None, pdfcraft_cos::write_full(&doc, &Default::default()).unwrap()).unwrap();
+        } else if matches!(spec.id, "comment.review_check" | "comment.review_publish") {
+            app.set_option(&egui::Context::default(), "auto-check-shared-review", "false").unwrap();
+            app.set_option(&egui::Context::default(), "email", "reviewer@example.com").unwrap();
+            app.open_bytes(&egui::Context::default(), "review.pdf", None, shared_review_fixture(&review_uri)).unwrap();
         } else {
             app.open_bytes(&egui::Context::default(), "doc.pdf", None, fixture(3)).unwrap();
         }
@@ -237,6 +276,7 @@ fn every_registered_command_is_implemented() {
         }
         assert!(app.execute(&egui::Context::default(), spec.id), "{} is registered but not implemented (or wrongly disabled)", spec.id);
     }
+    let _ = std::fs::remove_dir_all(&review_dir);
 }
 
 /// A disabled command says why. The first two have a chord, which is pressed as a user would; the

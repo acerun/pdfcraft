@@ -305,6 +305,8 @@ pub struct DocView {
     /// The "Signature added … Lock now" notice was dismissed; placing another signature shows it
     /// again (#2149).
     pub(crate) lock_offer_dismissed: bool,
+    /// Shared-review sync status, folder override, and notice bar state for this tab.
+    pub shared_review: crate::SharedReviewViewState,
 }
 
 /// What the page body works on: the pages placed this pass, the text selection, and the state of every tool,
@@ -706,6 +708,7 @@ impl DocView {
             redactions_downloaded: 0,
             redactions_delivered_lineage: Arc::new(Vec::new()),
             lock_offer_dismissed: false,
+            shared_review: Default::default(),
         }
     }
 
@@ -773,6 +776,7 @@ impl DocView {
         fresh.viewport = self.viewport;
         fresh.group = self.group;
         fresh.pinned = self.pinned;
+        fresh.shared_review = self.shared_review.clone();
         // Same view key (`pane`): the page view's remembered state and the grid's press id are still this view's.
         fresh.pane = self.pane.clone();
         *self = fresh;
@@ -806,6 +810,7 @@ impl DocView {
         v.notice_dismissed = self.notice_dismissed;
         v.scripts_off_noted = self.scripts_off_noted;
         v.full_screen_fill = self.full_screen_fill;
+        v.shared_review = self.shared_review.clone();
         v
     }
 
@@ -859,6 +864,25 @@ fn apply_notice(app: &mut PdfCraftApp, ctx: &egui::Context, index: usize, notice
                 view.pending_action = Some(ViewAction::LockSignatures);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Notice::ReviewCheck) => {
+            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
+                app.start_shared_review_check(ctx, doc_id);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Notice::ReviewPublish { force_delete }) => {
+            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
+                app.start_shared_review_publish(ctx, doc_id, force_delete);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Notice::ReviewChooseFolder) => {
+            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
+                app.choose_shared_review_folder(doc_id);
+            }
+        }
+        Some(Notice::ReviewSetEmail) => app.open_preferences_at("comment"),
         None => {}
     }
 }
@@ -1797,6 +1821,13 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         && app.placed_signatures.contains(&doc_id)
         && doc.info.annotations.iter().any(|a| a.fill_sign)
         && !doc.is_signed();
+    let review_has_email = app.comment_prefs.review_identity().is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let review_pending = if doc.shared_review().is_some() {
+        app.comment_prefs.review_identity().map(|id| doc.shared_review_pending(&id)).unwrap_or_default()
+    } else {
+        pdfcraft_engine::shared_review::PendingChanges::default()
+    };
     let view = &mut app.views[index];
     // Opened without the owner password and something is restricted. The notice says so unless
     // the user turned it off (#4035): the restrictions themselves, and Document Properties ▸
@@ -1809,7 +1840,15 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     let notice = notices(
         view,
         doc,
-        bars::NoticeFlags { show_form_field_reminder: app.show_form_field_reminder, secured, repaired, lock_offer },
+        bars::NoticeFlags {
+            show_form_field_reminder: app.show_form_field_reminder,
+            secured,
+            repaired,
+            lock_offer,
+            review_has_email,
+            #[cfg(not(target_arch = "wasm32"))]
+            review_pending,
+        },
         crate::sign_ui::banner(&doc.signatures),
         ui,
     );
@@ -1898,15 +1937,22 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     }
     let mut body_out = BodyOut::default();
     let date_text = crate::date_text_for_pdf(&app.session);
+    // On a shared-review PDF with a configured email, comment authoring uses `Name (email)`.
+    let shared_prefs = (doc.shared_review().is_some() && !app.comment_prefs.email.trim().is_empty()).then(|| {
+        let mut prefs = app.comment_prefs.clone();
+        prefs.author = app.comment_prefs.author_for(Some(doc));
+        prefs
+    });
+    let comment_prefs = shared_prefs.as_ref().unwrap_or(&app.comment_prefs);
     // The dynamic stamps' lines, filled in for now: the built-in ones write the default line, a custom stamp its own.
-    let by_line = app.session.stamp_line(crate::stamps_ui::DEFAULT_LINE, &app.comment_prefs.author);
+    let by_line = app.session.stamp_line(crate::stamps_ui::DEFAULT_LINE, &comment_prefs.author);
     let custom_line = match tool {
         QuickTool::CustomStamp(i) => app
             .custom_stamps
             .get(i)
             .and_then(|stamp| stamp.line.as_deref())
             .filter(|line| !line.trim().is_empty())
-            .map(|line| app.session.stamp_line(line, &app.comment_prefs.author)),
+            .map(|line| app.session.stamp_line(line, &comment_prefs.author)),
         _ => None,
     };
     let custom_stamp = match tool {
@@ -1941,8 +1987,8 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         navigation,
         host: &app.host,
         wake: &app.wake,
-        author: &app.comment_prefs.author,
-        comment_prefs: &app.comment_prefs,
+        author: &comment_prefs.author,
+        comment_prefs,
         date_text: &date_text,
         fill: page_tools::FillPrefs {
             text_size: app.fill_text_size,
@@ -1983,7 +2029,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         text_links: app.text_links,
         signature_badges: app.show_signature_badges,
         unobstructed,
-        prefs: &app.comment_prefs,
+        prefs: comment_prefs,
         redact_hover: (app.redact_prefs.hover_fill, app.redact_prefs.opacity),
         form: &form,
         today: app.session.today(),
@@ -2130,10 +2176,11 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     let view = &mut app.views[index];
     // The in-place editors and comment windows over the pages, in their old order, mapped through this pass's
     // placement.
-    if let Some(e) = crate::comments::composer(ui, view, info, &app.comment_prefs) {
+    let comment_prefs = shared_prefs.as_ref().unwrap_or(&app.comment_prefs);
+    if let Some(e) = crate::comments::composer(ui, view, info, comment_prefs) {
         view.session.pending_edit = Some(e);
     }
-    let popups = crate::comments::note_popups(ui, view, info, &app.comment_prefs, doc.comments_hidden(), allowed, body_out.hovered_comment);
+    let popups = crate::comments::note_popups(ui, view, info, comment_prefs, doc.comments_hidden(), allowed, body_out.hovered_comment);
     if let Some(e) = popups {
         let session = &mut view.session;
         // A click on the composer's Post also takes the focus from a pop-up's box, saving what
@@ -2176,7 +2223,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
             &page_menu::PageMenuCx {
                 doc,
                 info,
-                prefs: &app.comment_prefs,
+                prefs: comment_prefs,
                 rights: comments::MenuRights { allowed, can_modify, can_paste: app.comment_clipboard.is_some() },
                 recent: &app.recent_colours,
                 tool,
@@ -2350,7 +2397,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, ctx: &egui::Context, index: usize
         app.notify_tr("Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.");
     }
     if let Some((made_by, marks, head)) = app.views[index].session.pending_marks.take() {
-        let author = app.comment_prefs.author.clone();
+        let author = app.comment_prefs.author_for(app.views.get(index).and_then(|v| app.session.get(v.id)));
         let edits: Vec<pdfcraft_engine::Edit> = marks
             .into_iter()
             .map(|(page, quads)| {

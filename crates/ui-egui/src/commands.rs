@@ -468,6 +468,7 @@ impl PdfCraftApp {
             },
             commands::Needs::Printing if self.active.is_some() => crate::print_refused().to_string(),
             commands::Needs::TwoPageView if self.active.is_some() => tl!("Switch to two-page view first to show the cover page").to_string(),
+            commands::Needs::SharedReview if self.active.is_some() => tl!("This document is not part of a shared review").to_string(),
             commands::Needs::Document if self.active.is_some() && spec.id == "view.previous_view" => tl!("No previous view").to_string(),
             commands::Needs::Document if self.active.is_some() && spec.id == "view.next_view" => tl!("No next view").to_string(),
             commands::Needs::Document if self.active.is_some() && spec.id == "comment.copy" => tl!("Select a comment to copy").to_string(),
@@ -842,7 +843,7 @@ impl PdfCraftApp {
                             .into_iter()
                             .map(|(page, quads)| {
                                 let style = self.comment_prefs.style(tool);
-                                let author = self.comment_prefs.author.clone();
+                                let author = self.comment_prefs.author_for(Some(doc));
                                 let shape = pdfcraft_engine::Shape::TextMarkup { kind, quads };
                                 Edit::AddAnnotation(pdfcraft_engine::NewAnnotation { page, shape, style, contents: String::new(), author })
                             })
@@ -935,6 +936,18 @@ impl PdfCraftApp {
             }
             "comment.export" => self.export_data_dialog(ctx, true, false),
             "comment.summarize" => self.open_summarize(ctx),
+            "comment.review_check" => {
+                if let Some(i) = active {
+                    let doc_id = self.views[i].id;
+                    self.start_shared_review_check(ctx, doc_id);
+                }
+            }
+            "comment.review_publish" => {
+                if let Some(i) = active {
+                    let doc_id = self.views[i].id;
+                    self.start_shared_review_publish(ctx, doc_id, false);
+                }
+            }
             "edit.column_select" => self.quick_tool = crate::QuickTool::ColumnSelect,
             "edit.snapshot" => {
                 self.quick_tool = crate::QuickTool::Snapshot;

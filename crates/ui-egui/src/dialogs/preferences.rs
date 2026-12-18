@@ -259,6 +259,8 @@ struct PrefsDraft {
     scroll_speed: ScrollSpeed,
     invert_middle_drag: bool,
     author: String,
+    email: String,
+    auto_check_shared_review: bool,
     hide_empty_highlight_hover: bool,
     flatten_fill_sign_on_save: bool,
     ask_to_lock_signatures: bool,
@@ -301,6 +303,8 @@ impl PrefsDraft {
             scroll_speed: app.scroll_speed,
             invert_middle_drag: app.invert_middle_drag,
             author: app.comment_prefs.author.clone(),
+            email: app.comment_prefs.email.clone(),
+            auto_check_shared_review: app.comment_prefs.auto_check_shared_review,
             hide_empty_highlight_hover: app.comment_prefs.hide_empty_highlight_hover,
             flatten_fill_sign_on_save: app.flatten_fill_sign_on_save,
             ask_to_lock_signatures: app.ask_to_lock_signatures,
@@ -348,6 +352,8 @@ impl PrefsDraft {
             scroll_speed: ScrollSpeed::default(),
             invert_middle_drag: false,
             author: prefs.author,
+            email: prefs.email,
+            auto_check_shared_review: prefs.auto_check_shared_review,
             hide_empty_highlight_hover: prefs.hide_empty_highlight_hover,
             flatten_fill_sign_on_save: false,
             ask_to_lock_signatures: true,
@@ -734,6 +740,8 @@ impl PreferencesModel for Prefs<'_> {
             ("view.scroll_speed", PrefValue::Choice(id)) => d.scroll_speed = lookup(&speed_table(), &id).unwrap_or(d.scroll_speed),
             ("view.invert_middle", PrefValue::Bool(v)) => d.invert_middle_drag = v,
             ("comment.author", PrefValue::Text(v)) => d.author = v.chars().take(crate::MAX_AUTHOR_CHARS).collect(),
+            ("comment.email", PrefValue::Text(v)) => d.email = v.chars().take(crate::MAX_AUTHOR_CHARS).collect(),
+            ("comment.auto_check_review", PrefValue::Bool(v)) => d.auto_check_shared_review = v,
             ("comment.hide_hover", PrefValue::Bool(v)) => d.hide_empty_highlight_hover = v,
             ("fill.flatten", PrefValue::Bool(v)) => d.flatten_fill_sign_on_save = v,
             ("fill.ask_lock", PrefValue::Bool(v)) => d.ask_to_lock_signatures = v,
@@ -846,6 +854,8 @@ impl PreferencesModel for Prefs<'_> {
             }
             "comment" => {
                 d.author = fresh.author;
+                d.email = fresh.email;
+                d.auto_check_shared_review = fresh.auto_check_shared_review;
                 d.hide_empty_highlight_hover = fresh.hide_empty_highlight_hover;
             }
             "fill" => {
@@ -949,6 +959,8 @@ impl PreferencesDraft for Prefs<'_> {
         self.app.invert_middle_drag = d.invert_middle_drag;
         // A name of only spaces is no name, as it is when the settings are read back.
         self.app.comment_prefs.author = d.author.trim().to_string();
+        self.app.comment_prefs.email = d.email.trim().chars().take(crate::MAX_AUTHOR_CHARS).collect();
+        self.app.comment_prefs.auto_check_shared_review = d.auto_check_shared_review;
         self.app.comment_prefs.hide_empty_highlight_hover = d.hide_empty_highlight_hover;
         self.app.flatten_fill_sign_on_save = d.flatten_fill_sign_on_save;
         self.app.ask_to_lock_signatures = d.ask_to_lock_signatures;
@@ -1115,14 +1127,23 @@ impl Prefs<'_> {
 
     fn comment_page(&self) -> PageSpec<'_> {
         let d = &*self.draft;
-        let rows = vec![
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut rows = vec![
             RowSpec::new("comment.author", tl!("Name on new comments"), RowKind::Text(d.author.as_str())),
+            RowSpec::new("comment.email", tl!("Email for shared reviews"), RowKind::Text(d.email.as_str()))
+                .help(tl!("Used to identify your comments and match your comment file in a shared review folder.")),
             RowSpec::new(
                 "comment.hide_hover",
                 tl!("Hide hover previews for highlights without comment text"),
                 RowKind::Bool(d.hide_empty_highlight_hover),
             ),
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.push(RowSpec::new(
+            "comment.auto_check_review",
+            tl!("Check for new comments when opening a shared review"),
+            RowKind::Bool(d.auto_check_shared_review),
+        ));
         PageSpec::new("comment", tl!("Comment"), rows)
     }
 

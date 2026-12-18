@@ -4,11 +4,12 @@
 //! y down. It is converted to PDF user space (crop box, `/Rotate`) here.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use pdfcraft_engine::{
     BorderShape, Edit, LineEnding, Markup, NewAnnotation, NoteIcon, ReviewState, Rgb, Shape, StampGroup, StampKind, Style, SummarySort,
 };
-use pdfcraft_render::{Annotation, PageInfo};
+use pdfcraft_render::{Annotation, PageInfo, PageText};
 use serde_json::{Value, json};
 
 use crate::{Args, Automation, Content, DEFAULT_DPI, MAX_DPI, Result, ToolError, encode_png, failed};
@@ -17,6 +18,96 @@ use crate::{Args, Automation, Content, DEFAULT_DPI, MAX_DPI, Result, ToolError, 
 pub(crate) const DEFAULT_AUTHOR: &str = "PdfCraft";
 /// The largest side of a stamp's box, in points: the largest page PDF allows (ISO 32000-2 Annex C).
 const MAX_STAMP_SIDE: f64 = 14_400.0;
+/// Maximum glyphs read on each side of a `find` match for `context_before` / `context_after`.
+const CONTEXT_WINDOW_GLYPHS: usize = 240;
+
+struct FindContext {
+    before: Option<String>,
+    after: Option<String>,
+    occurrence: Option<usize>,
+    all: bool,
+}
+
+fn normalize_context(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn parse_find_context(a: &Args) -> Result<FindContext> {
+    let before = a.opt_str("context_before")?.map(normalize_context).filter(|s| !s.is_empty());
+    let after = a.opt_str("context_after")?.map(normalize_context).filter(|s| !s.is_empty());
+    let occurrence = match a.opt_int("occurrence")? {
+        None => None,
+        Some(n) if n >= 1 => Some(usize::try_from(n).map_err(|_| ToolError::InvalidArgs("occurrence is too large".into()))?),
+        Some(n) => return Err(ToolError::InvalidArgs(format!("occurrence must be at least 1 (got {n})"))),
+    };
+    let all = a.opt_bool("all")?.unwrap_or(false);
+    if all && (before.is_some() || after.is_some() || occurrence.is_some()) {
+        return Err(ToolError::InvalidArgs("`all: true` cannot be combined with `context_before`, `context_after` or `occurrence`".into()));
+    }
+    if a.opt_str("find")?.is_none() && (before.is_some() || after.is_some() || occurrence.is_some()) {
+        return Err(ToolError::InvalidArgs("`context_before`, `context_after` and `occurrence` require `find`".into()));
+    }
+    Ok(FindContext { before, after, occurrence, all })
+}
+
+fn score_hit_context(text: &PageText, hit: &Range<usize>, before: Option<&str>, after: Option<&str>) -> Option<usize> {
+    let mut score = 0usize;
+    if let Some(cb) = before {
+        let start = hit.start.saturating_sub(CONTEXT_WINDOW_GLYPHS);
+        let window = normalize_context(&text.text_of(start..hit.start));
+        let pos = window.rfind(cb)?;
+        let gap = window.len().saturating_sub(pos + cb.len());
+        score += 10_000usize.saturating_sub(gap.min(9_999));
+    }
+    if let Some(ca) = after {
+        let end = hit.end.saturating_add(CONTEXT_WINDOW_GLYPHS).min(text.glyphs.len());
+        let window = normalize_context(&text.text_of(hit.end..end));
+        let gap = window.find(ca)?;
+        score += 10_000usize.saturating_sub(gap.min(9_999));
+    }
+    Some(score)
+}
+
+fn select_find_hits(text: &PageText, mut hits: Vec<Range<usize>>, needle: &str, page: usize, ctx: &FindContext) -> Result<Vec<Range<usize>>> {
+    if hits.is_empty() {
+        return Err(failed(format!("{needle:?} was not found on page {}", page + 1)));
+    }
+    if ctx.all {
+        return Ok(hits);
+    }
+    if ctx.before.is_some() || ctx.after.is_some() {
+        let scored: Vec<(usize, Range<usize>)> = hits
+            .into_iter()
+            .filter_map(|r| score_hit_context(text, &r, ctx.before.as_deref(), ctx.after.as_deref()).map(|s| (s, r)))
+            .collect();
+        if scored.is_empty() {
+            return Err(failed(format!("no occurrence of {needle:?} matched the requested context on page {}", page + 1)));
+        }
+        if let Some(occ) = ctx.occurrence {
+            let chosen = scored.into_iter().nth(occ - 1).ok_or_else(|| {
+                failed(format!("{needle:?} with the requested context has fewer than {occ} occurrence(s) on page {}", page + 1))
+            })?;
+            return Ok(vec![chosen.1]);
+        }
+        let mut best: Option<(usize, Range<usize>)> = None;
+        for item in scored {
+            if best.as_ref().is_none_or(|(b, _)| item.0 > *b) {
+                best = Some(item);
+            }
+        }
+        return Ok(best.into_iter().map(|(_, r)| r).collect());
+    }
+    if let Some(occ) = ctx.occurrence {
+        let total = hits.len();
+        let chosen = hits
+            .into_iter()
+            .nth(occ - 1)
+            .ok_or_else(|| failed(format!("{needle:?} only appears {total} time(s) on page {}, not {occ}", page + 1)))?;
+        return Ok(vec![chosen]);
+    }
+    hits.truncate(1);
+    Ok(hits)
+}
 
 pub(crate) fn parse_color(s: &str) -> Result<Rgb> {
     let named = match s.to_ascii_lowercase().as_str() {
@@ -310,20 +401,96 @@ impl Automation {
         Ok(json!({ "count": roots.len(), "comments": roots }))
     }
 
-    /// The text area `find` (the first hit on the page, every one with `all`) or `quads` (page
-    /// coordinates) names, as quadrilaterals in user space; `None` when neither is given.
+    /// Resolve `page` (1-based) or `page_label` for `comment_add`, disambiguating duplicate labels
+    /// with `find` (and optional context) when given.
+    fn resolve_comment_page(&mut self, a: &Args) -> Result<usize> {
+        let ctx = parse_find_context(a)?;
+        let has_page = a.get("page").is_some();
+        let label = a.opt_str("page_label")?;
+        if has_page && label.is_some() {
+            return Err(ToolError::InvalidArgs("pass `page` or `page_label`, not both".into()));
+        }
+        let Some(label) = label else {
+            if !has_page {
+                return Err(ToolError::InvalidArgs("pass `page` (1-based) or `page_label`".into()));
+            }
+            return self.page(a);
+        };
+        let (id, candidates) = {
+            let doc = self.doc(a)?;
+            let pages = &doc.info.pages;
+            let exact: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| p.label == label).map(|(i, _)| i).collect();
+            let list = if !exact.is_empty() {
+                exact
+            } else {
+                let wanted = label.trim();
+                pages.iter().enumerate().filter(|(_, p)| p.label.trim().eq_ignore_ascii_case(wanted)).map(|(i, _)| i).collect()
+            };
+            (doc.id, list)
+        };
+        match candidates.as_slice() {
+            [] => Err(failed(format!("no page has label {label:?}"))),
+            [only] => Ok(*only),
+            _ => self.disambiguate_label_page(id, label, &candidates, a, &ctx),
+        }
+    }
+
+    fn disambiguate_label_page(
+        &mut self,
+        id: pdfcraft_engine::DocId,
+        label: &str,
+        candidates: &[usize],
+        a: &Args,
+        ctx: &FindContext,
+    ) -> Result<usize> {
+        let listed = || candidates.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ");
+        let Some(needle) = a.opt_str("find")? else {
+            return Err(ToolError::InvalidArgs(format!(
+                "page_label {label:?} matches multiple pages ({}); pass `page` (1-based) to disambiguate",
+                listed()
+            )));
+        };
+        let texts = self.page_texts(id, candidates)?;
+        let mut matched: Vec<(usize, usize)> = Vec::new();
+        for (&page, text) in candidates.iter().zip(texts) {
+            let hits = text.find(needle);
+            if hits.is_empty() {
+                continue;
+            }
+            if ctx.before.is_some() || ctx.after.is_some() {
+                if let Some(score) =
+                    hits.iter().filter_map(|r| score_hit_context(&text, r, ctx.before.as_deref(), ctx.after.as_deref())).max()
+                {
+                    matched.push((page, score));
+                }
+            } else {
+                matched.push((page, 0));
+            }
+        }
+        match matched.as_slice() {
+            [] => return Err(failed(format!("{needle:?} was not found on any page with label {label:?}"))),
+            [(only, _)] => return Ok(*only),
+            _ => {}
+        }
+        let top_score = matched.iter().map(|&(_, s)| s).max().unwrap_or(0);
+        let top: Vec<usize> = matched.iter().filter(|&&(_, s)| s == top_score).map(|&(p, _)| p).collect();
+        if let [only] = top.as_slice() {
+            return Ok(*only);
+        }
+        let pages_str = top.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ");
+        Err(failed(format!("page_label {label:?} matches multiple pages ({pages_str}) containing {needle:?}; pass `page` to disambiguate")))
+    }
+
+    /// The text area `find` (the first hit on the page, every one with `all`, or the hit selected
+    /// by `context_before`/`context_after`/`occurrence`) or `quads` (page coordinates) names, as
+    /// quadrilaterals in user space; `None` when neither is given.
     fn text_area(&mut self, a: &Args, page: usize, info: &PageInfo) -> Result<Option<Vec<[f64; 8]>>> {
+        let ctx = parse_find_context(a)?;
         let quads = match (a.opt_str("find")?, a.get("quads")) {
             (Some(needle), _) => {
                 let id = self.doc(a)?.id;
                 let text = self.page_texts(id, &[page])?.remove(0);
-                let mut hits = text.find(needle);
-                if hits.is_empty() {
-                    return Err(failed(format!("{needle:?} was not found on page {}", page + 1)));
-                }
-                if !a.opt_bool("all")?.unwrap_or(false) {
-                    hits.truncate(1);
-                }
+                let hits = select_find_hits(&text, text.find(needle), needle, page, &ctx)?;
                 hits.into_iter().flat_map(|r| text.line_rects(r)).map(|r| info.view_rect_to_quad(r)).collect()
             }
             (None, Some(q)) => {
@@ -349,8 +516,8 @@ impl Automation {
     }
 
     pub(crate) fn comment_add(&mut self, a: &Args) -> Result<Value> {
-        let page = self.page(a)?;
-        let info = self.doc(a)?.info.pages[page].clone();
+        let page = self.resolve_comment_page(a)?;
+        let info = self.doc(a)?.info.pages.get(page).cloned().ok_or_else(|| failed("no such page"))?;
         let kind = a.str("type")?;
         let endings = line_endings(a)?;
         if endings.is_some() && !matches!(kind, "line" | "arrow" | "polyline" | "callout") {
