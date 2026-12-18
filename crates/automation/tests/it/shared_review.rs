@@ -12,12 +12,7 @@ use serde_json::{Value, json};
 #[track_caller]
 fn workdir(tag: &str) -> PathBuf {
     let caller = std::panic::Location::caller();
-    let dir = std::env::temp_dir().join(format!(
-        "pdfcraft-shared-review-{tag}-{}-{}-{}",
-        std::process::id(),
-        caller.line(),
-        caller.column()
-    ));
+    let dir = std::env::temp_dir().join(format!("pdfcraft-shared-review-{tag}-{}-{}-{}", std::process::id(), caller.line(), caller.column()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -270,8 +265,7 @@ fn assert_e2e_comment_queries(a: &mut Automation, doc: u64) {
     assert!(matches!(err(a, "shared_review_comments", json!({ "doc": doc, "mine": true })), ToolError::InvalidArgs(_)));
 
     // Query matching PDF anchored text (`nominal` only exists in the PDF page text, not comment body).
-    let by_anchor =
-        ok(a, "shared_review_comments", json!({ "doc": doc, "query": "nominal", "include_anchored_text": true }));
+    let by_anchor = ok(a, "shared_review_comments", json!({ "doc": doc, "query": "nominal", "include_anchored_text": true }));
     assert_eq!(by_anchor["count"], 1, "{by_anchor}");
     assert_eq!(by_anchor["threads"][0]["uuid"], "alice-1");
     assert!(by_anchor["threads"][0]["anchored_text"].as_str().unwrap().contains("100 MHz nominal"), "{by_anchor}");
@@ -360,11 +354,7 @@ fn assert_e2e_publish_and_backup(a: &mut Automation, clean_doc: u64, fx: &E2eRev
 fn assert_e2e_delete_guard_and_remote_removal(a: &mut Automation, clean_doc: u64, fx: &E2eReviewFixture) {
     // Cross-user reply deletion guard: Bob deletes `bob-existing-1` which Alice replied to.
     ok(a, "comment_delete", json!({ "doc": clean_doc, "id": "bob-existing-1" }));
-    let blocked = ok(
-        a,
-        "shared_review_publish",
-        json!({ "doc": clean_doc, "author": "Bob", "email": "bob@example.com" }),
-    );
+    let blocked = ok(a, "shared_review_publish", json!({ "doc": clean_doc, "author": "Bob", "email": "bob@example.com" }));
     assert_eq!(blocked["wrote"], false, "blocked delete with no other changes must not write");
     assert_eq!(blocked["deleted"].as_array().unwrap().len(), 0);
     assert_eq!(blocked["blocked_deletes"].as_array().unwrap().len(), 1);
@@ -373,11 +363,7 @@ fn assert_e2e_delete_guard_and_remote_removal(a: &mut Automation, clean_doc: u64
     assert!(std::fs::read_to_string(&fx.bob_path).unwrap().contains("Bob updated note"));
 
     // Forcing deletion overrides the guard and deletes `bob-existing-1` from Bob's XML only.
-    let forced = ok(
-        a,
-        "shared_review_publish",
-        json!({ "doc": clean_doc, "author": "Bob", "email": "bob@example.com", "force_delete": true }),
-    );
+    let forced = ok(a, "shared_review_publish", json!({ "doc": clean_doc, "author": "Bob", "email": "bob@example.com", "force_delete": true }));
     assert_eq!(forced["wrote"], true);
     assert_eq!(forced["deleted"], json!(["bob-existing-1"]));
     assert!(!std::fs::read_to_string(&fx.bob_path).unwrap().contains("bob-existing-1"));
@@ -450,11 +436,7 @@ fn comment_add_anchors_by_page_label_context_and_occurrence() {
     let dir = workdir("comment-anchor");
     let pdf = build_review_pdf(
         &[
-            &[
-                "Primary clock is 100 MHz nominal.",
-                "Backup clock is 100 MHz fallback.",
-                "Debug clock is 100 MHz test.",
-            ],
+            &["Primary clock is 100 MHz nominal.", "Backup clock is 100 MHz fallback.", "Debug clock is 100 MHz test."],
             &["Front matter section alpha."],
             &["Main body section beta."],
             &["Appendix section gamma."],
@@ -494,9 +476,7 @@ fn comment_add_anchors_by_page_label_context_and_occurrence() {
     // Check vertical positions (y increases downward in view space): occ1 < ctx_after < ctx_before.
     let list = ok(&mut a, "comment_list", json!({ "doc": doc, "page": 1 }));
     let comments = list["comments"].as_array().unwrap();
-    let y_of = |text: &str| -> f64 {
-        comments.iter().find(|c| c["contents"] == text).unwrap()["rect"][1].as_f64().unwrap()
-    };
+    let y_of = |text: &str| -> f64 { comments.iter().find(|c| c["contents"] == text).unwrap()["rect"][1].as_f64().unwrap() };
     let (y1, y2, y3) = (y_of("occ1"), y_of("ctx_after"), y_of("ctx_before"));
     assert!(y1 < y2 && y2 < y3, "expected strictly increasing y positions: {y1}, {y2}, {y3}");
 
@@ -517,11 +497,7 @@ fn comment_add_anchors_by_page_label_context_and_occurrence() {
     assert_eq!(rep["comment"]["type"], "replace");
 
     // 3. Duplicate page_label "1" (pages 3 & 4) is disambiguated by `find`.
-    let dup_ok = ok(
-        &mut a,
-        "comment_add",
-        json!({ "doc": doc, "page_label": "1", "type": "underline", "find": "gamma", "contents": "In appendix" }),
-    );
+    let dup_ok = ok(&mut a, "comment_add", json!({ "doc": doc, "page_label": "1", "type": "underline", "find": "gamma", "contents": "In appendix" }));
     assert_eq!(dup_ok["comment"]["page"], 4);
 
     // Duplicate page_label without `find` is rejected cleanly.
@@ -531,10 +507,7 @@ fn comment_add_anchors_by_page_label_context_and_occurrence() {
     ));
 
     // Error cases: missing page & page_label, both given, unmatched context, out-of-range occurrence.
-    assert!(matches!(
-        err(&mut a, "comment_add", json!({ "doc": doc, "type": "note", "at": [20, 20] })),
-        ToolError::InvalidArgs(_)
-    ));
+    assert!(matches!(err(&mut a, "comment_add", json!({ "doc": doc, "type": "note", "at": [20, 20] })), ToolError::InvalidArgs(_)));
     assert!(matches!(
         err(&mut a, "comment_add", json!({ "doc": doc, "page": 1, "page_label": "i", "type": "note", "at": [20, 20] })),
         ToolError::InvalidArgs(_)

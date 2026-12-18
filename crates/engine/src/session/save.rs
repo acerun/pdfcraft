@@ -168,11 +168,17 @@ impl Session {
             .into_iter()
             .find_map(|k| pdfcraft_cos::Document::open_with_password(base.clone(), k.reopen.as_deref()).ok().map(|c| (c, k)))
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
+        let shared_review = crate::shared_review::discover_review(&cos);
+        let shared_review_sync = crate::shared_review::SyncTracker::from_document(&cos);
         editor.cos = cos;
         editor.keys = keys;
         editor.redaction_lineage = editor.saved_redaction_lineage.clone();
         editor.undo.clear();
         editor.redo.clear();
+        // Reverting discards pulled/local comments, so reset shared-review tracking to match the
+        // saved bytes (avoiding stale `remote_mine` UUIDs that would delete server comments).
+        doc.shared_review = shared_review;
+        doc.shared_review_sync = shared_review_sync;
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.

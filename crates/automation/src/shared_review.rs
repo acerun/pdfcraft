@@ -503,8 +503,7 @@ fn thread_matches_filters(thread: &ReviewThread, anchored: Option<&str>, f: &Com
         return false;
     }
     if let Some(query) = &f.query {
-        let in_root =
-            thread.root.contents.to_ascii_lowercase().contains(query) || thread.root.subject.to_ascii_lowercase().contains(query);
+        let in_root = thread.root.contents.to_ascii_lowercase().contains(query) || thread.root.subject.to_ascii_lowercase().contains(query);
         let in_anchor = anchored.is_some_and(|a| a.to_ascii_lowercase().contains(query));
         let in_replies = thread.replies.iter().any(|r| r.contents.to_ascii_lowercase().contains(query));
         if !in_root && !in_anchor && !in_replies {
@@ -660,10 +659,7 @@ fn page_label_ranges(pages: &[PageInfo]) -> Vec<Value> {
             ranges.push((phys, phys, label, label));
         }
     }
-    ranges
-        .into_iter()
-        .map(|(ps, pe, ls, le)| json!({ "physical_start": ps, "physical_end": pe, "label_start": ls, "label_end": le }))
-        .collect()
+    ranges.into_iter().map(|(ps, pe, ls, le)| json!({ "physical_start": ps, "physical_end": pe, "label_start": ls, "label_end": le })).collect()
 }
 
 fn is_next_page_label(prev: &str, next: &str) -> bool {
@@ -704,11 +700,7 @@ fn parse_roman(s: &str, upper: bool) -> Option<u32> {
         return None;
     }
     let val = |b: u8| -> Option<u32> {
-        let c = if upper {
-            b.is_ascii_uppercase().then_some(b)?
-        } else {
-            b.is_ascii_lowercase().then_some(b.to_ascii_uppercase())?
-        };
+        let c = if upper { b.is_ascii_uppercase().then_some(b)? } else { b.is_ascii_lowercase().then_some(b.to_ascii_uppercase())? };
         match c {
             b'I' => Some(1),
             b'V' => Some(5),

@@ -76,17 +76,16 @@ fn select_find_hits(text: &PageText, mut hits: Vec<Range<usize>>, needle: &str, 
         return Ok(hits);
     }
     if ctx.before.is_some() || ctx.after.is_some() {
-        let scored: Vec<(usize, Range<usize>)> = hits
-            .into_iter()
-            .filter_map(|r| score_hit_context(text, &r, ctx.before.as_deref(), ctx.after.as_deref()).map(|s| (s, r)))
-            .collect();
+        let scored: Vec<(usize, Range<usize>)> =
+            hits.into_iter().filter_map(|r| score_hit_context(text, &r, ctx.before.as_deref(), ctx.after.as_deref()).map(|s| (s, r))).collect();
         if scored.is_empty() {
             return Err(failed(format!("no occurrence of {needle:?} matched the requested context on page {}", page + 1)));
         }
         if let Some(occ) = ctx.occurrence {
-            let chosen = scored.into_iter().nth(occ - 1).ok_or_else(|| {
-                failed(format!("{needle:?} with the requested context has fewer than {occ} occurrence(s) on page {}", page + 1))
-            })?;
+            let chosen = scored
+                .into_iter()
+                .nth(occ - 1)
+                .ok_or_else(|| failed(format!("{needle:?} with the requested context has fewer than {occ} occurrence(s) on page {}", page + 1)))?;
             return Ok(vec![chosen.1]);
         }
         let mut best: Option<(usize, Range<usize>)> = None;
@@ -458,9 +457,7 @@ impl Automation {
                 continue;
             }
             if ctx.before.is_some() || ctx.after.is_some() {
-                if let Some(score) =
-                    hits.iter().filter_map(|r| score_hit_context(&text, r, ctx.before.as_deref(), ctx.after.as_deref())).max()
-                {
+                if let Some(score) = hits.iter().filter_map(|r| score_hit_context(&text, r, ctx.before.as_deref(), ctx.after.as_deref())).max() {
                     matched.push((page, score));
                 }
             } else {

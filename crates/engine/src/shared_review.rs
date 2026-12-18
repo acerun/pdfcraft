@@ -7,12 +7,13 @@ pub use pdfcraft_xfdf::shared_review::{
     ReviewStatusEntry, ReviewThread, ReviewerIdentity, SharedReviewMetadata, SyncPullReport, SyncTracker, XFDF_NS, build_channel_skeleton,
     build_comment_threads, build_description_xhtml, datetime_from_unix, discover_review, email_to_xml_filename, file_uri_to_path,
     format_pdf_date_review, format_review_author, format_rfc2822_review, parse_description_xhtml, parse_pdf_date_review, parse_register_review_js,
-    parse_review_xml, parse_rfc2822_review, pending_changes, plan_publish_xml, smb_uri_to_unc, sync_from_review_files, xml_escape_ascii,
+    parse_review_xml, parse_rfc2822_review, pending_changes, plan_publish_xml, smb_uri_to_unc, sync_from_review_files,
+    sync_from_review_files_with_tracker, xml_escape_ascii,
 };
 
-use crate::doc_state::guard;
+use crate::doc_state::{guard, render_threads};
 use crate::history::Scope;
-use crate::{DocId, Document, EditError, Session};
+use crate::{DocId, Document, EditError, Session, display_config};
 
 impl Document {
     /// Shared-review metadata discovered from this PDF's embedded `Collab.registerReview` script,
@@ -58,21 +59,23 @@ impl Session {
         if !(doc.allows_annotation() || doc.allows_modification()) {
             return Err(EditError::NotPermitted("commenting"));
         }
-        let previously_synced = doc.shared_review_sync.previously_synced();
-        let Some(editor) = doc.editor.as_ref() else {
+        let previous_sync = doc.shared_review_sync.clone();
+        let Some(ed) = doc.editor.as_mut() else {
             return Err(EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_else(|| "the document is read-only".into())));
         };
-        let mut next = editor.cos.clone();
-        let report = guard(|| sync_from_review_files(&mut next, files, &previously_synced))
-            .map_err(EditError::Write)?
-            .map_err(EditError::Data)?;
+        let previous_cos = ed.cos.clone();
+        let report = match guard(|| sync_from_review_files_with_tracker(&mut ed.cos, files, &previous_sync))
+            .map_err(EditError::Write)
+            .and_then(|r| r.map_err(EditError::Data))
+        {
+            Ok(report) => report,
+            Err(e) => {
+                ed.cos = previous_cos;
+                return Err(e);
+            }
+        };
 
         let changed = report.added > 0 || report.updated > 0 || report.removed > 0;
-        if let Some(ed) = doc.editor.as_mut()
-            && changed
-        {
-            ed.cos = next;
-        }
         doc.shared_review_sync.remote_others = report.remote_others.clone();
         doc.shared_review_sync.remote_mine = report.remote_mine.clone();
         doc.shared_review_sync.mine_fingerprints = report.mine_fingerprints.clone();
@@ -81,7 +84,21 @@ impl Session {
         doc.shared_review_sync.last_reviewer_count = report.reviewers;
 
         if changed {
-            guard(|| Self::refresh_scoped(doc, Scope::Comments)).unwrap_or_else(|m| Err(EditError::Reopen(m)))?;
+            let refreshed = guard(|| Self::refresh_scoped(doc, Scope::Comments)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
+            if let Err(e) = refreshed {
+                if let Some(ed) = doc.editor.as_mut() {
+                    ed.cos = previous_cos;
+                }
+                doc.shared_review_sync = previous_sync;
+                if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
+                    doc.renderer = pdfcraft_render::RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+                }
+                return Err(e);
+            }
+            if let Some(ed) = doc.editor.as_mut() {
+                ed.undo.clear();
+                ed.redo.clear();
+            }
             doc.generation += 1;
             doc.content_generation += 1;
         }
@@ -258,9 +275,7 @@ mod tests {
         let pending = session.get(id).unwrap().shared_review_pending(&bob);
         assert_eq!(pending.added, 3);
 
-        let plan = session
-            .plan_shared_review_publish(id, &bob, None, &[("alice.at.example.com.xml".into(), alice_xml.into())], false)
-            .unwrap();
+        let plan = session.plan_shared_review_publish(id, &bob, None, &[("alice.at.example.com.xml".into(), alice_xml.into())], false).unwrap();
         assert_eq!(plan.target_filename, "bob.at.example.com.xml");
         assert_eq!(plan.added.len(), 3);
         let xml = plan.xml.as_deref().expect("must emit bob.at.example.com.xml");
@@ -271,5 +286,39 @@ mod tests {
 
         session.mark_shared_review_published(id, plan.synced_mine, plan.mine_fingerprints).unwrap();
         assert!(session.get(id).unwrap().shared_review_pending(&bob).is_empty());
+
+        // Local unpublished edit to Bob's comment survives a pull, and pulling new remote comments
+        // clears undo history so undo cannot drop pulled comments while tracked.
+        let bob_idx = session.get(id).unwrap().info.annotations.iter().find(|a| a.contents.as_deref() == Some("Bob highlight")).unwrap().index;
+        session.apply(id, Edit::SetAnnotationContents { page: 0, index: bob_idx, text: "Bob local edit".into() }).unwrap();
+        let alice_xml_2 = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Comments by alice@example.com</title>
+<lastBuildDate>Fri, 18 Dec 2026 10:15:00 +08:00</lastBuildDate>
+<item><title>Highlight Annotation by Alice (alice@example.com)</title>
+<guid>0-alice-1</guid><author>Alice (alice@example.com)</author>
+<description>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;body xmlns=&quot;http://www.w3.org/1999/xhtml&quot;&gt;&lt;p&gt;&lt;span&gt;Check clock&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;</description>
+<pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:highlight color="#ffd100" coords="50,710,150,710,50,700,150,700" creationdate="D:20261218100000+08'00'" date="D:20261218100000+08'00'" flags="print" intent="Highlight" name="alice-1" opacity="0.4" page="0" rect="50,700,150,710" reftype="R" subject="Highlight" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"><m:popup rect="612,596,816,710"/></m:highlight>
+</item>
+<item><title>Note by Alice (alice@example.com)</title>
+<guid>0-alice-2</guid><author>Alice (alice@example.com)</author>
+<description>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;body xmlns=&quot;http://www.w3.org/1999/xhtml&quot;&gt;&lt;p&gt;&lt;span&gt;Second note&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;</description>
+<pubDate>Fri, 18 Dec 2026 10:15:00 +08:00</pubDate>
+<m:text color="#ffd100" creationdate="D:20261218101500+08'00'" date="D:20261218101500+08'00'" flags="print" name="alice-2" page="0" rect="100,600,124,624" subject="Sticky Note" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/>
+</item></channel></rss>"##;
+        let rep2 = session
+            .sync_shared_review_pull(
+                id,
+                &[
+                    ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: alice_xml_2.into(), is_mine: false },
+                    ReviewFileInput { filename: "bob.at.example.com.xml".into(), xml: xml.to_owned(), is_mine: true },
+                ],
+            )
+            .unwrap();
+        assert_eq!(rep2.added, 1);
+        assert!(matches!(session.undo(id), Err(EditError::NothingToUndo)));
+        let doc_after = session.get(id).unwrap();
+        assert!(doc_after.info.annotations.iter().any(|a| a.contents.as_deref() == Some("Bob local edit")));
+        assert_eq!(doc_after.shared_review_pending(&bob).updated, 1);
     }
 }

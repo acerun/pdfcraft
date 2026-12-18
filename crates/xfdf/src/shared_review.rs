@@ -18,12 +18,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
-use craft_xfdf::grammar::{SUBTYPES, format_flags, format_pairs};
+use craft_xfdf::grammar::{SUBTYPES, format_flags, format_pairs, rich_plain};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 
 use crate::DataError;
-use crate::common::{check_form_xml_depth, csv, el_text, esc, hex, n, nums_of, parse_form_xml, text_of};
-use crate::xfdf::{add_popup, annot_from_xml, annotation_names, find_by_name, format_attrs, place};
+use crate::common::{check_form_xml_depth, csv, el_text, esc, hex, n, nums_of, parse_form_xml, parse_hex, text_of};
+use crate::xfdf::{LOCKED, add_popup, annot_from_xml, annotation_names, find_by_name, format_attrs, is_field, place};
 
 /// XML namespace used by `<m:reviewInfo>` channel headers.
 pub const REVIEW_NS: &str = "http://ns.adobe.com/Acrobat/RSS/Reviews/";
@@ -133,7 +133,11 @@ pub struct ReviewCommentItem {
     pub author: String,
     pub subject: String,
     pub color: String,
+    pub interior_color: String,
     pub opacity: String,
+    pub icon: String,
+    pub symbol: String,
+    pub border_width: String,
     pub contents: String,
     pub created: String,
     pub modified: String,
@@ -308,15 +312,10 @@ pub fn email_to_xml_filename(email: &str) -> Result<String, DataError> {
     if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return Err(DataError::Malformed("a valid email address containing '@' is required".into()));
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
         return Err(DataError::Malformed("the email address contains characters that cannot be used in a filename".into()));
     }
-    Ok(format!("{local}.at.{domain}.xml"))
+    Ok(format!("{}.at.{}.xml", local.to_ascii_lowercase(), domain.to_ascii_lowercase()))
 }
 
 /// Format display name and email as `Name (email)` (or `Name` if `email` is empty, or `email` if
@@ -331,11 +330,7 @@ pub fn format_review_author(author: &str, email: &str) -> String {
         return email.to_owned();
     }
     let needle = format!("({email})");
-    if author.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
-        author.to_owned()
-    } else {
-        format!("{author} ({email})")
-    }
+    if author.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) { author.to_owned() } else { format!("{author} ({email})") }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -595,14 +590,7 @@ pub fn format_rfc2822_review(dt: DateTime<FixedOffset>) -> String {
     let abs = offset_secs.unsigned_abs();
     let tz_h = abs / 3600;
     let tz_m = (abs % 3600) / 60;
-    format!(
-        "{wd}, {:02} {mo} {:04} {:02}:{:02}:{:02} {sign}{tz_h:02}:{tz_m:02}",
-        dt.day(),
-        dt.year(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-    )
+    format!("{wd}, {:02} {mo} {:04} {:02}:{:02}:{:02} {sign}{tz_h:02}:{tz_m:02}", dt.day(), dt.year(), dt.hour(), dt.minute(), dt.second(),)
 }
 
 /// Parse an RFC 2822 timestamp (with `+08:00`, `+0800`, or `GMT`/`UTC`).
@@ -611,21 +599,22 @@ pub fn parse_rfc2822_review(s: &str) -> Option<DateTime<FixedOffset>> {
     if trimmed.is_empty() {
         return None;
     }
-    // `chrono::DateTime::parse_from_rfc2822` expects `+HHMM` without colon.
-    let normalized = if trimmed.len() >= 6 {
-        let tail = &trimmed[trimmed.len() - 6..];
-        let b = tail.as_bytes();
-        if matches!(b[0], b'+' | b'-')
-            && b[1].is_ascii_digit()
-            && b[2].is_ascii_digit()
-            && b[3] == b':'
-            && b[4].is_ascii_digit()
-            && b[5].is_ascii_digit()
-        {
-            format!("{}{}{}", &trimmed[..trimmed.len() - 6], &tail[..3], &tail[4..])
-        } else {
-            trimmed.to_owned()
-        }
+    let bytes = trimmed.as_bytes();
+    // `chrono::DateTime::parse_from_rfc2822` expects `+HHMM` without colon and rejects `UTC`.
+    let normalized = if let Some(split) = bytes.len().checked_sub(6)
+        && let Some(&[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]) = bytes.get(split..)
+        && [h1, h2, m1, m2].iter().all(u8::is_ascii_digit)
+    {
+        // All 6 trailing bytes are ASCII, so `split` is guaranteed to be a UTF-8 char boundary.
+        let prefix = trimmed.get(..split)?;
+        format!("{prefix}{}{}{}{}{}", sign as char, h1 as char, h2 as char, m1 as char, m2 as char)
+    } else if let Some(split) = bytes.len().checked_sub(4)
+        && let Some(&[ws, u, t, c]) = bytes.get(split..)
+        && ws.is_ascii_whitespace()
+        && [u, t, c].eq_ignore_ascii_case(b"UTC")
+    {
+        let prefix = trimmed.get(..split)?;
+        format!("{prefix} +0000")
     } else {
         trimmed.to_owned()
     };
@@ -725,11 +714,7 @@ pub fn parse_description_xhtml(desc: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let unescaped = if !trimmed.contains("<body") && trimmed.contains("&lt;body") {
-        craft_xml::unescape(trimmed)
-    } else {
-        trimmed.to_owned()
-    };
+    let unescaped = if !trimmed.contains("<body") && trimmed.contains("&lt;body") { craft_xml::unescape(trimmed) } else { trimmed.to_owned() };
     let clean = strip_xml_decl(&unescaped);
     if check_form_xml_depth(clean).is_ok()
         && let Ok(root) = parse_form_xml(clean)
@@ -739,7 +724,9 @@ pub fn parse_description_xhtml(desc: &str) -> String {
         if !paragraphs.is_empty() {
             return paragraphs.join("\n").trim().to_owned();
         }
-        return root.deep_text().replace('\r', "\n").trim().to_owned();
+        let mut buf = String::new();
+        collect_xhtml_text(&root, &mut buf);
+        return buf.trim().to_owned();
     }
     // Fallback: strip tags and unescape entities.
     strip_tags_fallback(clean)
@@ -755,9 +742,29 @@ fn strip_xml_decl(s: &str) -> &str {
     t
 }
 
+fn collect_xhtml_text(el: &craft_xml::El, buf: &mut String) {
+    for node in &el.children {
+        match node {
+            craft_xml::Node::Text(t) | craft_xml::Node::CData(t) => {
+                buf.push_str(&t.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            craft_xml::Node::El(child) => {
+                if child.local().eq_ignore_ascii_case("br") {
+                    buf.push('\n');
+                } else {
+                    collect_xhtml_text(child, buf);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn collect_paragraphs(el: &craft_xml::El, out: &mut Vec<String>) {
     if el.local().eq_ignore_ascii_case("p") {
-        out.push(el.deep_text().replace('\r', "\n"));
+        let mut buf = String::new();
+        collect_xhtml_text(el, &mut buf);
+        out.push(buf);
         return;
     }
     for child in el.elements() {
@@ -767,16 +774,24 @@ fn collect_paragraphs(el: &craft_xml::El, out: &mut Vec<String>) {
 
 fn strip_tags_fallback(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut rest = s;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            // No closing `>`: preserve `<` and the remainder as literal text (`a < b`).
+            out.push('<');
+            rest = after_lt;
+            continue;
+        };
+        let tag_inner = after_lt[..gt].trim().trim_end_matches('/').trim();
+        if tag_inner.eq_ignore_ascii_case("br") {
+            out.push('\n');
         }
+        rest = &after_lt[gt + 1..];
     }
-    craft_xml::unescape(&out).replace('\r', "\n").trim().to_owned()
+    out.push_str(rest);
+    craft_xml::unescape(&out).replace("\r\n", "\n").replace('\r', "\n").trim().to_owned()
 }
 
 // ── RSS 2.0 + XFDF reader ───────────────────────────────────────────────────────────────────
@@ -821,6 +836,26 @@ fn find_annot_element(item_el: &craft_xml::El) -> Option<(&craft_xml::El, &'stat
     None
 }
 
+fn extract_richtext_plain(el: &craft_xml::El) -> Option<String> {
+    let text = rich_plain(el);
+    let raw = if text.is_empty() { el_text(el) } else { text };
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn guid_fallback_uuid(guid: &str) -> Option<String> {
+    if guid.is_empty() {
+        return None;
+    }
+    if let Some((prefix, id)) = guid.split_once('-')
+        && prefix.parse::<usize>().is_ok()
+        && !id.is_empty()
+    {
+        return Some(id.to_owned());
+    }
+    Some(guid.to_owned())
+}
+
 fn parse_item_element(item_el: &craft_xml::El, source_file: &str, is_mine: bool) -> Option<ReviewCommentItem> {
     let (annot_el, _, tag) = find_annot_element(item_el)?;
     let guid = item_el.child(craft_xml::Local("guid")).map(|e| e.text().trim().to_owned()).unwrap_or_default();
@@ -832,6 +867,7 @@ fn parse_item_element(item_el: &craft_xml::El, source_file: &str, is_mine: bool)
         .child(craft_xml::Local("contents"))
         .map(|e| e.text().replace("\r\n", "\n").replace('\r', "\n"))
         .filter(|s| !s.is_empty())
+        .or_else(|| annot_el.child(craft_xml::Local("contents-richtext")).and_then(extract_richtext_plain))
         .unwrap_or_else(|| parse_description_xhtml(&desc_raw));
 
     let page = annot_el
@@ -839,18 +875,19 @@ fn parse_item_element(item_el: &craft_xml::El, source_file: &str, is_mine: bool)
         .and_then(|p| p.parse::<usize>().ok())
         .or_else(|| guid.split_once('-').and_then(|(p, _)| p.parse::<usize>().ok()))
         .unwrap_or(0);
-    let uuid = annot_el
-        .attr("name")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| guid.split_once('-').map(|(_, id)| id.to_owned()))
-        .unwrap_or_default();
+    let uuid = annot_el.attr("name").filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| guid_fallback_uuid(&guid)).unwrap_or_default();
     let rect_str = annot_el.attr("rect").unwrap_or_default().to_owned();
     let rect = csv(&rect_str);
     let popup_rect = annot_el.child(craft_xml::Local("popup")).and_then(|p| p.attr("rect")).unwrap_or_default().to_owned();
     let author = annot_el.attr("title").filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(author_rss);
     let ref_type = annot_el.attr("reftype").or_else(|| annot_el.attr("replyType")).unwrap_or_default().to_owned();
-    let intent = annot_el.attr("intent").or_else(|| annot_el.attr("IT")).unwrap_or_default().to_owned();
+    let intent = annot_el
+        .attr("intent")
+        .filter(|s| !s.is_empty())
+        .or_else(|| annot_el.attr("IT").filter(|s| !s.is_empty()))
+        .or_else(|| annot_el.attr("callout").filter(|s| !s.trim().is_empty()).map(|_| "FreeTextCallout"))
+        .unwrap_or_default()
+        .to_owned();
 
     Some(ReviewCommentItem {
         uuid,
@@ -861,7 +898,11 @@ fn parse_item_element(item_el: &craft_xml::El, source_file: &str, is_mine: bool)
         author,
         subject: annot_el.attr("subject").unwrap_or_default().to_owned(),
         color: annot_el.attr("color").unwrap_or_default().to_owned(),
+        interior_color: annot_el.attr("interior-color").unwrap_or_default().to_owned(),
         opacity: annot_el.attr("opacity").unwrap_or_default().to_owned(),
+        icon: annot_el.attr("icon").unwrap_or_default().to_owned(),
+        symbol: annot_el.attr("symbol").unwrap_or_default().to_owned(),
+        border_width: annot_el.attr("width").unwrap_or_default().to_owned(),
         contents,
         created: annot_el.attr("creationdate").unwrap_or_default().to_owned(),
         modified: annot_el.attr("date").unwrap_or_default().to_owned(),
@@ -878,6 +919,23 @@ fn parse_item_element(item_el: &craft_xml::El, source_file: &str, is_mine: bool)
         source_file: source_file.to_owned(),
         is_mine,
     })
+}
+
+fn pdf_date_sort_key(raw: &str) -> (Option<i64>, &str) {
+    (parse_pdf_date_review(raw).map(|dt| dt.timestamp()), raw)
+}
+
+fn resolve_root_thread(in_reply_to: &str, idx_by_uuid: &HashMap<&str, usize>, parent_of: &HashMap<&str, &str>) -> Option<usize> {
+    let mut cursor = in_reply_to;
+    let mut root_pos = idx_by_uuid.get(cursor).copied();
+    let mut hops = 0;
+    while root_pos.is_none() && hops < 64 {
+        let Some(&next) = parent_of.get(cursor) else { break };
+        cursor = next;
+        root_pos = idx_by_uuid.get(cursor).copied();
+        hops += 1;
+    }
+    root_pos
 }
 
 /// Group flat shared-review items into top-level threads with nested replies, grouped items, and
@@ -912,16 +970,7 @@ pub fn build_comment_threads(items: &[ReviewCommentItem]) -> Vec<ReviewThread> {
     let mut orphans = Vec::new();
     for i in child_indices {
         let item = &items[i];
-        let mut cursor = item.in_reply_to.as_str();
-        let mut root_pos = idx_by_uuid.get(cursor).copied();
-        let mut hops = 0;
-        while root_pos.is_none() && hops < 64 {
-            let Some(&next) = parent_of.get(cursor) else { break };
-            cursor = next;
-            root_pos = idx_by_uuid.get(cursor).copied();
-            hops += 1;
-        }
-        let Some(pos) = root_pos else {
+        let Some(pos) = resolve_root_thread(&item.in_reply_to, &idx_by_uuid, &parent_of) else {
             orphans.push(ReviewThread {
                 root: item.clone(),
                 replies: Vec::new(),
@@ -948,16 +997,20 @@ pub fn build_comment_threads(items: &[ReviewCommentItem]) -> Vec<ReviewThread> {
     }
 
     for t in &mut threads {
-        t.replies.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.modified.cmp(&b.modified)));
+        t.replies.sort_by(|a, b| {
+            pdf_date_sort_key(&a.created)
+                .cmp(&pdf_date_sort_key(&b.created))
+                .then_with(|| pdf_date_sort_key(&a.modified).cmp(&pdf_date_sort_key(&b.modified)))
+        });
         if !t.status_history.is_empty() {
-            t.status_history.sort_by(|a, b| a.modified.cmp(&b.modified));
+            t.status_history.sort_by(|a, b| pdf_date_sort_key(&a.modified).cmp(&pdf_date_sort_key(&b.modified)));
             if let Some(last) = t.status_history.last() {
                 t.review_status = last.state.clone();
             }
         }
     }
     threads.extend(orphans);
-    threads.sort_by(|a, b| a.root.page.cmp(&b.root.page).then_with(|| a.root.created.cmp(&b.root.created)));
+    threads.sort_by(|a, b| a.root.page.cmp(&b.root.page).then_with(|| pdf_date_sort_key(&a.root.created).cmp(&pdf_date_sort_key(&b.root.created))));
     threads
 }
 
@@ -968,6 +1021,43 @@ fn normalize_fingerprint_subject<'a>(sub: &str, subj: &'a str) -> &'a str {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(title_type_label(sub)) { "" } else { trimmed }
 }
 
+fn normalize_zero(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 { 0.0 } else { v }
+}
+
+fn format_two_decimals(v: f64) -> String {
+    let s = format!("{:.2}", normalize_zero(v));
+    if s == "-0.00" { "0.00".to_owned() } else { s }
+}
+
+fn normalize_hex_color(raw: &str) -> String {
+    parse_hex(raw).and_then(|rgb| hex(&rgb)).map(|h| h.to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn format_fingerprint_opacity(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
+    }
+    let s = format_two_decimals(v.clamp(0.0, 1.0));
+    (s != "1.00").then_some(s)
+}
+
+fn format_fingerprint_border_width(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
+    }
+    let s = format_two_decimals(v.max(0.0));
+    (s != "1.00").then_some(s)
+}
+
+fn dict_border_width(doc: &Document, d: &Dict) -> Option<f64> {
+    if let Some(bs) = d.get(b"BS").map(|b| doc.resolve(b)).and_then(|b| b.as_dict().cloned()) {
+        return bs.get(b"W").and_then(|w| doc.resolve(w).as_f64());
+    }
+    let border = d.get(b"Border").map(|b| doc.resolve(b)).and_then(|b| b.as_array().cloned())?;
+    border.get(2).and_then(|w| doc.resolve(w).as_f64())
+}
+
 fn annot_fingerprint_from_dict(doc: &Document, page: usize, d: &Dict, irt_nm: Option<&str>) -> String {
     let sub = d.name(b"Subtype").map(|s| String::from_utf8_lossy(s).to_ascii_lowercase()).unwrap_or_default();
     let contents_raw = text_of(doc, d, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
@@ -975,6 +1065,7 @@ fn annot_fingerprint_from_dict(doc: &Document, page: usize, d: &Dict, irt_nm: Op
     let subj_raw = text_of(doc, d, b"Subj").unwrap_or_default();
     let subj = normalize_fingerprint_subject(&sub, &subj_raw);
     let color = hex(&nums_of(doc, d.get(b"C"))).unwrap_or_default().to_ascii_lowercase();
+    let interior_color = hex(&nums_of(doc, d.get(b"IC"))).unwrap_or_default().to_ascii_lowercase();
     let rect_nums = nums_of(doc, d.get(b"Rect"));
     let rect = fingerprint_rect(&sub, irt_nm.unwrap_or(""), &rect_nums);
     let coords = quantize_nums(&nums_of(doc, d.get(b"QuadPoints")));
@@ -985,14 +1076,15 @@ fn annot_fingerprint_from_dict(doc: &Document, page: usize, d: &Dict, irt_nm: Op
         _ => "",
     };
     let it = d.name(b"IT").map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
-    let opacity = d
-        .get(b"CA")
-        .and_then(|o| doc.resolve(o).as_f64())
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.2}"))
-        .filter(|s| s != "1.00")
-        .unwrap_or_default();
-    format!("{page}|{sub}|{contents}|{subj}|{color}|{rect}|{coords}|{state}|{state_model}|{rt}|{it}|{opacity}|{}", irt_nm.unwrap_or(""))
+    let opacity = d.get(b"CA").and_then(|o| doc.resolve(o).as_f64()).and_then(format_fingerprint_opacity).unwrap_or_default();
+    let icon_raw = text_of(doc, d, b"Name").unwrap_or_default();
+    let icon = icon_raw.trim();
+    let symbol = if d.get(b"Sy").is_some_and(|o| doc.resolve(o).as_name() == Some(b"P".as_slice())) { "paragraph" } else { "" };
+    let border_width = dict_border_width(doc, d).and_then(format_fingerprint_border_width).unwrap_or_default();
+    format!(
+        "{page}|{sub}|{contents}|{subj}|{color}|{interior_color}|{rect}|{coords}|{state}|{state_model}|{rt}|{it}|{opacity}|{icon}|{symbol}|{border_width}|{}",
+        irt_nm.unwrap_or("")
+    )
 }
 
 fn annot_fingerprint_from_item(item: &ReviewCommentItem) -> String {
@@ -1000,38 +1092,33 @@ fn annot_fingerprint_from_item(item: &ReviewCommentItem) -> String {
     let contents_raw = item.contents.replace("\r\n", "\n").replace('\r', "\n");
     let contents = contents_raw.trim();
     let subj = normalize_fingerprint_subject(&sub, &item.subject);
-    let color = item.color.trim().to_ascii_lowercase();
+    let color = normalize_hex_color(&item.color);
+    let interior_color = normalize_hex_color(&item.interior_color);
     let rect = fingerprint_rect(&sub, &item.in_reply_to, &item.rect);
     let coords = quantize_nums(&csv(&item.coords));
     let rt = if item.ref_type.eq_ignore_ascii_case("group") { "Group" } else { "" };
-    let opacity = item
-        .opacity
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.2}"))
-        .filter(|s| s != "1.00")
-        .unwrap_or_default();
+    let opacity = item.opacity.trim().parse::<f64>().ok().and_then(format_fingerprint_opacity).unwrap_or_default();
+    let icon = item.icon.trim();
+    let symbol = if item.symbol.eq_ignore_ascii_case("paragraph") || item.symbol.eq_ignore_ascii_case("p") { "paragraph" } else { "" };
+    let border_width = item.border_width.trim().parse::<f64>().ok().and_then(format_fingerprint_border_width).unwrap_or_default();
     format!(
-        "{}|{sub}|{contents}|{subj}|{color}|{rect}|{coords}|{}|{}|{rt}|{}|{opacity}|{}",
+        "{}|{sub}|{contents}|{subj}|{color}|{interior_color}|{rect}|{coords}|{}|{}|{rt}|{}|{opacity}|{icon}|{symbol}|{border_width}|{}",
         item.page, item.state, item.state_model, item.intent, item.in_reply_to
     )
 }
 
 /// Normalize rect for fingerprinting:
 /// - Text replies (`sub == "text"` with `inreplyto`) have no independent page geometry.
-/// - Standalone sticky notes (`sub == "text"`) are anchored by upper-left `(x0, y1)` because
-///   viewers normalize icon boxes to fixed sizes (`NOTE_SIZE` vs Acrobat's 24pt).
+/// - Standalone sticky notes (`sub == "text"`) and file attachments (`sub == "fileattachment"`)
+///   are anchored by upper-left `(x0, y1)` because viewers normalize icon boxes to fixed sizes.
 fn fingerprint_rect(sub: &str, in_reply_to: &str, rect: &[f64]) -> String {
-    if sub == "text" {
-        if !in_reply_to.is_empty() {
-            return String::new();
-        }
-        if rect.len() == 4 {
-            let x0 = rect[0].min(rect[2]);
-            let y1 = rect[1].max(rect[3]);
-            return quantize_nums(&[x0, y1]);
-        }
+    if sub == "text" && !in_reply_to.is_empty() {
+        return String::new();
+    }
+    if matches!(sub, "text" | "fileattachment") && rect.len() == 4 {
+        let x0 = rect[0].min(rect[2]);
+        let y1 = rect[1].max(rect[3]);
+        return quantize_nums(&[x0, y1]);
     }
     if rect.len() == 4 {
         quantize_nums(&[rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])])
@@ -1041,10 +1128,28 @@ fn fingerprint_rect(sub: &str, in_reply_to: &str, rect: &[f64]) -> String {
 }
 
 fn quantize_nums(nums: &[f64]) -> String {
-    nums.iter().map(|v| format!("{:.2}", if v.is_finite() { *v } else { 0.0 })).collect::<Vec<_>>().join(",")
+    nums.iter().map(|&v| format_two_decimals(v)).collect::<Vec<_>>().join(",")
 }
 
 // ── sync pull into COS Document ─────────────────────────────────────────────────────────────
+
+/// Merge comments from all shared-review reviewer XML files into `doc`, using `tracker` to
+/// preserve unpublished local edits/deletions of the current reviewer's comments and to protect
+/// synced comments when any reviewer XML fails to parse.
+///
+/// Transactional: on error, `doc` is left untouched.
+pub fn sync_from_review_files_with_tracker(
+    doc: &mut Document,
+    files: &[ReviewFileInput],
+    tracker: &SyncTracker,
+) -> Result<SyncPullReport, DataError> {
+    let mut work = doc.clone();
+    let report = sync_from_review_files_into(&mut work, files, tracker)?;
+    if report.added > 0 || report.updated > 0 || report.removed > 0 {
+        *doc = work;
+    }
+    Ok(report)
+}
 
 /// Merge comments from all shared-review reviewer XML files into `doc`.
 ///
@@ -1056,173 +1161,355 @@ pub fn sync_from_review_files(
     files: &[ReviewFileInput],
     previously_synced: &HashSet<String>,
 ) -> Result<SyncPullReport, DataError> {
-    let mut work = doc.clone();
-    let report = sync_from_review_files_into(&mut work, files, previously_synced)?;
-    *doc = work;
-    Ok(report)
+    let tracker = SyncTracker { remote_others: previously_synced.clone(), ..Default::default() };
+    sync_from_review_files_with_tracker(doc, files, &tracker)
 }
 
-fn sync_from_review_files_into(
-    doc: &mut Document,
-    files: &[ReviewFileInput],
-    previously_synced: &HashSet<String>,
-) -> Result<SyncPullReport, DataError> {
-    let pages: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
-    let mut report = SyncPullReport::default();
+struct SyncPassState<'a> {
+    pages: &'a [ObjRef],
+    tracker: &'a SyncTracker,
+    existing_fp: HashMap<String, (ObjRef, usize, String)>,
+    by_name: HashMap<String, ObjRef>,
+    later_irt: HashMap<ObjRef, String>,
+    replaced_refs: HashMap<ObjRef, ObjRef>,
+    placed_mine: Vec<(String, ObjRef, usize, String)>,
+    appearance_budget: usize,
+    report: SyncPullReport,
+}
 
-    // Parse all XML files first and collect root XML trees so `annot_from_xml` sees every attribute/child.
-    let mut parsed_trees: Vec<(String, bool, craft_xml::El)> = Vec::new();
+struct ItemPlacement<'a> {
+    annot_el: &'a craft_xml::El,
+    item_ns: &'a [(String, String)],
+    subtype: &'static str,
+    page_ref: ObjRef,
+    parsed: &'a ReviewCommentItem,
+}
+
+fn parse_review_files(files: &[ReviewFileInput], report: &mut SyncPullReport) -> (Vec<(String, bool, craft_xml::El)>, bool) {
+    let mut parsed_trees = Vec::new();
+    let mut any_file_error = false;
     for file in files {
         let clean = file.xml.trim_start_matches('\u{feff}');
         if let Err(err) = check_form_xml_depth(clean) {
             report.warnings.push(format!("{}: {err}", file.filename));
+            any_file_error = true;
             continue;
         }
         match parse_form_xml(clean) {
-            Ok(root) if root.local().eq_ignore_ascii_case("rss") => {
+            Ok(root) if root.local().eq_ignore_ascii_case("rss") && root.child(craft_xml::Local("channel")).is_some() => {
                 report.reviewers += 1;
                 parsed_trees.push((file.filename.clone(), file.is_mine, root));
             }
-            Ok(_) => report.warnings.push(format!("{}: not a shared-review RSS feed", file.filename)),
-            Err(err) => report.warnings.push(format!("{}: {err}", file.filename)),
-        }
-    }
-
-    // Collect every server UUID so we know which previously-synced comments were deleted remotely.
-    let mut seen_server_uuids: HashSet<String> = HashSet::new();
-    for (filename, is_mine, root) in &parsed_trees {
-        let Some(channel) = root.child(craft_xml::Local("channel")) else { continue };
-        for item_el in channel.children(craft_xml::Local("item")) {
-            let Some(parsed) = parse_item_element(item_el, filename, *is_mine) else { continue };
-            if !parsed.uuid.is_empty() {
-                seen_server_uuids.insert(parsed.uuid.clone());
-                if *is_mine {
-                    report.remote_mine.insert(parsed.uuid.clone());
-                    report.mine_fingerprints.insert(parsed.uuid.clone(), annot_fingerprint_from_item(&parsed));
-                } else {
-                    report.remote_others.insert(parsed.uuid.clone());
-                }
+            Ok(root) if root.local().eq_ignore_ascii_case("rss") => {
+                report.warnings.push(format!("{}: shared review XML is missing <channel>", file.filename));
+                any_file_error = true;
+            }
+            Ok(_) => {
+                report.warnings.push(format!("{}: not a shared-review RSS feed", file.filename));
+                any_file_error = true;
+            }
+            Err(err) => {
+                report.warnings.push(format!("{}: {err}", file.filename));
+                any_file_error = true;
             }
         }
     }
+    (parsed_trees, any_file_error)
+}
 
-    // Remove annotations that were previously synced from server files and no longer exist on the server.
-    let to_remove: HashSet<String> = previously_synced.difference(&seen_server_uuids).cloned().collect();
-    if !to_remove.is_empty() {
-        report.removed = remove_annotations_by_nm(doc, &pages, &to_remove)?;
-    }
-
-    // Snapshot existing annotations by `/NM` so unchanged ones aren't unnecessarily churned.
-    let existing_fp = existing_annotation_fingerprints(doc);
-
-    let mut by_name: HashMap<String, ObjRef> = HashMap::new();
-    let mut later_irt: HashMap<ObjRef, String> = HashMap::new();
-    let mut appearance_budget = crate::appearance::MAX_IMPORT_APPEARANCE_BYTES;
-
-    for (filename, is_mine, root) in &parsed_trees {
-        let root_ns: Vec<(String, String)> = root.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())).collect();
+fn collect_server_uuids(parsed_trees: &[(String, bool, craft_xml::El)]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    for (filename, is_mine, root) in parsed_trees {
         let Some(channel) = root.child(craft_xml::Local("channel")) else { continue };
         for item_el in channel.children(craft_xml::Local("item")) {
-            let Some((annot_el, subtype, _)) = find_annot_element(item_el) else { continue };
-            let Some(parsed) = parse_item_element(item_el, filename, *is_mine) else { continue };
-            report.total_server_items += 1;
-            let Some(&page_ref) = pages.get(parsed.page) else {
-                report.warnings.push(format!("{}: comment {} references page {} outside document", filename, parsed.uuid, parsed.page + 1));
-                continue;
-            };
-
-            let item_fp = annot_fingerprint_from_item(&parsed);
-            if !parsed.uuid.is_empty()
-                && let Some((existing_ref, existing_page, old_fp)) = existing_fp.get(&parsed.uuid)
-                && *existing_page == parsed.page
-                && *old_fp == item_fp
+            if let Some(parsed) = parse_item_element(item_el, filename, *is_mine)
+                && !parsed.uuid.is_empty()
             {
-                by_name.insert(parsed.uuid.clone(), *existing_ref);
-                report.unchanged += 1;
-                continue;
+                seen.insert(parsed.uuid);
             }
+        }
+    }
+    seen
+}
 
-            let mut item_ns = root_ns.clone();
-            item_ns.extend(channel.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())));
-            item_ns.extend(item_el.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())));
-            let Some(mut dict) = annot_from_xml(annot_el, &item_ns, subtype, page_ref) else { continue };
+fn record_tracked_item(report: &mut SyncPullReport, uuid: &str, is_mine: bool, fp: String) {
+    if uuid.is_empty() {
+        return;
+    }
+    if is_mine {
+        report.remote_others.remove(uuid);
+        report.remote_mine.insert(uuid.to_owned());
+        report.mine_fingerprints.insert(uuid.to_owned(), fp);
+    } else {
+        report.remote_mine.remove(uuid);
+        report.mine_fingerprints.remove(uuid);
+        report.remote_others.insert(uuid.to_owned());
+    }
+}
 
-            if !parsed.uuid.is_empty() && !dict.contains(b"NM") {
-                dict.set(b"NM".to_vec(), PdfString::text(&parsed.uuid));
-            }
-            if !parsed.author.is_empty() && !dict.contains(b"T") {
-                dict.set(b"T".to_vec(), PdfString::text(&parsed.author));
-            }
-            if !parsed.contents.is_empty() && !dict.contains(b"Contents") {
-                let pdf_text = parsed.contents.replace("\r\n", "\r").replace('\n', "\r");
-                dict.set(b"Contents".to_vec(), PdfString::text(&pdf_text));
-            }
-            // Carry optional embedded appearance (skipping Redact, matching `import_xfdf_with`).
-            if let Some(ap) = annot_el.child(craft_xml::Local("appearance")).filter(|_| subtype != "Redact") {
-                let text = el_text(ap);
-                if let Ok(tree) = crate::appearance::decode(&text, &mut appearance_budget) {
-                    let ap_obj = crate::appearance::materialize(doc, tree);
-                    dict.set(b"AP".to_vec(), ap_obj);
-                }
-            }
+fn is_protected_non_comment(doc: &Document, r: ObjRef) -> bool {
+    let obj = doc.get(r);
+    obj.as_dict().is_some_and(|d| matches!(d.name(b"Subtype"), Some(b"Widget" | b"Redact")) || is_field(doc, d))
+}
 
-            // Replies (`Text` with `inreplyto` and not `/RT /Group`) live in the comment panel,
-            // never as floating page icons: give them an empty 0×0 normal appearance like `add_reply`.
-            if subtype == "Text"
-                && !parsed.in_reply_to.is_empty()
-                && !parsed.ref_type.eq_ignore_ascii_case("group")
-                && !dict.contains(b"AP")
-            {
-                let mut stream_dict = Dict::new();
-                stream_dict.set(b"Type".to_vec(), Object::name("XObject"));
-                stream_dict.set(b"Subtype".to_vec(), Object::name("Form"));
-                stream_dict.set(b"BBox".to_vec(), Object::Array(vec![0.into(), 0.into(), 0.into(), 0.into()]));
-                let form_ref = doc.add(Object::Stream(pdfcraft_cos::Stream { dict: stream_dict, raw: Vec::new().into() }));
-                let mut ap = Dict::new();
-                ap.set(b"N".to_vec(), Object::Ref(form_ref));
-                dict.set(b"AP".to_vec(), Object::Dict(ap));
-            }
+fn is_annot_locked(doc: &Document, r: ObjRef) -> bool {
+    let obj = doc.get(r);
+    let Some(d) = obj.as_dict() else { return false };
+    d.get(b"F").and_then(|f| doc.resolve(f).as_int()).is_some_and(|flags| flags & LOCKED != 0)
+}
 
-            let existed_before = !parsed.uuid.is_empty() && existing_fp.contains_key(&parsed.uuid);
-            // If an existing annotation moved pages, remove the stale copy from its old page first.
-            if let Some((_, old_page, _)) = existing_fp.get(&parsed.uuid)
-                && *old_page != parsed.page
-            {
-                let mut single = HashSet::new();
-                single.insert(parsed.uuid.clone());
-                let _ = remove_annotations_by_nm(doc, &pages, &single)?;
-            }
+fn maybe_remove_before_replace(
+    doc: &mut Document,
+    pages: &[ObjRef],
+    uuid: &str,
+    target_page: usize,
+    existing_fp: &HashMap<String, (ObjRef, usize, String)>,
+) -> Result<Option<ObjRef>, DataError> {
+    if uuid.is_empty() {
+        return Ok(None);
+    }
+    let Some(&(old_ref, old_page, _)) = existing_fp.get(uuid) else {
+        return Ok(None);
+    };
+    if is_protected_non_comment(doc, old_ref) {
+        return Ok(None);
+    }
+    if old_page != target_page || is_annot_locked(doc, old_ref) {
+        let mut single = HashSet::new();
+        single.insert(uuid.to_owned());
+        let _ = remove_annotations_by_nm(doc, pages, &single)?;
+        return Ok(Some(old_ref));
+    }
+    Ok(None)
+}
 
-            let obj_ref = place(doc, page_ref, dict)?;
-            later_irt.remove(&obj_ref);
-            if !parsed.uuid.is_empty() {
-                by_name.insert(parsed.uuid.clone(), obj_ref);
-            }
-            if !parsed.in_reply_to.is_empty() {
-                later_irt.insert(obj_ref, parsed.in_reply_to.clone());
-            }
-            if let Some(pop) = annot_el.child(craft_xml::Local("popup"))
-                && let Some(rect) = pop.attr("rect").map(csv).filter(|r| r.len() == 4)
-            {
-                add_popup(doc, page_ref, obj_ref, &rect, pop.attr("open") == Some("yes"))?;
-            }
+fn record_replaced_ref(replaced_refs: &mut HashMap<ObjRef, ObjRef>, old_ref: ObjRef, new_ref: ObjRef) {
+    if old_ref == new_ref {
+        return;
+    }
+    for target in replaced_refs.values_mut() {
+        if *target == old_ref {
+            *target = new_ref;
+        }
+    }
+    replaced_refs.insert(old_ref, new_ref);
+}
 
-            if existed_before {
-                report.updated += 1;
-            } else {
-                report.added += 1;
+fn try_preserve_unchanged(parsed: &ReviewCommentItem, is_mine: bool, item_fp: &str, state: &mut SyncPassState<'_>) -> bool {
+    if parsed.uuid.is_empty() {
+        return false;
+    }
+    if let Some((existing_ref, existing_page, old_fp)) = state.existing_fp.get(&parsed.uuid)
+        && *existing_page == parsed.page
+        && old_fp == item_fp
+    {
+        state.by_name.insert(parsed.uuid.clone(), *existing_ref);
+        record_tracked_item(&mut state.report, &parsed.uuid, is_mine, item_fp.to_owned());
+        state.report.unchanged += 1;
+        return true;
+    }
+    // Preserve unpublished local edits or deletions of my own comments when the server copy is
+    // unchanged since the last sync/publish.
+    if is_mine && state.tracker.mine_fingerprints.get(&parsed.uuid).is_some_and(|prev_fp| prev_fp == item_fp) {
+        if let Some((existing_ref, _, _)) = state.existing_fp.get(&parsed.uuid) {
+            state.by_name.insert(parsed.uuid.clone(), *existing_ref);
+        }
+        record_tracked_item(&mut state.report, &parsed.uuid, true, item_fp.to_owned());
+        state.report.unchanged += 1;
+        return true;
+    }
+    false
+}
+
+fn build_annot_dict_for_item(doc: &mut Document, item: &ItemPlacement<'_>, appearance_budget: &mut usize) -> Option<Dict> {
+    let mut dict = annot_from_xml(item.annot_el, item.item_ns, item.subtype, item.page_ref)?;
+    if !item.parsed.uuid.is_empty() && !dict.contains(b"NM") {
+        dict.set(b"NM".to_vec(), PdfString::text(&item.parsed.uuid));
+    }
+    if !item.parsed.author.is_empty() && !dict.contains(b"T") {
+        dict.set(b"T".to_vec(), PdfString::text(&item.parsed.author));
+    }
+    if !item.parsed.contents.is_empty() && text_of(doc, &dict, b"Contents").is_none_or(|s| s.is_empty()) {
+        let pdf_text = item.parsed.contents.replace("\r\n", "\r").replace('\n', "\r");
+        dict.set(b"Contents".to_vec(), PdfString::text(&pdf_text));
+    }
+    // Carry optional embedded appearance (skipping Redact, matching `import_xfdf_with`).
+    if let Some(ap) = item.annot_el.child(craft_xml::Local("appearance")).filter(|_| item.subtype != "Redact") {
+        let text = el_text(ap);
+        if let Ok(tree) = crate::appearance::decode(&text, appearance_budget) {
+            let ap_obj = crate::appearance::materialize(doc, tree);
+            dict.set(b"AP".to_vec(), ap_obj);
+        }
+    }
+    // Replies (`Text` with `inreplyto` and not `/RT /Group`) live in the comment panel,
+    // never as floating page icons: give them an empty 0x0 normal appearance like `add_reply`.
+    if item.subtype == "Text" && !item.parsed.in_reply_to.is_empty() && !item.parsed.ref_type.eq_ignore_ascii_case("group") && !dict.contains(b"AP") {
+        let mut stream_dict = Dict::new();
+        stream_dict.set(b"Type".to_vec(), Object::name("XObject"));
+        stream_dict.set(b"Subtype".to_vec(), Object::name("Form"));
+        stream_dict.set(b"BBox".to_vec(), Object::Array(vec![0.into(), 0.into(), 0.into(), 0.into()]));
+        let form_ref = doc.add(Object::Stream(pdfcraft_cos::Stream { dict: stream_dict, raw: Vec::new().into() }));
+        let mut ap = Dict::new();
+        ap.set(b"N".to_vec(), Object::Ref(form_ref));
+        dict.set(b"AP".to_vec(), Object::Dict(ap));
+    }
+    Some(dict)
+}
+
+fn sync_single_item(
+    doc: &mut Document,
+    item_el: &craft_xml::El,
+    filename: &str,
+    is_mine: bool,
+    channel_ns: &[(String, String)],
+    state: &mut SyncPassState<'_>,
+) -> Result<(), DataError> {
+    let Some((annot_el, subtype, _)) = find_annot_element(item_el) else { return Ok(()) };
+    let Some(parsed) = parse_item_element(item_el, filename, is_mine) else { return Ok(()) };
+    state.report.total_server_items += 1;
+    let Some(&page_ref) = state.pages.get(parsed.page) else {
+        state.report.warnings.push(format!("{}: comment {} references page {} outside document", filename, parsed.uuid, parsed.page + 1));
+        return Ok(());
+    };
+
+    let item_fp = annot_fingerprint_from_item(&parsed);
+    if try_preserve_unchanged(&parsed, is_mine, &item_fp, state) {
+        return Ok(());
+    }
+
+    let mut item_ns = channel_ns.to_vec();
+    item_ns.extend(item_el.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())));
+    let placement = ItemPlacement { annot_el, item_ns: &item_ns, subtype, page_ref, parsed: &parsed };
+    let Some(dict) = build_annot_dict_for_item(doc, &placement, &mut state.appearance_budget) else { return Ok(()) };
+
+    let existed_before = !parsed.uuid.is_empty() && state.existing_fp.contains_key(&parsed.uuid);
+    let replaced_old_ref = maybe_remove_before_replace(doc, state.pages, &parsed.uuid, parsed.page, &state.existing_fp)?;
+
+    let obj_ref = place(doc, page_ref, dict)?;
+    state.later_irt.remove(&obj_ref);
+    if let Some(old_ref) = replaced_old_ref {
+        record_replaced_ref(&mut state.replaced_refs, old_ref, obj_ref);
+    }
+    if !parsed.uuid.is_empty() {
+        state.by_name.insert(parsed.uuid.clone(), obj_ref);
+    }
+    if !parsed.in_reply_to.is_empty() {
+        state.later_irt.insert(obj_ref, parsed.in_reply_to.clone());
+    }
+    if let Some(pop) = annot_el.child(craft_xml::Local("popup"))
+        && let Some(rect) = pop.attr("rect").map(csv).filter(|r| r.len() == 4)
+    {
+        add_popup(doc, page_ref, obj_ref, &rect, pop.attr("open") == Some("yes"))?;
+    }
+
+    if !parsed.uuid.is_empty() {
+        if is_mine {
+            state.placed_mine.push((parsed.uuid, obj_ref, parsed.page, item_fp));
+        } else {
+            record_tracked_item(&mut state.report, &parsed.uuid, false, item_fp);
+        }
+    }
+    if existed_before {
+        state.report.updated += 1;
+    } else {
+        state.report.added += 1;
+    }
+    Ok(())
+}
+
+fn relink_replaced_irt(doc: &mut Document, pages: &[ObjRef], replaced_refs: &HashMap<ObjRef, ObjRef>) -> Result<(), DataError> {
+    if replaced_refs.is_empty() {
+        return Ok(());
+    }
+    let mut updates: Vec<(ObjRef, ObjRef)> = Vec::new();
+    for &page_ref in pages {
+        let annots: Vec<Object> = doc
+            .get(page_ref)
+            .as_dict()
+            .and_then(|p| p.get(b"Annots").cloned())
+            .map(|a| doc.resolve(&a))
+            .and_then(|a| a.as_array().cloned())
+            .unwrap_or_default();
+        for a in annots {
+            let Some(annot_ref) = a.as_ref() else { continue };
+            let obj = doc.get(annot_ref);
+            let Some(irt_ref) = obj.as_dict().and_then(|d| d.get(b"IRT")).and_then(Object::as_ref) else { continue };
+            if let Some(&new_parent) = replaced_refs.get(&irt_ref) {
+                updates.push((annot_ref, new_parent));
             }
+        }
+    }
+    for (annot_ref, new_parent) in updates {
+        doc.update_dict(annot_ref, |d| d.set(b"IRT".to_vec(), Object::Ref(new_parent)))?;
+    }
+    Ok(())
+}
+
+fn record_placed_mine_fingerprints(doc: &Document, placed_mine: Vec<(String, ObjRef, usize, String)>, report: &mut SyncPullReport) {
+    if placed_mine.is_empty() {
+        return;
+    }
+    let pages = pdfcraft_model::pages(doc);
+    let names = annotation_names(doc, &pages, None);
+    for (uuid, obj_ref, page, fallback_fp) in placed_mine {
+        let obj = doc.get(obj_ref);
+        let fp = obj.as_dict().map_or(fallback_fp, |d| {
+            let irt_nm = d.get(b"IRT").and_then(Object::as_ref).and_then(|p| names.get(&p)).map(String::as_str);
+            annot_fingerprint_from_dict(doc, page, d, irt_nm)
+        });
+        record_tracked_item(report, &uuid, true, fp);
+    }
+}
+
+fn sync_from_review_files_into(doc: &mut Document, files: &[ReviewFileInput], tracker: &SyncTracker) -> Result<SyncPullReport, DataError> {
+    let pages: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
+    let mut report = SyncPullReport::default();
+
+    let (parsed_trees, any_file_error) = parse_review_files(files, &mut report);
+    if any_file_error {
+        // Never remove synced comments or drop tracker sets when a file failed to parse.
+        report.remote_others = tracker.remote_others.clone();
+        report.remote_mine = tracker.remote_mine.clone();
+        report.mine_fingerprints = tracker.mine_fingerprints.clone();
+    } else {
+        let seen_server_uuids = collect_server_uuids(&parsed_trees);
+        let to_remove: HashSet<String> = tracker.previously_synced().difference(&seen_server_uuids).cloned().collect();
+        if !to_remove.is_empty() {
+            report.removed = remove_annotations_by_nm(doc, &pages, &to_remove)?;
+        }
+    }
+
+    let mut state = SyncPassState {
+        pages: &pages,
+        tracker,
+        existing_fp: existing_annotation_fingerprints(doc),
+        by_name: HashMap::new(),
+        later_irt: HashMap::new(),
+        replaced_refs: HashMap::new(),
+        placed_mine: Vec::new(),
+        appearance_budget: crate::appearance::MAX_IMPORT_APPEARANCE_BYTES,
+        report,
+    };
+
+    for (filename, is_mine, root) in &parsed_trees {
+        let Some(channel) = root.child(craft_xml::Local("channel")) else { continue };
+        let mut channel_ns: Vec<(String, String)> = root.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())).collect();
+        channel_ns.extend(channel.ns_decls().map(|(p, u)| (p.to_owned(), u.to_owned())));
+        for item_el in channel.children(craft_xml::Local("item")) {
+            sync_single_item(doc, item_el, filename, *is_mine, &channel_ns, &mut state)?;
         }
     }
 
     // Wire cross-reviewer `/IRT` references after every annotation is placed.
-    for (r, irt) in later_irt {
-        if let Some(parent) = by_name.get(&irt).copied().or_else(|| find_by_name(doc, &irt)) {
+    for (r, irt) in state.later_irt {
+        if let Some(parent) = state.by_name.get(&irt).copied().or_else(|| find_by_name(doc, &irt)) {
             doc.update_dict(r, |d| d.set(b"IRT".to_vec(), Object::Ref(parent)))?;
         }
     }
+    relink_replaced_irt(doc, &pages, &state.replaced_refs)?;
+    record_placed_mine_fingerprints(doc, state.placed_mine, &mut state.report);
 
-    Ok(report)
+    Ok(state.report)
 }
 
 fn existing_annotation_fingerprints(doc: &Document) -> HashMap<String, (ObjRef, usize, String)> {
@@ -1261,9 +1548,7 @@ fn remove_annotations_by_nm(doc: &mut Document, pages: &[ObjRef], target_nms: &H
         for a in annots {
             let held = a.as_ref().map(|r| doc.get(r));
             let dict = held.as_deref().and_then(Object::as_dict);
-            let matched = dict
-                .and_then(|d| text_of(doc, d, b"NM"))
-                .is_some_and(|nm| target_nms.contains(&nm));
+            let matched = dict.and_then(|d| text_of(doc, d, b"NM")).is_some_and(|nm| target_nms.contains(&nm));
             if matched {
                 if let Some(r) = a.as_ref() {
                     removed_refs.insert(r);
@@ -1306,20 +1591,22 @@ fn is_owned_by_me(
     tracker: &SyncTracker,
     existing_server_mine: Option<&HashSet<String>>,
 ) -> bool {
+    if existing_server_mine.is_some_and(|s| s.contains(nm)) {
+        return true;
+    }
     if tracker.remote_others.contains(nm) {
         return false;
     }
-    if tracker.remote_mine.contains(nm) || existing_server_mine.is_some_and(|s| s.contains(nm)) {
+    if tracker.remote_mine.contains(nm) {
         return true;
     }
     // If this annotation was already embedded in the PDF before syncing, only claim it when its
-    // author matches our identity (never claim a foreign cached comment).
+    // author explicitly matches our identity (never claim foreign or authorless cached comments).
     if let Some(embedded_author) = tracker.initial_embedded.get(nm) {
-        return embedded_author.is_empty() || identity.matches_author(embedded_author);
+        return identity.matches_author(embedded_author);
     }
-    // Newly created in this session: if it carries an explicit foreign author (not matching ours),
-    // still check if it matches ours or was created without an email configured yet.
-    author.is_empty() || identity.matches_author(author) || !tracker.initial_embedded.contains_key(nm)
+    // Newly created in this session: claim if authorless or authored by us, never foreign imports.
+    author.is_empty() || identity.matches_author(author)
 }
 
 fn collect_owned_annotations(
@@ -1348,16 +1635,7 @@ fn collect_owned_annotations(
             }
             let in_reply_to = d.get(b"IRT").and_then(Object::as_ref).and_then(|r| names.get(&r)).cloned();
             let fingerprint = annot_fingerprint_from_dict(doc, pi, &d, in_reply_to.as_deref());
-            out.push(OwnedAnnot {
-                uuid: nm,
-                page: pi,
-                page_width,
-                tag,
-                subtype: sub.to_vec(),
-                dict: d,
-                in_reply_to,
-                fingerprint,
-            });
+            out.push(OwnedAnnot { uuid: nm, page: pi, page_width, tag, subtype: sub.to_vec(), dict: d, in_reply_to, fingerprint });
         }
     }
     out
@@ -1424,78 +1702,110 @@ pub fn build_channel_skeleton(review: &SharedReviewMetadata, pdf_name: &str, ide
     )
 }
 
-/// Plan a safe Read-Modify-Write update to the current reviewer's XML file.
-pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<PublishPlan, DataError> {
-    let target_filename = req.identity.xml_filename()?;
-    let base_xml = match req.existing_my_xml {
-        Some(existing) if !existing.trim().is_empty() => existing.to_owned(),
-        _ => build_channel_skeleton(req.review, req.pdf_name, req.identity, req.now),
-    };
-    let (mut header, existing_raw_items, footer) = split_xml_header_and_items(&base_xml)?;
+struct ExistingItemsIndex {
+    items: Vec<(String, Option<ReviewCommentItem>)>,
+    by_uuid: HashMap<String, (usize, ReviewCommentItem)>,
+    ids: HashSet<String>,
+}
 
-    // Parse existing items in my XML while keeping their verbatim XML snippets.
-    let mut existing_items: Vec<(String, Option<ReviewCommentItem>)> = Vec::with_capacity(existing_raw_items.len());
-    let mut existing_by_uuid: HashMap<String, (usize, ReviewCommentItem)> = HashMap::new();
-    let mut existing_mine_ids: HashSet<String> = HashSet::new();
-    for raw in existing_raw_items {
-        let parsed = parse_single_item_snippet(&raw, &target_filename);
-        let idx = existing_items.len();
+fn parse_existing_items(raw_items: Vec<String>, target_filename: &str) -> ExistingItemsIndex {
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut by_uuid = HashMap::new();
+    let mut ids = HashSet::new();
+    for raw in raw_items {
+        let parsed = parse_single_item_snippet(&raw, target_filename);
+        let idx = items.len();
         if let Some(p) = &parsed
             && !p.uuid.is_empty()
         {
-            existing_mine_ids.insert(p.uuid.clone());
-            existing_by_uuid.insert(p.uuid.clone(), (idx, p.clone()));
+            ids.insert(p.uuid.clone());
+            by_uuid.insert(p.uuid.clone(), (idx, p.clone()));
         }
-        existing_items.push((raw, parsed));
+        items.push((raw, parsed));
     }
+    ExistingItemsIndex { items, by_uuid, ids }
+}
 
-    let owned = collect_owned_annotations(doc, req.identity, req.tracker, Some(&existing_mine_ids));
-    let owned_ids: HashSet<&str> = owned.iter().map(|a| a.uuid.as_str()).collect();
+fn find_cross_user_reply_blocks(
+    req: &PublishRequest<'_>,
+    target_filename: &str,
+    delete_targets: &HashSet<String>,
+) -> (HashSet<String>, Vec<OtherReplyWarning>) {
+    let mut blocked_ids = HashSet::new();
+    let mut blocked_deletes = Vec::new();
+    if delete_targets.is_empty() {
+        return (blocked_ids, blocked_deletes);
+    }
+    for (other_name, other_xml) in req.other_xmls {
+        if other_name.eq_ignore_ascii_case(target_filename) {
+            continue;
+        }
+        let Ok(parsed) = parse_review_xml(other_xml, other_name, false) else { continue };
+        for item in parsed.items {
+            if delete_targets.contains(&item.in_reply_to) {
+                if !req.force_delete {
+                    blocked_ids.insert(item.in_reply_to.clone());
+                }
+                blocked_deletes.push(OtherReplyWarning {
+                    target_uuid: item.in_reply_to,
+                    reply_uuid: item.uuid,
+                    reply_author: item.author,
+                    reply_content: item.contents.chars().take(80).collect(),
+                });
+            }
+        }
+    }
+    (blocked_ids, blocked_deletes)
+}
 
-    // Candidate deletions: items that were in `tracker.remote_mine` (and still exist in my server
-    // XML) that have been deleted from `doc`.
-    let candidate_deletes: HashSet<String> = req
-        .tracker
-        .remote_mine
-        .iter()
-        .filter(|id| existing_mine_ids.contains(*id) && !owned_ids.contains(id.as_str()))
-        .cloned()
-        .collect();
-
-    // Cross-user reply guard: inspect other reviewers' XML files for replies targeting candidate deletes.
-    let mut blocked_ids: HashSet<String> = HashSet::new();
-    let mut blocked_deletes: Vec<OtherReplyWarning> = Vec::new();
-    if !candidate_deletes.is_empty() {
-        for (other_name, other_xml) in req.other_xmls {
-            if other_name.eq_ignore_ascii_case(&target_filename) {
+fn expand_blocked_deletes(
+    existing_items: &[(String, Option<ReviewCommentItem>)],
+    candidate_deletes: &HashSet<String>,
+    possible_deletes: &HashSet<String>,
+    blocked_ids: &mut HashSet<String>,
+) {
+    if blocked_ids.is_empty() {
+        return;
+    }
+    loop {
+        let before = blocked_ids.len();
+        for (_, parsed) in existing_items {
+            let Some(p) = parsed else { continue };
+            if p.uuid.is_empty() {
                 continue;
             }
-            let Ok(parsed) = parse_review_xml(other_xml, other_name, false) else { continue };
-            for item in parsed.items {
-                if candidate_deletes.contains(&item.in_reply_to) {
-                    if !req.force_delete {
-                        blocked_ids.insert(item.in_reply_to.clone());
-                    }
-                    blocked_deletes.push(OtherReplyWarning {
-                        target_uuid: item.in_reply_to,
-                        reply_uuid: item.uuid,
-                        reply_author: item.author,
-                        reply_content: item.contents.chars().take(80).collect(),
-                    });
-                }
+            // (a) Protect any ancestor in the deletion set of an already-blocked item (multi-hop chains).
+            if blocked_ids.contains(&p.uuid)
+                && !p.in_reply_to.is_empty()
+                && (candidate_deletes.contains(&p.in_reply_to) || possible_deletes.contains(&p.in_reply_to))
+            {
+                blocked_ids.insert(p.in_reply_to.clone());
+            }
+            // (b) Protect any `Group` subordinate in `candidate_deletes` whose parent is blocked (e.g. Replace Text strikeout).
+            if p.ref_type.eq_ignore_ascii_case("group") && candidate_deletes.contains(&p.uuid) && blocked_ids.contains(&p.in_reply_to) {
+                blocked_ids.insert(p.uuid.clone());
             }
         }
+        if blocked_ids.len() == before {
+            break;
+        }
     }
+}
 
-    let mut to_delete: HashSet<String> = candidate_deletes.difference(&blocked_ids).cloned().collect();
-    // Cascade-delete my own group subordinates / own replies whose parent is being deleted.
+fn cascade_own_deletes(
+    existing_items: &[(String, Option<ReviewCommentItem>)],
+    owned_ids: &HashSet<&str>,
+    blocked_ids: &HashSet<String>,
+    to_delete: &mut HashSet<String>,
+) {
     loop {
         let before = to_delete.len();
-        for (_, parsed) in &existing_items {
+        for (_, parsed) in existing_items {
             if let Some(p) = parsed
                 && !p.uuid.is_empty()
                 && to_delete.contains(&p.in_reply_to)
                 && !owned_ids.contains(p.uuid.as_str())
+                && !blocked_ids.contains(&p.uuid)
             {
                 to_delete.insert(p.uuid.clone());
             }
@@ -1504,22 +1814,56 @@ pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<Publ
             break;
         }
     }
+}
 
-    let (bumped_header, mut effective_ts) = bump_last_build_date(&header, req.now);
-    header = bumped_header;
+fn resolve_publish_deletes(
+    req: &PublishRequest<'_>,
+    target_filename: &str,
+    existing: &ExistingItemsIndex,
+    owned_ids: &HashSet<&str>,
+) -> (HashSet<String>, Vec<OtherReplyWarning>) {
+    // Candidate deletions: items that were in `tracker.remote_mine` (and still exist in my server
+    // XML) that have been deleted from `doc`.
+    let candidate_deletes: HashSet<String> =
+        req.tracker.remote_mine.iter().filter(|id| existing.ids.contains(*id) && !owned_ids.contains(id.as_str())).cloned().collect();
+    let mut possible_deletes = candidate_deletes.clone();
+    cascade_own_deletes(&existing.items, owned_ids, &HashSet::new(), &mut possible_deletes);
 
+    let (mut blocked_ids, blocked_deletes) = find_cross_user_reply_blocks(req, target_filename, &possible_deletes);
+    expand_blocked_deletes(&existing.items, &candidate_deletes, &possible_deletes, &mut blocked_ids);
+
+    let mut to_delete: HashSet<String> = candidate_deletes.difference(&blocked_ids).cloned().collect();
+    cascade_own_deletes(&existing.items, owned_ids, &blocked_ids, &mut to_delete);
+    (to_delete, blocked_deletes)
+}
+
+struct OwnedUpdatePlan {
+    added: Vec<String>,
+    updated: Vec<String>,
+    unchanged: usize,
+    synced_mine: HashSet<String>,
+    mine_fingerprints: HashMap<String, String>,
+    replacements: HashMap<usize, String>,
+    new_items: Vec<String>,
+}
+
+fn plan_owned_updates(
+    doc: &Document,
+    owned: &[OwnedAnnot],
+    existing_by_uuid: &HashMap<String, (usize, ReviewCommentItem)>,
+    identity: &ReviewerIdentity,
+    header: &mut String,
+    effective_ts: &mut DateTime<FixedOffset>,
+) -> OwnedUpdatePlan {
     let mut added = Vec::new();
     let mut updated = Vec::new();
-    let mut deleted = Vec::new();
     let mut unchanged = 0usize;
     let mut synced_mine = HashSet::new();
     let mut mine_fingerprints = HashMap::new();
-
-    // Track updated replacements by index into `existing_items`.
     let mut replacements: HashMap<usize, String> = HashMap::new();
     let mut new_items: Vec<String> = Vec::new();
 
-    for annot in &owned {
+    for annot in owned {
         synced_mine.insert(annot.uuid.clone());
         mine_fingerprints.insert(annot.uuid.clone(), annot.fingerprint.clone());
         if let Some((idx, prev)) = existing_by_uuid.get(&annot.uuid) {
@@ -1529,26 +1873,36 @@ pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<Publ
             } else {
                 // Ensure modified timestamp strictly increases past previous modified date.
                 if let Some(prev_mod) = parse_pdf_date_review(&prev.modified)
-                    && effective_ts <= prev_mod
+                    && *effective_ts <= prev_mod
                 {
-                    effective_ts = prev_mod + Duration::seconds(2);
-                    let (h, ts) = bump_last_build_date(&header, effective_ts);
-                    header = h;
-                    effective_ts = ts;
+                    let bumped = prev_mod + Duration::seconds(2);
+                    let (h, ts) = bump_last_build_date(header, bumped);
+                    *header = h;
+                    *effective_ts = ts;
                 }
                 let creation = (!prev.created.is_empty()).then_some(prev.created.as_str());
-                let xml = serialize_annot_item(doc, annot, req.identity, effective_ts, creation);
+                let xml = serialize_annot_item(doc, annot, identity, *effective_ts, creation);
                 replacements.insert(*idx, xml);
                 updated.push(annot.uuid.clone());
             }
         } else {
-            let xml = serialize_annot_item(doc, annot, req.identity, effective_ts, None);
+            let xml = serialize_annot_item(doc, annot, identity, *effective_ts, None);
             new_items.push(xml);
             added.push(annot.uuid.clone());
         }
     }
 
-    let mut final_items: Vec<String> = Vec::with_capacity(existing_items.len() + new_items.len());
+    OwnedUpdatePlan { added, updated, unchanged, synced_mine, mine_fingerprints, replacements, new_items }
+}
+
+fn assemble_publish_items(
+    existing_items: Vec<(String, Option<ReviewCommentItem>)>,
+    to_delete: &HashSet<String>,
+    tracker_remote_mine: &HashSet<String>,
+    plan: &mut OwnedUpdatePlan,
+) -> (Vec<String>, Vec<String>) {
+    let mut deleted = Vec::new();
+    let mut final_items: Vec<String> = Vec::with_capacity(existing_items.len() + plan.new_items.len());
     for (idx, (raw, parsed)) in existing_items.into_iter().enumerate() {
         if let Some(p) = &parsed
             && to_delete.contains(&p.uuid)
@@ -1556,27 +1910,54 @@ pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<Publ
             deleted.push(p.uuid.clone());
             continue;
         }
-        if let Some(replaced) = replacements.remove(&idx) {
+        if let Some(replaced) = plan.replacements.remove(&idx) {
             final_items.push(replaced);
         } else {
             // Keep untouched or externally-added server items in our XML.
+            // Only keep tracking items already in `tracker.remote_mine` (such as blocked deletes);
+            // never adopt unpulled items from another machine into `remote_mine`, or the next
+            // publish would mistake their absence from `doc` for a deletion.
             if let Some(p) = &parsed
                 && !p.uuid.is_empty()
-                && !synced_mine.contains(&p.uuid)
+                && !plan.synced_mine.contains(&p.uuid)
+                && tracker_remote_mine.contains(&p.uuid)
             {
-                synced_mine.insert(p.uuid.clone());
-                mine_fingerprints.insert(p.uuid.clone(), annot_fingerprint_from_item(p));
+                plan.synced_mine.insert(p.uuid.clone());
+                plan.mine_fingerprints.insert(p.uuid.clone(), annot_fingerprint_from_item(p));
             }
             final_items.push(raw);
         }
     }
-    final_items.extend(new_items);
+    final_items.append(&mut plan.new_items);
+    (final_items, deleted)
+}
 
-    let has_changes = !added.is_empty() || !updated.is_empty() || !deleted.is_empty() || req.existing_my_xml.is_none();
-    let xml = if has_changes && (!added.is_empty() || !updated.is_empty() || !deleted.is_empty()) {
+/// Plan a safe Read-Modify-Write update to the current reviewer's XML file.
+pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<PublishPlan, DataError> {
+    let target_filename = req.identity.xml_filename()?;
+    let base_xml = match req.existing_my_xml {
+        Some(existing) if !existing.trim().is_empty() => existing.to_owned(),
+        _ => build_channel_skeleton(req.review, req.pdf_name, req.identity, req.now),
+    };
+    let (mut header, existing_raw_items, mut footer) = split_xml_header_and_items(&base_xml)?;
+    let existing = parse_existing_items(existing_raw_items, &target_filename);
+
+    let owned = collect_owned_annotations(doc, req.identity, req.tracker, Some(&existing.ids));
+    let owned_ids: HashSet<&str> = owned.iter().map(|a| a.uuid.as_str()).collect();
+    let (to_delete, blocked_deletes) = resolve_publish_deletes(req, &target_filename, &existing, &owned_ids);
+
+    let (bumped_header, mut effective_ts) = bump_last_build_date(&header, req.now);
+    header = bumped_header;
+
+    let mut owned_plan = plan_owned_updates(doc, &owned, &existing.by_uuid, req.identity, &mut header, &mut effective_ts);
+    let (final_items, deleted) = assemble_publish_items(existing.items, &to_delete, &req.tracker.remote_mine, &mut owned_plan);
+
+    let has_changes = !owned_plan.added.is_empty() || !owned_plan.updated.is_empty() || !deleted.is_empty();
+    let xml = if has_changes {
         if !deleted.is_empty() {
             let del_set: HashSet<String> = deleted.iter().cloned().collect();
             header = prune_readcomments(&header, &del_set);
+            footer = prune_readcomments(&footer, &del_set);
         }
         let body = if final_items.is_empty() { String::new() } else { format!("{}\n", final_items.join("\n")) };
         let final_xml = format!("{}\n{}{}", header.trim_end_matches('\n'), body, footer.trim_start_matches('\n'));
@@ -1588,7 +1969,17 @@ pub fn plan_publish_xml(doc: &Document, req: &PublishRequest<'_>) -> Result<Publ
         None
     };
 
-    Ok(PublishPlan { target_filename, xml, added, updated, deleted, unchanged, blocked_deletes, synced_mine, mine_fingerprints })
+    Ok(PublishPlan {
+        target_filename,
+        xml,
+        added: owned_plan.added,
+        updated: owned_plan.updated,
+        deleted,
+        unchanged: owned_plan.unchanged,
+        blocked_deletes,
+        synced_mine: owned_plan.synced_mine,
+        mine_fingerprints: owned_plan.mine_fingerprints,
+    })
 }
 
 fn parse_single_item_snippet(item_xml: &str, source_file: &str) -> Option<ReviewCommentItem> {
@@ -1598,29 +1989,102 @@ fn parse_single_item_snippet(item_xml: &str, source_file: &str) -> Option<Review
     parse_item_element(item_el, source_file, true)
 }
 
+fn find_bytes(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    (from..hay.len()).find(|&p| hay[p..].starts_with(needle))
+}
+
+fn skip_start_tag(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote = 0u8;
+    while i < limit {
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_item_open(bytes: &[u8], mut i: usize, limit: usize) -> Option<usize> {
+    while i < limit {
+        if bytes[i] != b'<' {
+            i += 1;
+        } else if bytes[i..limit].starts_with(b"<!--") {
+            i = find_bytes(&bytes[..limit], i + 4, b"-->")?.saturating_add(3);
+        } else if bytes[i..limit].starts_with(b"<![CDATA[") {
+            i = find_bytes(&bytes[..limit], i + 9, b"]]>")?.saturating_add(3);
+        } else if bytes[i..limit].starts_with(b"<item")
+            && matches!(bytes[..limit].get(i + 5).copied(), Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_item_close(bytes: &[u8], mut i: usize, limit: usize) -> Option<usize> {
+    while i < limit {
+        if bytes[i] != b'<' {
+            i += 1;
+        } else if bytes[i..limit].starts_with(b"<!--") {
+            i = find_bytes(&bytes[..limit], i + 4, b"-->")?.saturating_add(3);
+        } else if bytes[i..limit].starts_with(b"<![CDATA[") {
+            i = find_bytes(&bytes[..limit], i + 9, b"]]>")?.saturating_add(3);
+        } else if bytes[i..limit].starts_with(b"</item") {
+            let mut j = i + 6;
+            while j < limit && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < limit && bytes[j] == b'>' {
+                return Some(j + 1);
+            }
+            i += 6;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn split_xml_header_and_items(xml_text: &str) -> Result<(String, Vec<String>, String), DataError> {
     let close_pos = find_channel_rss_close(xml_text)
         .ok_or_else(|| DataError::Malformed("invalid shared-review XML: missing </channel></rss> closing tags".into()))?;
-
+    let bytes = xml_text.as_bytes();
     let mut items = Vec::new();
     let mut first_item_start: Option<usize> = None;
+    let mut last_item_end: Option<usize> = None;
     let mut cursor = 0usize;
     while cursor < close_pos {
-        let Some(rel_start) = xml_text[cursor..close_pos].find("<item>") else { break };
-        let start = cursor + rel_start;
-        let Some(rel_end) = xml_text[start..close_pos].find("</item>") else {
-            return Err(DataError::Malformed("invalid shared-review XML: unclosed <item> tag".into()));
+        let Some(start) = find_item_open(bytes, cursor, close_pos) else { break };
+        let Some(after_open) = skip_start_tag(bytes, start, close_pos) else {
+            return Err(DataError::Malformed("invalid shared-review XML: unclosed <item> start tag".into()));
         };
-        let end = start + rel_end + "</item>".len();
+        let end = if bytes.get(after_open.saturating_sub(2)) == Some(&b'/') {
+            after_open
+        } else {
+            find_item_close(bytes, after_open, close_pos)
+                .ok_or_else(|| DataError::Malformed("invalid shared-review XML: unclosed <item> tag".into()))?
+        };
         if first_item_start.is_none() {
             first_item_start = Some(start);
         }
         items.push(xml_text[start..end].to_owned());
+        last_item_end = Some(end);
         cursor = end;
     }
 
     let header_end = first_item_start.unwrap_or(close_pos);
-    Ok((xml_text[..header_end].to_owned(), items, xml_text[close_pos..].to_owned()))
+    let footer_start = last_item_end.unwrap_or(close_pos);
+    Ok((xml_text[..header_end].to_owned(), items, xml_text[footer_start..].to_owned()))
 }
 
 fn find_channel_rss_close(xml: &str) -> Option<usize> {
@@ -1693,23 +2157,33 @@ fn prune_tag_matching(out: &mut String, open_tag: &str, close_tag: &str, removed
     }
 }
 
-fn prune_readcomments(header: &str, removed_uuids: &HashSet<String>) -> String {
-    if removed_uuids.is_empty() || !header.contains("<readcomments>") {
-        return header.to_owned();
+fn find_open_tag(hay: &str, from: usize, open_tag: &str) -> Option<usize> {
+    let mut scan = from;
+    while let Some(rel) = hay[scan..].find(open_tag) {
+        let pos = scan + rel;
+        let next = hay.as_bytes().get(pos + open_tag.len()).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(pos);
+        }
+        scan = pos + open_tag.len();
     }
-    let mut out = header.to_owned();
-    prune_tag_matching(&mut out, "<Comment", "</Comment>", removed_uuids);
-    prune_tag_matching(&mut out, "<readcomment", "</readcomment>", removed_uuids);
-    // Remove now-empty <readcommentsOnPage ...></readcommentsOnPage> blocks.
+    None
+}
+
+fn prune_empty_elements(out: &mut String, open_tag: &str, close_tag: &str) {
     let mut scan = 0usize;
-    while let Some(rel_pos) = out[scan..].find("<readcommentsOnPage") {
-        let pos = scan + rel_pos;
+    while let Some(pos) = find_open_tag(out, scan, open_tag) {
         let Some(gt_rel) = out[pos..].find('>') else { break };
-        let inner_start = pos + gt_rel + 1;
-        let close_tag = "</readcommentsOnPage>";
-        let Some(close_rel) = out[inner_start..].find(close_tag) else { break };
-        let mut end = inner_start + close_rel + close_tag.len();
-        if out[inner_start..inner_start + close_rel].trim().is_empty() {
+        let gt_pos = pos + gt_rel;
+        let self_closing = out.as_bytes().get(gt_pos.saturating_sub(1)) == Some(&b'/');
+        let (is_empty, mut end) = if self_closing {
+            (true, gt_pos + 1)
+        } else {
+            let inner_start = gt_pos + 1;
+            let Some(close_rel) = out[inner_start..].find(close_tag) else { break };
+            (out[inner_start..inner_start + close_rel].trim().is_empty(), inner_start + close_rel + close_tag.len())
+        };
+        if is_empty {
             while out.as_bytes().get(end).is_some_and(u8::is_ascii_whitespace) {
                 end += 1;
             }
@@ -1718,20 +2192,17 @@ fn prune_readcomments(header: &str, removed_uuids: &HashSet<String>) -> String {
             scan = end;
         }
     }
-    // Remove now-empty <readcomments></readcomments>.
-    if let Some(pos) = out.find("<readcomments>") {
-        let inner_start = pos + "<readcomments>".len();
-        let close_tag = "</readcomments>";
-        if let Some(close_rel) = out[inner_start..].find(close_tag)
-            && out[inner_start..inner_start + close_rel].trim().is_empty()
-        {
-            let mut end = inner_start + close_rel + close_tag.len();
-            while out.as_bytes().get(end).is_some_and(u8::is_ascii_whitespace) {
-                end += 1;
-            }
-            out.replace_range(pos..end, "");
-        }
+}
+
+fn prune_readcomments(section: &str, removed_uuids: &HashSet<String>) -> String {
+    if removed_uuids.is_empty() || find_open_tag(section, 0, "<readcomments").is_none() {
+        return section.to_owned();
     }
+    let mut out = section.to_owned();
+    prune_tag_matching(&mut out, "<Comment", "</Comment>", removed_uuids);
+    prune_tag_matching(&mut out, "<readcomment", "</readcomment>", removed_uuids);
+    prune_empty_elements(&mut out, "<readcommentsOnPage", "</readcommentsOnPage>");
+    prune_empty_elements(&mut out, "<readcomments", "</readcomments>");
     out
 }
 
@@ -1751,47 +2222,53 @@ fn title_type_label(tag: &str) -> &str {
         "polygon" => "Polygon",
         "polyline" => "PolyLine",
         "stamp" => "Stamp",
+        "fileattachment" => "FileAttachment",
         other => other,
     }
 }
 
-fn serialize_annot_item(
+fn insert_geometry_attrs(doc: &Document, d: &Dict, attrs: &mut BTreeMap<String, String>) {
+    let quads = nums_of(doc, d.get(b"QuadPoints"));
+    if !quads.is_empty() {
+        attrs.insert("coords".into(), quads.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(","));
+    }
+    let line = nums_of(doc, d.get(b"L"));
+    if line.len() == 4 {
+        attrs.insert("start".into(), format!("{},{}", n(line[0]), n(line[1])));
+        attrs.insert("end".into(), format!("{},{}", n(line[2]), n(line[3])));
+    }
+    if let Some(le) = d.get(b"LE").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned())
+        && le.len() == 2
+    {
+        let nm = |o: &Object| o.as_name().map(|x| String::from_utf8_lossy(x).into_owned()).unwrap_or_else(|| "None".into());
+        attrs.insert("head".into(), nm(&le[0]));
+        attrs.insert("tail".into(), nm(&le[1]));
+    }
+    let cl = nums_of(doc, d.get(b"CL"));
+    if cl.len() == 4 || cl.len() == 6 {
+        attrs.insert("callout".into(), cl.iter().map(|v| n(*v)).collect::<Vec<_>>().join(","));
+        if let Some(le) = d.get(b"LE").and_then(|o| doc.resolve(o).as_name().map(|x| String::from_utf8_lossy(x).into_owned())) {
+            attrs.insert("head".into(), le);
+        }
+    }
+}
+
+fn collect_annot_attrs(
     doc: &Document,
     annot: &OwnedAnnot,
-    identity: &ReviewerIdentity,
-    when: DateTime<FixedOffset>,
-    preserve_creation: Option<&str>,
-) -> String {
+    review_author: &str,
+    create_pdf_date: &str,
+    mod_pdf_date: &str,
+    norm_rect: [f64; 4],
+) -> BTreeMap<String, String> {
     let d = &annot.dict;
-    let review_author = identity.review_author();
-    let guid = format!("{}-{}", annot.page, annot.uuid);
-    let pub_date = format_rfc2822_review(when);
-    let mod_pdf_date = format_pdf_date_review(when);
-    let create_pdf_date = preserve_creation
-        .map(str::to_owned)
-        .or_else(|| text_of(doc, d, b"CreationDate").filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| mod_pdf_date.clone());
-
-    let contents = text_of(doc, d, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
-    let desc_xhtml = build_description_xhtml(&contents);
-    let desc_escaped = esc(&desc_xhtml);
-
-    let rss_title = xml_escape_ascii(&format!("{} Annotation by {review_author}", title_type_label(annot.tag)));
-    let rss_author = xml_escape_ascii(&review_author);
-
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
-    let rect = nums_of(doc, d.get(b"Rect"));
-    let norm_rect = if rect.len() == 4 {
-        [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])]
-    } else {
-        [0.0, 0.0, 24.0, 24.0]
-    };
     attrs.insert("rect".into(), format!("{:.6},{:.6},{:.6},{:.6}", norm_rect[0], norm_rect[1], norm_rect[2], norm_rect[3]));
     attrs.insert("page".into(), annot.page.to_string());
     attrs.insert("name".into(), annot.uuid.clone());
-    attrs.insert("title".into(), review_author);
-    attrs.insert("creationdate".into(), create_pdf_date);
-    attrs.insert("date".into(), mod_pdf_date);
+    attrs.insert("title".into(), review_author.to_owned());
+    attrs.insert("creationdate".into(), create_pdf_date.to_owned());
+    attrs.insert("date".into(), mod_pdf_date.to_owned());
 
     let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(4);
     attrs.insert("flags".into(), format_flags(flags));
@@ -1828,42 +2305,16 @@ fn serialize_annot_item(
     if let Some(model) = text_of(doc, d, b"StateModel").filter(|s| !s.is_empty()) {
         attrs.insert("statemodel".into(), model);
     }
-    let quads = nums_of(doc, d.get(b"QuadPoints"));
-    if !quads.is_empty() {
-        attrs.insert("coords".into(), quads.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(","));
-    }
-    let line = nums_of(doc, d.get(b"L"));
-    if line.len() == 4 {
-        attrs.insert("start".into(), format!("{},{}", n(line[0]), n(line[1])));
-        attrs.insert("end".into(), format!("{},{}", n(line[2]), n(line[3])));
-    }
-    if let Some(le) = d.get(b"LE").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned())
-        && le.len() == 2
-    {
-        let nm = |o: &Object| o.as_name().map(|x| String::from_utf8_lossy(x).into_owned()).unwrap_or_else(|| "None".into());
-        attrs.insert("head".into(), nm(&le[0]));
-        attrs.insert("tail".into(), nm(&le[1]));
-    }
-    let cl = nums_of(doc, d.get(b"CL"));
-    if cl.len() == 4 || cl.len() == 6 {
-        attrs.insert("callout".into(), cl.iter().map(|v| n(*v)).collect::<Vec<_>>().join(","));
-        if let Some(le) = d.get(b"LE").and_then(|o| doc.resolve(o).as_name().map(|x| String::from_utf8_lossy(x).into_owned())) {
-            attrs.insert("head".into(), le);
-        }
-    }
+    insert_geometry_attrs(doc, d, &mut attrs);
+    attrs
+}
 
-    // Collect additional XFDF formatting attributes (border width/style/dashes, symbol, fringe, etc.).
-    let mut extra_fmt = String::new();
-    format_attrs(doc, d, &annot.subtype, &mut extra_fmt);
-
-    let mut attr_str = attrs.iter().map(|(k, v)| format!("{k}=\"{}\"", esc(v))).collect::<Vec<_>>().join(" ");
-    if !extra_fmt.is_empty() {
-        attr_str.push_str(&extra_fmt);
-    }
-    let _ = write!(attr_str, " xmlns:m=\"{XFDF_NS}\"");
-
-    // Child elements inside `<m:{tag}>`.
+fn build_annot_children(doc: &Document, annot: &OwnedAnnot, contents: &str, norm_rect: [f64; 4]) -> String {
+    let d = &annot.dict;
     let mut children = String::new();
+    if annot.subtype == b"FreeText" && !contents.is_empty() {
+        let _ = write!(children, "<m:contents>{}</m:contents>", xml_escape_ascii(contents));
+    }
     if let Some(da) = text_of(doc, d, b"DA").filter(|s| !s.is_empty()) {
         let _ = write!(children, "<m:defaultappearance>{}</m:defaultappearance>", esc(&da));
     }
@@ -1886,15 +2337,65 @@ fn serialize_annot_item(
         let _ = write!(children, "<m:vertices>{}</m:vertices>", format_pairs(&vpts));
     }
 
-    let popup_rect = d
-        .get(b"Popup")
-        .map(|p| doc.resolve(p))
-        .and_then(|p| p.as_dict().cloned())
+    let popup_dict = d.get(b"Popup").map(|p| doc.resolve(p)).and_then(|p| p.as_dict().cloned());
+    let popup_open = popup_dict.as_ref().and_then(|pd| pd.get(b"Open")).is_some_and(|o| matches!(&*doc.resolve(o), Object::Bool(true)));
+    let popup_rect = popup_dict
+        .as_ref()
         .map(|pd| nums_of(doc, pd.get(b"Rect")))
         .filter(|r| r.len() == 4)
         .map(|r| format!("{:.6},{:.6},{:.6},{:.6}", r[0], r[1], r[2], r[3]))
         .unwrap_or_else(|| format!("{:.6},{:.6},{:.6},{:.6}", annot.page_width, norm_rect[3] - 114.0, annot.page_width + 204.0, norm_rect[3]));
-    let _ = writeln!(children, "<m:popup rect=\"{popup_rect}\"/>");
+    if popup_open {
+        let _ = writeln!(children, "<m:popup open=\"yes\" rect=\"{popup_rect}\"/>");
+    } else {
+        let _ = writeln!(children, "<m:popup rect=\"{popup_rect}\"/>");
+    }
+    children
+}
+
+fn serialize_annot_item(
+    doc: &Document,
+    annot: &OwnedAnnot,
+    identity: &ReviewerIdentity,
+    when: DateTime<FixedOffset>,
+    preserve_creation: Option<&str>,
+) -> String {
+    let d = &annot.dict;
+    let review_author = identity.review_author();
+    let guid = format!("{}-{}", annot.page, annot.uuid);
+    let pub_date = format_rfc2822_review(when);
+    let mod_pdf_date = format_pdf_date_review(when);
+    let create_pdf_date = preserve_creation
+        .map(str::to_owned)
+        .or_else(|| text_of(doc, d, b"CreationDate").filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| mod_pdf_date.clone());
+
+    let contents = text_of(doc, d, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
+    let desc_xhtml = build_description_xhtml(&contents);
+    let desc_escaped = esc(&desc_xhtml);
+
+    let rss_title = xml_escape_ascii(&format!("{} Annotation by {review_author}", title_type_label(annot.tag)));
+    let rss_author = xml_escape_ascii(&review_author);
+
+    let rect = nums_of(doc, d.get(b"Rect"));
+    let norm_rect = if rect.len() == 4 {
+        [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])]
+    } else {
+        [0.0, 0.0, 24.0, 24.0]
+    };
+    let attrs = collect_annot_attrs(doc, annot, &review_author, &create_pdf_date, &mod_pdf_date, norm_rect);
+
+    // Collect additional XFDF formatting attributes (border width/style/dashes, symbol, fringe, etc.).
+    let mut extra_fmt = String::new();
+    format_attrs(doc, d, &annot.subtype, &mut extra_fmt);
+
+    let mut attr_str = attrs.iter().map(|(k, v)| format!("{k}=\"{}\"", esc(v))).collect::<Vec<_>>().join(" ");
+    if !extra_fmt.is_empty() {
+        attr_str.push_str(&extra_fmt);
+    }
+    let _ = write!(attr_str, " xmlns:m=\"{XFDF_NS}\"");
+
+    let children = build_annot_children(doc, annot, &contents, norm_rect);
 
     format!(
         "<item><title>{rss_title}</title>\n\
@@ -2297,5 +2798,427 @@ mod tests {
         assert!(bob_out.contains(r#"inreplyto="u-caret""#));
         assert!(bob_out.contains(r#"state="Accepted""#));
         assert!(bob_out.contains(r#"statemodel="Review""#));
+    }
+
+    #[test]
+    fn rfc2822_handles_non_ascii_without_panic_and_parses_utc() {
+        // Multi-byte UTF-8 inputs where `len - 6` lands inside a codepoint must never panic.
+        assert_eq!(parse_rfc2822_review("测试日期时间"), None);
+        assert_eq!(parse_rfc2822_review("中文+08:00"), None);
+        assert_eq!(parse_rfc2822_review("你好"), None);
+
+        let utc_dt = parse_rfc2822_review("Fri, 18 Dec 2026 02:30:14 UTC").expect("must parse UTC");
+        assert_eq!(utc_dt, fixed_time(14));
+        let lower_utc = parse_rfc2822_review("Fri, 18 Dec 2026 02:30:14 utc").expect("must parse lowercase utc");
+        assert_eq!(lower_utc, fixed_time(14));
+    }
+
+    #[test]
+    fn email_to_xml_filename_normalizes_to_lowercase() {
+        assert_eq!(email_to_xml_filename("Alice.Smith@Example.COM").unwrap(), "alice.smith.at.example.com.xml");
+        assert_eq!(email_to_xml_filename("  BOB@ACME.ORG  ").unwrap(), "bob.at.acme.org.xml");
+    }
+
+    #[test]
+    fn is_owned_by_me_rejects_foreign_in_session_and_authorless_embedded_and_recovers_auto_pull() {
+        let alice = ReviewerIdentity::new("Alice", "alice@example.com");
+        let mut tracker = SyncTracker::default();
+        tracker.remote_others.insert("auto-pulled-mine".into());
+        tracker.remote_others.insert("bobs-remote".into());
+        tracker.initial_embedded.insert("embedded-authorless".into(), String::new());
+        tracker.initial_embedded.insert("embedded-bob".into(), "Bob (bob@example.com)".into());
+        tracker.initial_embedded.insert("embedded-alice".into(), "Alice (alice@example.com)".into());
+
+        let mut server_mine = HashSet::new();
+        server_mine.insert("auto-pulled-mine".into());
+
+        // Auto-pull-before-email recovery: `existing_server_mine` overrides `remote_others`.
+        assert!(is_owned_by_me("auto-pulled-mine", "Alice (alice@example.com)", &alice, &tracker, Some(&server_mine)));
+        assert!(!is_owned_by_me("bobs-remote", "Bob (bob@example.com)", &alice, &tracker, Some(&server_mine)));
+
+        // Pre-existing PDF annotations: never claim authorless or foreign ones.
+        assert!(!is_owned_by_me("embedded-authorless", "", &alice, &tracker, None));
+        assert!(!is_owned_by_me("embedded-bob", "Bob (bob@example.com)", &alice, &tracker, None));
+        assert!(is_owned_by_me("embedded-alice", "Alice (alice@example.com)", &alice, &tracker, None));
+
+        // In-session annotations: claim mine or authorless, NEVER claim a foreign imported comment.
+        assert!(is_owned_by_me("new-mine", "Alice (alice@example.com)", &alice, &tracker, None));
+        assert!(is_owned_by_me("new-no-author", "", &alice, &tracker, None));
+        assert!(!is_owned_by_me("imported-charlie", "Charlie (charlie@example.com)", &alice, &tracker, None));
+    }
+
+    #[test]
+    fn multi_machine_publish_preserves_unpulled_items_across_repeated_publishes() {
+        let meta = SharedReviewMetadata {
+            mode: ReviewMode::SharedFolder,
+            review_id: "rev-mm".into(),
+            initiator: "lead@example.com".into(),
+            source_uri: "file:///tmp/rev".into(),
+            driver: String::new(),
+            version_info: "26".into(),
+            server_dir: "/tmp/rev".into(),
+        };
+        let alice = ReviewerIdentity::new("Alice", "alice@example.com");
+        let existing_server_xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Comments by alice@example.com</title>
+<lastBuildDate>Fri, 18 Dec 2026 10:00:00 +08:00</lastBuildDate>
+<item><title>Text Annotation by Alice (alice@example.com)</title>
+<guid>0-machine-b-note</guid><author>Alice (alice@example.com)</author>
+<description>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;body xmlns=&quot;http://www.w3.org/1999/xhtml&quot;&gt;&lt;p&gt;&lt;span&gt;From Machine B&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;</description>
+<pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text color="#ffd100" creationdate="D:20261218100000+08'00'" date="D:20261218100000+08'00'" flags="print" icon="Comment" name="machine-b-note" page="0" rect="10,100,34,124" reftype="R" subject="Sticky Note" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"><m:popup rect="612,10,816,124"/></m:text>
+</item>
+</channel></rss>"##;
+
+        let mut doc = blank_pdf_with_review(None);
+        let mut tracker = SyncTracker::from_document(&doc);
+        let note_shape = Shape::Note { at: [50.0, 500.0], icon: NoteIcon::Comment };
+        add_annotation(
+            &mut doc,
+            &NewAnnotation {
+                page: 0,
+                style: Style::default_for(&note_shape),
+                shape: note_shape,
+                contents: "From Machine A #1".into(),
+                author: alice.review_author(),
+            },
+            &Meta { date: Some("D:20261218100100+08'00'".into()), id: "machine-a-1".into() },
+        )
+        .unwrap();
+
+        let plan1 = plan_publish_xml(
+            &doc,
+            &PublishRequest {
+                review: &meta,
+                pdf_name: "spec.pdf",
+                identity: &alice,
+                existing_my_xml: Some(existing_server_xml),
+                other_xmls: &[],
+                tracker: &tracker,
+                now: fixed_time(10),
+                force_delete: false,
+            },
+        )
+        .unwrap();
+        let xml1 = plan1.xml.expect("publish #1 must emit XML");
+        assert!(xml1.contains("machine-b-note"), "publish #1 must keep unpulled Machine B comment");
+        assert!(xml1.contains("machine-a-1"));
+        assert!(!plan1.synced_mine.contains("machine-b-note"), "unpulled item must NOT be adopted into remote_mine");
+
+        tracker.remote_mine = plan1.synced_mine;
+        tracker.mine_fingerprints = plan1.mine_fingerprints;
+
+        // Add a second comment on Machine A and publish again without pulling Machine B's comment.
+        let note2 = Shape::Note { at: [80.0, 400.0], icon: NoteIcon::Comment };
+        add_annotation(
+            &mut doc,
+            &NewAnnotation {
+                page: 0,
+                style: Style::default_for(&note2),
+                shape: note2,
+                contents: "From Machine A #2".into(),
+                author: alice.review_author(),
+            },
+            &Meta { date: Some("D:20261218100200+08'00'".into()), id: "machine-a-2".into() },
+        )
+        .unwrap();
+
+        let plan2 = plan_publish_xml(
+            &doc,
+            &PublishRequest {
+                review: &meta,
+                pdf_name: "spec.pdf",
+                identity: &alice,
+                existing_my_xml: Some(&xml1),
+                other_xmls: &[],
+                tracker: &tracker,
+                now: fixed_time(20),
+                force_delete: false,
+            },
+        )
+        .unwrap();
+        assert!(plan2.deleted.is_empty(), "publish #2 must not delete unpulled Machine B comment");
+        let xml2 = plan2.xml.expect("publish #2 must emit XML");
+        assert!(xml2.contains("machine-b-note"), "Machine B comment must survive publish #2");
+        assert!(xml2.contains("machine-a-1"));
+        assert!(xml2.contains("machine-a-2"));
+    }
+
+    #[test]
+    fn malformed_xml_pull_does_not_wipe_previously_synced_comments() {
+        let mut doc = blank_pdf_with_review(None);
+        let alice_xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Alice</title>
+<item><guid>0-alice-keep</guid><author>Alice (alice@example.com)</author>
+<description>Keep me</description><pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text color="#ffd100" name="alice-keep" page="0" rect="10,100,34,124" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/>
+</item></channel></rss>"##;
+
+        let rep1 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: alice_xml.into(), is_mine: false }],
+            &SyncTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(rep1.added, 1);
+
+        let tracker = SyncTracker { remote_others: rep1.remote_others.clone(), ..Default::default() };
+        // Transient SMB read returns truncated / malformed XML.
+        let rep2 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: "<rss><channel><item>truncated".into(), is_mine: false }],
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(rep2.removed, 0, "malformed XML must never wipe previously synced comments");
+        assert!(!rep2.warnings.is_empty());
+        assert!(rep2.remote_others.contains("alice-keep"), "tracker must preserve previously synced UUIDs");
+        assert_eq!(summaries(&doc).len(), 1);
+    }
+
+    #[test]
+    fn delete_guard_protects_multi_hop_reply_chains_and_replace_text_groups() {
+        let meta = SharedReviewMetadata {
+            mode: ReviewMode::SharedFolder,
+            review_id: "rev-guard".into(),
+            initiator: "lead@example.com".into(),
+            source_uri: "file:///tmp/rev".into(),
+            driver: String::new(),
+            version_info: "26".into(),
+            server_dir: "/tmp/rev".into(),
+        };
+        let alice = ReviewerIdentity::new("Alice", "alice@example.com");
+        // Alice's server XML holds:
+        // 1. Multi-hop chain: `a-root` <- `a-sub` (Alice reply), and Bob replied to `a-sub`.
+        // 2. Replace Text group: `a-caret` <- `a-strike` (Group), and Bob replied to `a-caret`.
+        let alice_xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Alice</title>
+<lastBuildDate>Fri, 18 Dec 2026 10:00:00 +08:00</lastBuildDate>
+<item><guid>0-a-root</guid><author>Alice</author><description>Root</description><pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text name="a-root" page="0" rect="10,100,34,124" reftype="R" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-a-sub</guid><author>Alice</author><description>Sub</description><pubDate>Fri, 18 Dec 2026 10:01:00 +08:00</pubDate>
+<m:text inreplyto="a-root" name="a-sub" page="0" rect="10,100,34,124" reftype="R" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-a-caret</guid><author>Alice</author><description>New text</description><pubDate>Fri, 18 Dec 2026 10:02:00 +08:00</pubDate>
+<m:caret name="a-caret" page="0" rect="50,200,60,210" reftype="R" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-a-strike</guid><author>Alice</author><description></description><pubDate>Fri, 18 Dec 2026 10:02:00 +08:00</pubDate>
+<m:strikeout inreplyto="a-caret" name="a-strike" page="0" rect="20,200,50,210" reftype="Group" title="Alice (alice@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+</channel></rss>"##;
+
+        let bob_xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Bob</title>
+<item><guid>0-b-r1</guid><author>Bob</author><description>Reply to sub</description><pubDate>Fri, 18 Dec 2026 10:05:00 +08:00</pubDate>
+<m:text inreplyto="a-sub" name="b-r1" page="0" rect="10,100,34,124" reftype="R" title="Bob (bob@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-b-r2</guid><author>Bob</author><description>Reply to caret</description><pubDate>Fri, 18 Dec 2026 10:06:00 +08:00</pubDate>
+<m:text inreplyto="a-caret" name="b-r2" page="0" rect="50,200,74,224" reftype="R" title="Bob (bob@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+</channel></rss>"##;
+
+        // Empty doc: Alice deleted all four comments locally.
+        let doc = blank_pdf_with_review(None);
+        let mut tracker = SyncTracker::default();
+        for id in ["a-root", "a-sub", "a-caret", "a-strike"] {
+            tracker.remote_mine.insert(id.into());
+        }
+
+        let plan = plan_publish_xml(
+            &doc,
+            &PublishRequest {
+                review: &meta,
+                pdf_name: "spec.pdf",
+                identity: &alice,
+                existing_my_xml: Some(alice_xml),
+                other_xmls: &[("bob.at.example.com.xml".into(), bob_xml.into())],
+                tracker: &tracker,
+                now: fixed_time(30),
+                force_delete: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.blocked_deletes.len(), 2);
+        assert!(plan.deleted.is_empty(), "a-root (ancestor), a-sub, a-caret, and a-strike (Group) must ALL be protected: {:?}", plan.deleted);
+        assert!(plan.xml.is_none());
+    }
+
+    #[test]
+    fn pull_preserves_unpublished_local_edits_and_deletions_of_my_comments() {
+        let mut doc = blank_pdf_with_review(None);
+        let bob_xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Bob</title>
+<item><guid>0-bob-edit</guid><author>Bob (bob@example.com)</author>
+<description>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;body xmlns=&quot;http://www.w3.org/1999/xhtml&quot;&gt;&lt;p&gt;&lt;span&gt;Server original&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;</description>
+<pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text color="#ffd100" icon="Comment" name="bob-edit" page="0" rect="10,100,34,124" subject="Sticky Note" title="Bob (bob@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/>
+</item>
+<item><guid>0-bob-del</guid><author>Bob (bob@example.com)</author>
+<description>&lt;?xml version=&quot;1.0&quot;?&gt;&lt;body xmlns=&quot;http://www.w3.org/1999/xhtml&quot;&gt;&lt;p&gt;&lt;span&gt;Delete locally&lt;/span&gt;&lt;/p&gt;&lt;/body&gt;</description>
+<pubDate>Fri, 18 Dec 2026 10:01:00 +08:00</pubDate>
+<m:text color="#ffd100" icon="Comment" name="bob-del" page="0" rect="50,100,74,124" subject="Sticky Note" title="Bob (bob@example.com)" xmlns:m="http://ns.adobe.com/xfdf/"/>
+</item></channel></rss>"##;
+
+        let files = vec![ReviewFileInput { filename: "bob.at.example.com.xml".into(), xml: bob_xml.into(), is_mine: true }];
+        let rep1 = sync_from_review_files_with_tracker(&mut doc, &files, &SyncTracker::default()).unwrap();
+        assert_eq!(rep1.added, 2);
+
+        let tracker = SyncTracker { remote_mine: rep1.remote_mine.clone(), mine_fingerprints: rep1.mine_fingerprints.clone(), ..Default::default() };
+
+        // Locally edit `bob-edit` and delete `bob-del`.
+        let edit_idx = summaries(&doc).iter().find(|s| s.name.as_deref() == Some("bob-edit")).unwrap().index;
+        set_contents(&mut doc, 0, edit_idx, "Local draft edit", &Meta { date: None, id: "tmp".into() }).unwrap();
+        let del_idx = summaries(&doc).iter().find(|s| s.name.as_deref() == Some("bob-del")).unwrap().index;
+        delete_annotation(&mut doc, 0, del_idx).unwrap();
+
+        // Re-pull with unchanged server XML: neither overwrite the local edit nor resurrect the delete!
+        let rep2 = sync_from_review_files_with_tracker(&mut doc, &files, &tracker).unwrap();
+        assert_eq!(rep2.added, 0);
+        assert_eq!(rep2.updated, 0);
+        assert_eq!(rep2.removed, 0);
+        assert_eq!(rep2.unchanged, 2);
+        let list = summaries(&doc);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name.as_deref(), Some("bob-edit"));
+        assert_eq!(list[0].contents.as_deref(), Some("Local draft edit"));
+
+        // Pending changes still detect both the local edit and the local deletion.
+        let bob = ReviewerIdentity::new("Bob", "bob@example.com");
+        let after_tracker = SyncTracker { remote_mine: rep2.remote_mine, mine_fingerprints: rep2.mine_fingerprints, ..Default::default() };
+        let pending = pending_changes(&doc, &bob, &after_tracker);
+        assert_eq!(pending.updated, 1);
+        assert_eq!(pending.deleted, 1);
+    }
+
+    #[test]
+    fn build_comment_threads_sorts_replies_and_status_across_timezones() {
+        // `+08:00` 10:00 = 02:00 UTC (earlier); `+00:00` 03:00 = 03:00 UTC (later).
+        // Naive string comparison wrongly puts "03:00" before "10:00".
+        let xml = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Mixed TZ</title>
+<item><guid>0-root</guid><author>Alice</author><description>Root</description><pubDate>Fri, 18 Dec 2026 01:00:00 UTC</pubDate>
+<m:text creationdate="D:20261218010000Z" date="D:20261218010000Z" name="root" page="0" rect="10,10,34,34" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-r-earlier</guid><author>Alice</author><description>First reply</description><pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text creationdate="D:20261218100000+08'00'" date="D:20261218100000+08'00'" inreplyto="root" name="r-earlier" page="0" rect="10,10,34,34" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-r-later</guid><author>Bob</author><description>Second reply</description><pubDate>Fri, 18 Dec 2026 03:00:00 UTC</pubDate>
+<m:text creationdate="D:20261218030000Z" date="D:20261218030000Z" inreplyto="root" name="r-later" page="0" rect="10,10,34,34" title="Bob" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-st-earlier</guid><author>Alice</author><description>Accepted</description><pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text creationdate="D:20261218100000+08'00'" date="D:20261218100000+08'00'" inreplyto="root" name="st-earlier" page="0" rect="10,10,34,34" state="Accepted" statemodel="Review" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>0-st-later</guid><author>Bob</author><description>Completed</description><pubDate>Fri, 18 Dec 2026 03:00:00 UTC</pubDate>
+<m:text creationdate="D:20261218030000Z" date="D:20261218030000Z" inreplyto="root" name="st-later" page="0" rect="10,10,34,34" state="Completed" statemodel="Review" title="Bob" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+</channel></rss>"##;
+
+        let parsed = parse_review_xml(xml, "mixed.xml", false).unwrap();
+        let threads = build_comment_threads(&parsed.items);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].replies.iter().map(|r| r.uuid.as_str()).collect::<Vec<_>>(), vec!["r-earlier", "r-later"]);
+        assert_eq!(threads[0].review_status, "Completed");
+    }
+
+    #[test]
+    fn pull_relinks_irt_when_locked_parent_updates_and_handles_split_and_xhtml_edge_cases() {
+        let mut doc = blank_pdf_with_review(None);
+        let v1 = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Alice</title>
+<item><guid>0-locked-parent</guid><author>Alice</author><description>v1</description><pubDate>Fri, 18 Dec 2026 10:00:00 +08:00</pubDate>
+<m:text flags="locked,print" name="locked-parent" page="0" rect="10,100,34,124" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"><m:contents/></m:text></item>
+<item><guid>0-child-reply</guid><author>Bob</author><description>reply</description><pubDate>Fri, 18 Dec 2026 10:01:00 +08:00</pubDate>
+<m:text inreplyto="locked-parent" name="child-reply" page="0" rect="10,100,34,124" title="Bob" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+</channel></rss>"##;
+        let rep1 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: v1.into(), is_mine: false }],
+            &SyncTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(rep1.added, 2);
+        // Empty `<m:contents/>` must not hide `<description>`.
+        assert_eq!(summaries(&doc).iter().find(|s| s.name.as_deref() == Some("locked-parent")).unwrap().contents.as_deref(), Some("v1"));
+
+        // Update locked parent's text and move it to page 1; unchanged child reply's `/IRT` must relink!
+        let v2 = v1
+            .replace("<description>v1</description>", "<description>v2</description>")
+            .replace(r#"page="0" rect="10,100,34,124" title="Alice""#, r#"page="1" rect="10,100,34,124" title="Alice""#);
+        let tracker = SyncTracker { remote_others: rep1.remote_others, ..Default::default() };
+        let rep2 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: v2, is_mine: false }],
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(rep2.updated, 1);
+        assert_eq!(rep2.unchanged, 1);
+        let list = summaries(&doc);
+        let parent = list.iter().find(|s| s.name.as_deref() == Some("locked-parent")).unwrap();
+        let reply = list.iter().find(|s| s.name.as_deref() == Some("child-reply")).unwrap();
+        assert_eq!(parent.page, 1);
+        assert_eq!(parent.contents.as_deref(), Some("v2"));
+        assert_eq!(reply.parent, Some((parent.page, parent.index)));
+
+        // Description parsing: `<br/>`, `<br>`, and plain `a < b`.
+        assert_eq!(parse_description_xhtml("<body><p><span>Line 1<br/>Line 2</span></p></body>"), "Line 1\nLine 2");
+        assert_eq!(parse_description_xhtml("<p>Line 1<br>Line 2</p>"), "Line 1\nLine 2");
+        assert_eq!(parse_description_xhtml("a < b"), "a < b");
+
+        // Split & prune with comments, CDATA, `<item ...>`, and footer `<readcomments xmlns=...>`.
+        let tricky = r#"<?xml version="1.0"?><rss version="2.0"><channel><!-- <item>fake</item> -->
+<item id="1"><description><![CDATA[</item>]]></description><guid>abc-def</guid><m:freetext callout="1,2,3,4" page="0" rect="1,2,30,40" xmlns:m="http://ns.adobe.com/xfdf/"><m:contents-richtext><body><p>Rich body</p></body></m:contents-richtext></m:freetext></item >
+<readcomments xmlns="urn:test"><readcommentsOnPage pagenum="0"><Comment>u1</Comment></readcommentsOnPage><readcommentsOnPage pagenum="1"/></readcomments>
+</channel></rss>"#;
+        let (header, items, footer) = split_xml_header_and_items(tricky).unwrap();
+        assert!(header.contains("<!-- <item>fake</item> -->"));
+        assert_eq!(items.len(), 1);
+        assert!(footer.contains("<readcomments"));
+        let parsed_item = parse_single_item_snippet(&items[0], "t.xml").unwrap();
+        assert_eq!(parsed_item.uuid, "abc-def");
+        assert_eq!(parsed_item.intent, "FreeTextCallout");
+        assert_eq!(parsed_item.contents, "Rich body");
+        let pruned_footer = prune_readcomments(&footer, &HashSet::from(["u1".to_owned()]));
+        assert!(!pruned_footer.contains("<readcomments"));
+    }
+
+    #[test]
+    fn serialize_emits_freetext_contents_and_open_popup() {
+        let meta = SharedReviewMetadata {
+            mode: ReviewMode::SharedFolder,
+            review_id: "rev-ser".into(),
+            initiator: "lead@example.com".into(),
+            source_uri: "file:///tmp/rev".into(),
+            driver: String::new(),
+            version_info: "26".into(),
+            server_dir: "/tmp/rev".into(),
+        };
+        let alice = ReviewerIdentity::new("Alice", "alice@example.com");
+        let mut doc = blank_pdf_with_review(None);
+        let ft = Shape::TextBox { rect: [40.0, 500.0, 200.0, 560.0], font_size: 12.0 };
+        add_annotation(
+            &mut doc,
+            &NewAnnotation { page: 0, style: Style::default_for(&ft), shape: ft, contents: "Callout box text".into(), author: alice.review_author() },
+            &Meta { date: Some("D:20261218100000+08'00'".into()), id: "u-ft".into() },
+        )
+        .unwrap();
+        let note = Shape::Note { at: [60.0, 400.0], icon: NoteIcon::Key };
+        add_annotation(
+            &mut doc,
+            &NewAnnotation { page: 0, style: Style::default_for(&note), shape: note, contents: "Open note".into(), author: alice.review_author() },
+            &Meta { date: Some("D:20261218100000+08'00'".into()), id: "u-open-note".into() },
+        )
+        .unwrap();
+        let note_ref = find_by_name(&doc, "u-open-note").unwrap();
+        let popup_ref = doc.get(note_ref).as_dict().unwrap().reference(b"Popup").unwrap();
+        doc.update_dict(popup_ref, |d| d.set(b"Open".to_vec(), Object::Bool(true))).unwrap();
+
+        let plan = plan_publish_xml(
+            &doc,
+            &PublishRequest {
+                review: &meta,
+                pdf_name: "spec.pdf",
+                identity: &alice,
+                existing_my_xml: None,
+                other_xmls: &[],
+                tracker: &SyncTracker::default(),
+                now: fixed_time(10),
+                force_delete: false,
+            },
+        )
+        .unwrap();
+        let xml = plan.xml.expect("must emit XML");
+        assert!(xml.contains("<m:contents>Callout box text</m:contents>"), "FreeText must emit <m:contents>: {xml}");
+        assert!(xml.contains(r#"<m:popup open="yes" rect="#), "open popup must emit open=\"yes\": {xml}");
     }
 }

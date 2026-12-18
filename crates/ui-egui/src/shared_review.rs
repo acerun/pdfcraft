@@ -50,7 +50,7 @@ pub struct SharedReviewViewState {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ReviewJobResult {
     Check { auto: bool, result: Result<Vec<ReviewFileInput>, String> },
-    Publish { force_delete: bool, result: Result<PublishOutcome, String> },
+    Publish { force_delete: bool, result: Result<Box<PublishOutcome>, String> },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,7 +153,13 @@ fn read_review_dir(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_folder_for_publish(dir: &Path, expected_filename: &str) -> Result<(Option<(Vec<u8>, String)>, Vec<(String, String)>), String> {
+struct FolderPublishInputs {
+    existing_my: Option<(Vec<u8>, String)>,
+    other_xmls: Vec<(String, String)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_folder_for_publish(dir: &Path, expected_filename: &str) -> Result<FolderPublishInputs, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| {
         crate::i18n::fmt(
             tl!("Couldn't reach the shared review folder ({path}): {error}"),
@@ -186,7 +192,7 @@ fn read_folder_for_publish(dir: &Path, expected_filename: &str) -> Result<(Optio
         }
     }
     other_xmls.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok((existing_my, other_xmls))
+    Ok(FolderPublishInputs { existing_my, other_xmls })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -237,7 +243,7 @@ fn write_review_xml(target_path: &Path, filename: &str, bytes: &[u8]) -> Result<
 fn run_publish_job(job: PublishJob) -> Result<PublishOutcome, String> {
     crate::i18n::set_current(job.lang);
     let expected_filename = job.identity.xml_filename().map_err(|e| e.to_string())?;
-    let (existing_my, other_xmls) = read_folder_for_publish(&job.folder, &expected_filename)?;
+    let FolderPublishInputs { existing_my, other_xmls } = read_folder_for_publish(&job.folder, &expected_filename)?;
     let now = datetime_from_unix(job.unix, job.offset);
     let req = PublishRequest {
         review: &job.meta,
@@ -381,7 +387,7 @@ impl PdfCraftApp {
         }
         let lang = crate::i18n::current();
         self.review_jobs.submit(id, Default::default(), move |cancel| {
-            let result = pdfcraft_engine::guard(|| read_review_dir(Path::new(&folder), my_filename.as_deref(), &cancel, lang)).unwrap_or_else(|m| {
+            let result = pdfcraft_engine::guard(|| read_review_dir(Path::new(&folder), my_filename.as_deref(), cancel, lang)).unwrap_or_else(|m| {
                 crate::i18n::set_current(lang);
                 Err(crate::i18n::fmt(tl!("That didn't work: an internal error stopped it ({m})."), &[("m", m.as_str())]))
             });
@@ -407,7 +413,7 @@ impl PdfCraftApp {
             }
             let lang = job.lang;
             self.review_jobs.submit(id, Default::default(), move |_| {
-                let result = pdfcraft_engine::guard(|| run_publish_job(job)).unwrap_or_else(|m| {
+                let result = pdfcraft_engine::guard(|| run_publish_job(job).map(Box::new)).unwrap_or_else(|m| {
                     crate::i18n::set_current(lang);
                     Err(crate::i18n::fmt(tl!("That didn't work: an internal error stopped it ({m})."), &[("m", m.as_str())]))
                 });
@@ -581,7 +587,7 @@ impl PdfCraftApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn apply_shared_review_publish(&mut self, id: DocId, force_delete: bool, result: Result<PublishOutcome, String>) {
+    fn apply_shared_review_publish(&mut self, id: DocId, force_delete: bool, result: Result<Box<PublishOutcome>, String>) {
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.shared_review.busy = None;
         }

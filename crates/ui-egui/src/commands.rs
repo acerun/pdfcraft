@@ -404,24 +404,30 @@ impl PdfCraftApp {
         match spec.needs {
             commands::Needs::Undo => tl!("Nothing to undo").to_string(),
             commands::Needs::Redo => tl!("Nothing to redo").to_string(),
-            commands::Needs::FillForms | commands::Needs::ImportFields if self.active.is_some() => {
-                tl!("This document has no form fields you can fill in").to_string()
-            }
-            commands::Needs::HasComments if self.active.is_some() => tl!("This document has no comments to flatten").to_string(),
-            commands::Needs::HasFields if self.active.is_some() => tl!("This document has no form fields to flatten").to_string(),
+            _ if self.active.is_some() => self.disabled_reason_for_active(spec).unwrap_or_else(|| self.no_document_reason()),
+            _ => self.no_document_reason(),
+        }
+    }
+
+    fn no_document_reason(&self) -> String {
+        // Documents are open, but Home or the Combine files tab is in front: the command needs
+        // one of the document tabs, not another file (#8918).
+        let msg = if !self.views.is_empty() { tl!("Switch to a document tab first") } else { tl!("Open a document first") };
+        msg.to_string()
+    }
+
+    /// Disabled reason for a command when a document tab is active, or `None` to fall back to the
+    /// tab-state message.
+    fn disabled_reason_for_active(&self, spec: &CommandSpec) -> Option<String> {
+        use commands::Needs;
+        let reason = match spec.needs {
+            Needs::FillForms | Needs::ImportFields => tl!("This document has no form fields you can fill in").to_string(),
+            Needs::HasComments => tl!("This document has no comments to flatten").to_string(),
+            Needs::HasFields => tl!("This document has no form fields to flatten").to_string(),
             // Exporting needs changes and copying allowed, then something to export (#9832).
-            commands::Needs::HasCommentsCopying | commands::Needs::HasFieldsCopying if self.active.is_some() => {
-                match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                    Some(d) if !d.allows_modification() => tl!("The document's security settings don't allow this change").to_string(),
-                    Some(d) if !d.allows_copying() => crate::copy_refused().to_string(),
-                    _ if spec.needs == commands::Needs::HasCommentsCopying => tl!("This document has no comments to export").to_string(),
-                    _ => tl!("This document has no form fields to export").to_string(),
-                }
-            }
-            commands::Needs::HasRedactions if self.active.is_some() => {
-                tl!("There are no redaction marks (mark text, areas or pages first)").to_string()
-            }
-            commands::Needs::Marks(k) if self.active.is_some() => {
+            Needs::HasCommentsCopying | Needs::HasFieldsCopying => self.disabled_reason_for_export(spec.needs),
+            Needs::HasRedactions => tl!("There are no redaction marks (mark text, areas or pages first)").to_string(),
+            Needs::Marks(k) => {
                 let kind = match k {
                     pdfcraft_engine::MarkKind::HeaderFooter => tl!("header or footer"),
                     pdfcraft_engine::MarkKind::Watermark => tl!("watermark"),
@@ -432,50 +438,56 @@ impl PdfCraftApp {
             }
             // Restricted documents ask for their permissions password instead, so only an
             // unprotected or a read-only document gets here.
-            commands::Needs::Security | commands::Needs::ProtectedSecurity if self.active.is_some() => {
-                match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                    Some(d) if !d.allows_security_change() => crate::i18n::fmt(tl!("{name} is read-only"), &[("name", &d.name)]),
-                    _ => tl!("This document isn't password-protected").to_string(),
-                }
-            }
-            commands::Needs::Unlock if self.active.is_some() => tl!("This document has no restrictions to lift").to_string(),
-            commands::Needs::Assembly
-            | commands::Needs::PageExtraction
-            | commands::Needs::Modification
-            | commands::Needs::Annotate
-            | commands::Needs::Import
-                if self.active.is_some() =>
-            {
+            Needs::Security | Needs::ProtectedSecurity => match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
+                Some(d) if !d.allows_security_change() => crate::i18n::fmt(tl!("{name} is read-only"), &[("name", &d.name)]),
+                _ => tl!("This document isn't password-protected").to_string(),
+            },
+            Needs::Unlock => tl!("This document has no restrictions to lift").to_string(),
+            Needs::Assembly | Needs::PageExtraction | Needs::Modification | Needs::Annotate | Needs::Import => {
                 tl!("The document's security settings don't allow this change").to_string()
             }
             // A document that allows copying disables Copy only while nothing is selected (#8557):
             // its security is not why.
-            commands::Needs::Copying if self.active.is_some() => match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                // Preparing a form keeps Copy off a selected comment (#7123): something is selected.
-                Some(d)
-                    if d.allows_copying()
-                        && spec.id == "edit.copy"
-                        && self.is_preparing()
-                        && self
-                            .active
-                            .and_then(|i| self.views.get(i))
-                            .is_some_and(|v| v.session.comments.primary().is_some() && v.selected_text().is_none_or(|t| t.is_empty())) =>
-                {
-                    tl!("Copying isn't available while preparing a form").to_string()
-                }
-                Some(d) if d.allows_copying() => tl!("Select text, a picture or a comment to copy").to_string(),
-                _ => crate::copy_refused().to_string(),
+            Needs::Copying => self.disabled_reason_for_copying(spec),
+            Needs::Printing => crate::print_refused().to_string(),
+            Needs::TwoPageView => tl!("Switch to two-page view first to show the cover page").to_string(),
+            Needs::SharedReview => tl!("This document is not part of a shared review").to_string(),
+            Needs::Document => match spec.id {
+                "view.previous_view" => tl!("No previous view").to_string(),
+                "view.next_view" => tl!("No next view").to_string(),
+                "comment.copy" => tl!("Select a comment to copy").to_string(),
+                _ => return None,
             },
-            commands::Needs::Printing if self.active.is_some() => crate::print_refused().to_string(),
-            commands::Needs::TwoPageView if self.active.is_some() => tl!("Switch to two-page view first to show the cover page").to_string(),
-            commands::Needs::SharedReview if self.active.is_some() => tl!("This document is not part of a shared review").to_string(),
-            commands::Needs::Document if self.active.is_some() && spec.id == "view.previous_view" => tl!("No previous view").to_string(),
-            commands::Needs::Document if self.active.is_some() && spec.id == "view.next_view" => tl!("No next view").to_string(),
-            commands::Needs::Document if self.active.is_some() && spec.id == "comment.copy" => tl!("Select a comment to copy").to_string(),
-            // Documents are open, but Home or the Combine files tab is in front: the command needs
-            // one of the document tabs, not another file (#8918).
-            _ if !self.views.is_empty() => tl!("Switch to a document tab first").to_string(),
-            _ => tl!("Open a document first").to_string(),
+            _ => return None,
+        };
+        Some(reason)
+    }
+
+    fn disabled_reason_for_export(&self, needs: commands::Needs) -> String {
+        match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
+            Some(d) if !d.allows_modification() => tl!("The document's security settings don't allow this change").to_string(),
+            Some(d) if !d.allows_copying() => crate::copy_refused().to_string(),
+            _ if needs == commands::Needs::HasCommentsCopying => tl!("This document has no comments to export").to_string(),
+            _ => tl!("This document has no form fields to export").to_string(),
+        }
+    }
+
+    fn disabled_reason_for_copying(&self, spec: &CommandSpec) -> String {
+        match self.active_ids().and_then(|(_, id)| self.session.get(id)) {
+            // Preparing a form keeps Copy off a selected comment (#7123): something is selected.
+            Some(d)
+                if d.allows_copying()
+                    && spec.id == "edit.copy"
+                    && self.is_preparing()
+                    && self
+                        .active
+                        .and_then(|i| self.views.get(i))
+                        .is_some_and(|v| v.session.comments.primary().is_some() && v.selected_text().is_none_or(|t| t.is_empty())) =>
+            {
+                tl!("Copying isn't available while preparing a form").to_string()
+            }
+            Some(d) if d.allows_copying() => tl!("Select text, a picture or a comment to copy").to_string(),
+            _ => crate::copy_refused().to_string(),
         }
     }
 
@@ -825,35 +837,7 @@ impl PdfCraftApp {
             "comment.list" => self.choose_right_panel(Some(RightPanel::Comments)),
             tool if crate::comments::CommentTool::from_command(tool).is_some() => {
                 let Some(tool) = crate::comments::CommentTool::from_command(tool) else { return Some(false) };
-                self.comment_prefs.group_tool[tool.group()] = tool;
-                self.quick_tool = crate::QuickTool::Comment(tool);
-                // Acrobat opens the Comments panel with the commenting tools, unless the user closed it.
-                if self.right().is_none() && !self.comments_panel_closed {
-                    self.choose_right_panel(Some(RightPanel::Comments));
-                }
-                // A text selection made before picking a markup tool is marked right away, on
-                // every page it covers, in one undo step.
-                if let (Some(kind), Some(i)) = (tool.markup(), active)
-                    && let Some(doc) = self.session.get(self.views[i].id)
-                {
-                    // Pages still to be read are marked when they are, by the tool now picked.
-                    let tool_now = self.quick_tool;
-                    if let crate::canvas::ToolMarks::Marks(marks, head) = self.views[i].tool_marks(tool_now, true, None, false, &doc.info) {
-                        let edits: Vec<Edit> = marks
-                            .into_iter()
-                            .map(|(page, quads)| {
-                                let style = self.comment_prefs.style(tool);
-                                let author = self.comment_prefs.author_for(Some(doc));
-                                let shape = pdfcraft_engine::Shape::TextMarkup { kind, quads };
-                                Edit::AddAnnotation(pdfcraft_engine::NewAnnotation { page, shape, style, contents: String::new(), author })
-                            })
-                            .collect();
-                        if let Some(edit) = self.views[i].selection_marks_edit(edits, head) {
-                            self.views[i].clear_selection();
-                            self.apply_edit(ctx, edit);
-                        }
-                    }
-                }
+                self.select_comment_tool(ctx, tool, active);
             }
             "comment.flatten" => {
                 self.apply_edit(ctx, Edit::Flatten { comments: true, fields: false });
@@ -993,6 +977,38 @@ impl PdfCraftApp {
             _ => return None,
         }
         Some(true)
+    }
+
+    fn select_comment_tool(&mut self, ctx: &egui::Context, tool: crate::comments::CommentTool, active: Option<usize>) {
+        self.comment_prefs.group_tool[tool.group()] = tool;
+        self.quick_tool = crate::QuickTool::Comment(tool);
+        // Acrobat opens the Comments panel with the commenting tools, unless the user closed it.
+        if self.right().is_none() && !self.comments_panel_closed {
+            self.choose_right_panel(Some(RightPanel::Comments));
+        }
+        // A text selection made before picking a markup tool is marked right away, on
+        // every page it covers, in one undo step.
+        if let (Some(kind), Some(i)) = (tool.markup(), active)
+            && let Some(doc) = self.session.get(self.views[i].id)
+        {
+            // Pages still to be read are marked when they are, by the tool now picked.
+            let tool_now = self.quick_tool;
+            if let crate::canvas::ToolMarks::Marks(marks, head) = self.views[i].tool_marks(tool_now, true, None, false, &doc.info) {
+                let edits: Vec<Edit> = marks
+                    .into_iter()
+                    .map(|(page, quads)| {
+                        let style = self.comment_prefs.style(tool);
+                        let author = self.comment_prefs.author_for(Some(doc));
+                        let shape = pdfcraft_engine::Shape::TextMarkup { kind, quads };
+                        Edit::AddAnnotation(pdfcraft_engine::NewAnnotation { page, shape, style, contents: String::new(), author })
+                    })
+                    .collect();
+                if let Some(edit) = self.views[i].selection_marks_edit(edits, head) {
+                    self.views[i].clear_selection();
+                    self.apply_edit(ctx, edit);
+                }
+            }
+        }
     }
 
     fn run_form_command(&mut self, ctx: &egui::Context, id: &str, active: Option<usize>) -> Option<bool> {
