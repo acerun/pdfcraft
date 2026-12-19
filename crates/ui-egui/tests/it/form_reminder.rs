@@ -59,7 +59,7 @@ fn shot(h: &mut Harness<'static, PdfCraftApp>, name: &str) {
 fn dismissing_form_reminder_survives_new_documents_and_restart() {
     let mut h = harness(None, form());
     let id = h.state().views[0].id;
-    let original = h.state().session.get(id).unwrap().bytes.clone();
+    let original = h.state().session.get(id).unwrap().working_bytes();
     assert!(h.state().session.get(id).unwrap().repair_log().is_empty(), "use a valid fixture");
     h.get_by_label(REMINDER);
     let highlights = h.state().views[0].session.highlight_fields;
@@ -69,7 +69,7 @@ fn dismissing_form_reminder_survives_new_documents_and_restart() {
     assert!(!h.state().views[0].notice_dismissed, "the general warning dismissal must remain session-local");
     assert!(!h.state().session.get(id).unwrap().dirty);
     assert_eq!(h.state().views[0].session.highlight_fields, highlights);
-    assert_eq!(h.state().session.get(id).unwrap().bytes, original, "a UI preference must not change PDF bytes");
+    assert_eq!(h.state().session.get(id).unwrap().working_bytes(), original, "a UI preference must not change PDF bytes");
     let saved = snapshot(h.state());
     let ctx = h.ctx.clone();
     h.state_mut().open_bytes(&ctx, "another-form.pdf", None, form()).unwrap();
@@ -194,7 +194,7 @@ fn a_hidden_form_reminder_does_not_hide_security_notices() {
         h.get_by_label(label).click();
         h.run_steps(4);
         assert_eq!(h.state().views[0].session.highlight_fields, !before);
-        assert_eq!(h.state().session.get(id).unwrap().bytes.as_ref(), bytes.as_slice());
+        assert_eq!(h.state().session.get(id).unwrap().working_bytes().as_ref(), bytes.as_slice());
         assert!(!h.state().session.get(id).unwrap().dirty);
         if !show {
             shot(&mut h, "secured-form-with-reminder-off");

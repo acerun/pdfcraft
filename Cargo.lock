@@ -1790,7 +1790,6 @@ dependencies = [
 [[package]]
 name = "craft-host"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "bitflags 2.13.2",
  "craft-i18n",
@@ -2041,7 +2040,6 @@ dependencies = [
 [[package]]
 name = "craft-pages"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "craft-behavior",
  "craft-keymap",
@@ -2068,7 +2066,6 @@ dependencies = [
 [[package]]
 name = "craft-pdf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "aes",
  "bytemuck",
@@ -2248,7 +2245,6 @@ dependencies = [
 [[package]]
 name = "craft-review"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "base64 0.23.1",
  "craft-behavior",
@@ -2337,7 +2333,6 @@ dependencies = [
 [[package]]
 name = "craft-text"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "craft-behavior",
  "craft-font-manager",
@@ -2443,7 +2438,6 @@ dependencies = [
 [[package]]
 name = "craft-ui-canvas"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "craft-behavior",
  "craft-font-catalog",
@@ -2460,7 +2454,6 @@ dependencies = [
 [[package]]
 name = "craft-ui-contract"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "accesskit",
  "craft-behavior",
@@ -4305,7 +4298,6 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.7.1"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "bytemuck",
  "hayro-interpret",
@@ -4334,7 +4326,6 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.7.0"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -4375,7 +4366,6 @@ source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940
 [[package]]
 name = "hayro-syntax"
 version = "0.7.2"
-source = "git+https://github.com/storytold/craft-libs?rev=3d597d241e1480be136940bfa5b5ec39f19d73ee#3d597d241e1480be136940bfa5b5ec39f19d73ee"
 dependencies = [
  "flate2",
  "hayro-ccitt",

@@ -185,7 +185,8 @@ impl PdfCraftApp {
     }
 
     /// A document changed through one of its views (an edit, Undo, a reload): its other view
-    /// starts afresh at the same place, as after a reload.
+    /// applies the fine-grained impact when available, or starts afresh at the same place after
+    /// structural changes or a reload.
     fn sync_views(&mut self, ctx: &egui::Context) {
         let mut seen = HashSet::new();
         for k in 0..self.views.len() {
@@ -196,15 +197,20 @@ impl PdfCraftApp {
             let Some(doc) = self.session.get(id) else { continue };
             let generation = doc.edit_generation();
             let before = self.panes.generations.insert(id, generation);
-            if before.is_none_or(|g| g == generation) {
+            let Some(before_gen) = before.filter(|&g| g != generation) else {
                 continue;
-            }
+            };
+            let impact = doc.impacts_since(before_gen).filter(|impact| !impact.structure_changed);
             // The view the change came through: the active one, else the first (as the code that
             // made the change finds a document's tab).
             let acting = self.active.filter(|&a| self.views.get(a).is_some_and(|v| v.id == id)).unwrap_or(k);
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != acting && v.id == id {
-                    v.follow_document(ctx, &doc.info);
+                    if let Some(impact) = &impact {
+                        v.apply_edit_impact(ctx, &doc.info, impact, None);
+                    } else {
+                        v.follow_document(ctx, &doc.info);
+                    }
                 }
             }
         }

@@ -97,7 +97,7 @@ fn a_scan_gets_white_paper_even_edges_dark_strokes_and_no_specks_in_place() {
     let before = samples(&s, id);
     let kept: Vec<Arc<Object>> = [3, 5, 6, 7, 8, 10, 11].iter().map(|&n| object(&s, id, n)).collect();
     let text_before = s.get(id).unwrap().text_lines(0);
-    let original = s.get(id).unwrap().bytes.clone();
+    let original = s.get(id).unwrap().working_bytes();
 
     let report = s.enhance_scanned_pages(id, &[], ScanCleanSettings::at(100)).unwrap();
     assert_eq!(report.pages, vec![0, 2], "the shared image counts for both its pages");
@@ -138,7 +138,7 @@ fn a_scan_gets_white_paper_even_edges_dark_strokes_and_no_specks_in_place() {
     // Undo brings the original image, and the original file, back.
     s.undo(id).unwrap();
     assert_eq!(samples(&s, id), before);
-    assert_eq!(s.get(id).unwrap().bytes, original);
+    assert_eq!(s.get(id).unwrap().working_bytes(), original);
     assert_eq!(s.get(id).unwrap().can_undo(), None);
 }
 
@@ -161,7 +161,7 @@ fn a_jpeg_scan_stays_a_jpeg_in_colour() {
     assert!(at(150, 63).iter().all(|&v| v <= 60), "stroke: {:?}", at(150, 63));
     // The file still renders.
     let doc = s.get(id).unwrap();
-    let shot = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone()).render(pdfcraft_render::RenderRequest {
+    let shot = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone()).render(pdfcraft_render::RenderRequest {
         page: 0,
         scale: 1.0,
         ..Default::default()

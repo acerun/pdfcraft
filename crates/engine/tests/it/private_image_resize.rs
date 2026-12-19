@@ -28,7 +28,7 @@ fn private_cropped_images_resize_save_reopen_and_undo() {
     let mut checked = 0;
     for page in 0..pages {
         let images = session.get(id).unwrap().page_images(page);
-        let original_pixels = pixels(session.get(id).unwrap().display.clone(), page);
+        let original_pixels = pixels(session.get(id).unwrap().display_bytes(), page);
         let info = session.get(id).unwrap().info.pages[page].clone();
         let text = || {
             session
@@ -71,7 +71,7 @@ fn private_cropped_images_resize_save_reopen_and_undo() {
                         "neighbor image {other} unchanged"
                     );
                 }
-                let live = pixels(doc.display.clone(), page);
+                let live = pixels(doc.display_bytes(), page);
                 assert_eq!((live.width, live.height), (original_pixels.width, original_pixels.height));
                 assert_ne!(live.rgba, original_pixels.rgba, "the actual rendered image changes size");
                 let dest = after[index].visible_rect.unwrap();
@@ -93,13 +93,13 @@ fn private_cropped_images_resize_save_reopen_and_undo() {
                 let re = reopened.open("saved.pdf", None, disk, None).unwrap();
                 near(reopened.get(re).unwrap().page_images(page)[index].visible_rect.unwrap(), dest);
                 assert_eq!(
-                    pixels(reopened.get(re).unwrap().display.clone(), page).rgba,
+                    pixels(reopened.get(re).unwrap().display_bytes(), page).rgba,
                     live.rgba,
                     "saved/reopened rendering exactly matches the applied edit"
                 );
                 std::fs::remove_file(scratch).unwrap();
                 session.undo(id).unwrap();
-                assert_eq!(pixels(session.get(id).unwrap().display.clone(), page).rgba, original_pixels.rgba, "undo restores original rendering");
+                assert_eq!(pixels(session.get(id).unwrap().display_bytes(), page).rgba, original_pixels.rgba, "undo restores original rendering");
                 checked += 1;
             }
         }

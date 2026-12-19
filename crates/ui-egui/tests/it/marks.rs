@@ -319,7 +319,7 @@ fn header_and_footer_dialog_draws_in_the_chosen_face() {
     h.steps(4);
     assert_eq!(marks(&h), [MarkKind::HeaderFooter]);
     let s = h.state();
-    let doc = pdfcraft_cos::Document::open(s.session.get(s.views[0].id).unwrap().bytes.clone()).unwrap();
+    let doc = pdfcraft_cos::Document::open(s.session.get(s.views[0].id).unwrap().working_bytes()).unwrap();
     let page = &pdfcraft_model::pages(&doc)[0];
     let res = doc.resolve(page.dict.get(b"Resources").unwrap());
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().cloned().unwrap();

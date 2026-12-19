@@ -2,6 +2,8 @@
 //! menu-only id, and one [`CommandState`] row per command, so the menus, the palette and the shortcuts read one
 //! enabled, checked and hint rule.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::OnceLock;
 
 use craft::keymap::{Key, Mods};
@@ -146,9 +148,158 @@ pub(crate) fn shared_catalog(mac: bool, windows: bool) -> Option<AppCatalog> {
     cell.get_or_init(|| catalog(mac, windows).ok()).clone()
 }
 
+/// Snapshot of every app, view, document and context input read by [`command_input`].
+///
+/// While this key matches the previous frame's key (and no refresh was forced), [`command_input`]
+/// reuses [`PdfCraftApp::command_states`] directly instead of rebuilding every [`CommandRef`] row
+/// and evaluating every command's enabled, checked and hint rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandStateKey {
+    app_flags: u32,
+    view_flags: u32,
+    doc_flags: u32,
+    active_doc: Option<pdfcraft_engine::DocId>,
+    edit_generation: u64,
+    content_generation: u64,
+    reload_generation: u64,
+    doc_name_hash: u64,
+    annotations_len: usize,
+    page_count: usize,
+    recent_len: usize,
+    views_len: usize,
+    display: Option<PageDisplay>,
+    quick_tool: QuickTool,
+    screen_mode: craft::ui::shell::ScreenMode,
+    mode: Mode,
+    right_panel: Option<crate::RightPanel>,
+    theme_preference: ModeChoice,
+    lang_code: &'static str,
+}
+
+fn pack_flags(bits: &[bool]) -> u32 {
+    bits.iter().enumerate().fold(0u32, |acc, (i, &bit)| acc | (u32::from(bit) << i))
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn view_flags(app: &PdfCraftApp, view: Option<&crate::DocView>, is_preparing: bool) -> u32 {
+    let Some(v) = view else { return 0 };
+    let has_comment_selected = v.session.comments.primary().is_some();
+    // Avoid scanning or materialising `whole_text()` when Select All already short-circuits Copy
+    // and no text selection is active.
+    let (has_selected_text, selection_waits_for_text) = if !v.session.all_text && v.session.text.selection.is_some() {
+        (v.selected_text().is_some_and(|t| !t.is_empty()), v.selection_waits_for_text().is_some())
+    } else if v.session.all_text && is_preparing && has_comment_selected {
+        (v.selected_text().is_some_and(|t| !t.is_empty()), false)
+    } else {
+        (v.session.all_text, false)
+    };
+    pack_flags(&[
+        v.organize,
+        v.view.continuous,
+        v.view.page_gaps,
+        v.view.cover,
+        v.session.picked_image.is_some(),
+        v.session.image_selection.is_some(),
+        v.session.prepare.selected.is_some(),
+        has_comment_selected,
+        v.session.objects.count() > 0,
+        v.session.all_text,
+        has_selected_text,
+        selection_waits_for_text,
+        !v.back.is_empty(),
+        !v.forward.is_empty(),
+        app.page_typing_unapplied(),
+        app.open_box_can_redo(),
+    ])
+}
+
+fn doc_flags(doc: Option<&pdfcraft_engine::Document>) -> u32 {
+    let Some(d) = doc else { return 0 };
+    pack_flags(&[
+        true,
+        d.allows_assembly(),
+        d.allows_page_extraction(),
+        d.allows_modification(),
+        d.allows_annotation(),
+        d.allows_copying(),
+        d.allows_printing(),
+        d.allows_form_filling(),
+        d.allows_security_change(),
+        d.can_unlock(),
+        d.security_summary().is_some(),
+        d.can_undo().is_some(),
+        d.can_redo().is_some(),
+        !d.form.is_empty(),
+        d.xfa.is_some(),
+        !d.info.annotations.is_empty(),
+        !d.info.outline.is_empty(),
+        !d.info.fields.is_empty(),
+        !d.info.layers.is_empty(),
+        !d.info.attachments.is_empty(),
+        d.is_signed(),
+        d.shared_review().is_some(),
+        d.comments_hidden(),
+        d.dirty,
+    ])
+}
+
+impl CommandStateKey {
+    fn of(app: &PdfCraftApp, ctx: &egui::Context, gated: bool, mac: bool, windows: bool) -> Self {
+        let view = app.active.and_then(|i| app.views.get(i));
+        let active_doc = app.active_ids().map(|(_, id)| id);
+        let doc = active_doc.and_then(|id| app.session.get(id));
+        let is_preparing = app.is_preparing();
+        let app_flags = pack_flags(&[
+            gated,
+            mac,
+            windows,
+            menus::text_editing(ctx),
+            is_preparing,
+            app.active.is_some(),
+            view.is_some(),
+            app.combine_showing(),
+            !app.combine_draft.is_empty(),
+            app.combine_can_undo(true),
+            app.combine_can_undo(false),
+            app.object_clipboard.is_some(),
+            app.page_clipboard.is_some(),
+            app.comment_clipboard.is_some(),
+            app.show_rulers,
+            app.left_open(),
+            app.panes.split.is_some(),
+        ]);
+        Self {
+            app_flags,
+            view_flags: view_flags(app, view, is_preparing),
+            doc_flags: doc_flags(doc),
+            active_doc,
+            edit_generation: doc.map_or(0, pdfcraft_engine::Document::edit_generation),
+            content_generation: doc.map_or(0, pdfcraft_engine::Document::content_generation),
+            reload_generation: doc.map_or(0, pdfcraft_engine::Document::reload_generation),
+            doc_name_hash: doc.map_or(0, |d| hash_str(&d.name)),
+            annotations_len: doc.map_or(0, |d| d.info.annotations.len()),
+            page_count: doc.map_or(0, |d| d.info.pages.len()),
+            recent_len: app.recent.len(),
+            views_len: app.views.len(),
+            display: view.map(|v| v.view.display),
+            quick_tool: app.quick_tool,
+            screen_mode: app.screen_mode,
+            mode: app.mode,
+            right_panel: app.right(),
+            theme_preference: app.theme_preference,
+            lang_code: crate::i18n::current().code(),
+        }
+    }
+}
+
 /// The command state for this frame: the gate, the catalog and a state row for every command. The rows go into the
 /// app's tracked states (`PdfCraftApp::command_states`) only when one changed, so the runtime reads them again only then.
-pub(crate) fn command_input(app: &mut PdfCraftApp, ctx: &egui::Context) -> CommandInput {
+pub(crate) fn command_input(app: &mut PdfCraftApp, ctx: &egui::Context, force_refresh: bool) -> CommandInput {
     // The dialogs and prompts `modal_open` counts gate every command. The palette doesn't: it lists and runs the
     // commands as the window under it has them, closing before the pick runs, and its modal layer keeps the keys from
     // them while it is open.
@@ -158,10 +309,25 @@ pub(crate) fn command_input(app: &mut PdfCraftApp, ctx: &egui::Context) -> Comma
     // fields, at once, as `run_fired` sends them.
     let organize = app.active.and_then(|i| app.views.get(i)).is_some_and(|v| v.organize);
     let reads_clipboard = !organize && !app.is_preparing();
+    let mac = super::mac_shortcuts(ctx);
+    let windows = super::windows_shortcuts(ctx);
     let mut input = CommandInput::new().gate(CommandGate::new(gated, |gated, _| !*gated)).paste_reads_clipboard(reads_clipboard);
-    if let Some(catalog) = shared_catalog(super::mac_shortcuts(ctx), super::windows_shortcuts(ctx)) {
+    if let Some(catalog) = shared_catalog(mac, windows) {
         input = input.catalog(catalog);
     }
+    let key = CommandStateKey::of(app, ctx, gated, mac, windows);
+    if !force_refresh && app.command_state_key == Some(key) {
+        return input.states(&app.command_states);
+    }
+    let states = build_states(app, ctx, gated);
+    if *app.command_states != states {
+        *app.command_states = states;
+    }
+    app.command_state_key = Some(key);
+    input.states(&app.command_states)
+}
+
+fn build_states(app: &PdfCraftApp, ctx: &egui::Context, gated: bool) -> CommandStates {
     let mut commands: Vec<CommandRef> = engine::COMMANDS.iter().map(|s| CommandRef::new(s.id)).collect();
     commands.extend(EXTRA.iter().map(|(id, ..)| CommandRef::new(*id)));
     commands.extend((0..app.recent.len()).map(|index| CommandRef::with_params("file.open_recent", serde_json::json!({ "index": index }))));
@@ -172,10 +338,7 @@ pub(crate) fn command_input(app: &mut PdfCraftApp, ctx: &egui::Context) -> Comma
         let state = state_of(app, ctx, &command, gated);
         states.set(command, state);
     }
-    if *app.command_states != states {
-        *app.command_states = states;
-    }
-    input.states(&app.command_states)
+    states
 }
 
 fn state_of(app: &PdfCraftApp, ctx: &egui::Context, command: &CommandRef, gated: bool) -> CommandState {
@@ -287,4 +450,68 @@ fn checked(app: &PdfCraftApp, command: &CommandRef) -> Option<bool> {
         id if menus::is_panel_command(id) => menus::panel(command).is_some_and(|p| app.right() == Some(p)),
         _ => return None,
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{Mode, ModeChoice, PageDisplay, PdfCraftApp, QuickTool, build_states, command_input};
+
+    fn assert_cached_matches_fresh(app: &mut PdfCraftApp, ctx: &egui::Context) {
+        let _ = command_input(app, ctx, false);
+        let fresh = build_states(app, ctx, app.modal_open());
+        assert!(*app.command_states == fresh, "cached command states must match freshly built states");
+    }
+
+    #[test]
+    fn command_state_cache_hits_on_steady_state_and_refreshes_on_state_changes() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        let ctx = egui::Context::default();
+        PdfCraftApp::install_runtime(&ctx);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+
+        assert!(app.command_state_key.is_none());
+        assert_cached_matches_fresh(&mut app, &ctx);
+        let initial_key = app.command_state_key;
+        assert!(initial_key.is_some());
+
+        // Steady-state repeat call keeps the exact same key and cached states.
+        assert_cached_matches_fresh(&mut app, &ctx);
+        assert_eq!(app.command_state_key, initial_key);
+
+        // Opening a document invalidates the key and updates states.
+        app.create_blank();
+        assert_cached_matches_fresh(&mut app, &ctx);
+        let with_doc_key = app.command_state_key;
+        assert_ne!(with_doc_key, initial_key);
+
+        // Scrolling/zoom changes without command-relevant changes keep hitting the cache.
+        if let Some(view) = app.views.first_mut() {
+            view.view.zoom = 1.5;
+        }
+        assert_cached_matches_fresh(&mut app, &ctx);
+        assert_eq!(app.command_state_key, with_doc_key);
+
+        // Document edit (undo becomes enabled) refreshes the cache.
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        assert_cached_matches_fresh(&mut app, &ctx);
+        let after_edit_key = app.command_state_key;
+        assert_ne!(after_edit_key, with_doc_key);
+
+        // View layout, mode, rulers, theme, quick tool, and modal changes all refresh.
+        if let Some(view) = app.views.first_mut() {
+            view.view.display = PageDisplay::TwoUp;
+            view.view.continuous = false;
+        }
+        assert_cached_matches_fresh(&mut app, &ctx);
+        app.show_rulers = !app.show_rulers;
+        assert_cached_matches_fresh(&mut app, &ctx);
+        app.mode = Mode::Read;
+        assert_cached_matches_fresh(&mut app, &ctx);
+        app.theme_preference = ModeChoice::Dark;
+        assert_cached_matches_fresh(&mut app, &ctx);
+        app.quick_tool = QuickTool::EditText;
+        assert_cached_matches_fresh(&mut app, &ctx);
+        app.redact_search_open = true;
+        assert_cached_matches_fresh(&mut app, &ctx);
+    }
 }

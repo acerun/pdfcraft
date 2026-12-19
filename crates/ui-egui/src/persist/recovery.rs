@@ -14,13 +14,61 @@
 
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::SystemTime;
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft::platform::autosave::{AutosaveDoc, RecoveryEntry, SettingsMode, adopt_legacy_recovery, recovery_dir};
+use craft::host::queue::{Cancel, Priority};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::platform::autosave::{AutosaveDoc, RecoveryEntry, RecoveryMeta, RecoveryStore, SettingsMode, adopt_legacy_recovery, recovery_dir};
 use craft::ui::dialog::{DialogResult, RecoveredDocument, RecoveryAnswer, RecoveryDialog};
+#[cfg(not(target_arch = "wasm32"))]
+use pdfcraft_engine::{DocId, RecoveryJobInput, Session};
 
 use crate::PdfCraftApp;
+
+/// Result delivered by [`PdfCraftApp::autosave_jobs`] back to the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AutosaveJobOutcome {
+    revision: u64,
+    result: Result<(), String>,
+}
+
+/// Inputs moved onto a worker lane (or run inline in headless tests) for one periodic autosave.
+#[cfg(not(target_arch = "wasm32"))]
+struct AutosaveTask {
+    id: u64,
+    revision: u64,
+    input: RecoveryJobInput,
+    store: Arc<RecoveryStore>,
+}
+
+/// Serializes and writes one recovery snapshot off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_autosave_job(task: AutosaveTask, cancel: &Cancel) -> AutosaveJobOutcome {
+    if cancel.is_cancelled() {
+        return AutosaveJobOutcome { revision: task.revision, result: Ok(()) };
+    }
+    let result = match Session::execute_recovery_job(task.input) {
+        Some(snap) => {
+            if cancel.is_cancelled() {
+                Ok(())
+            } else {
+                let meta = RecoveryMeta {
+                    name: snap.name,
+                    original: snap.path.map(PathBuf::from),
+                    extension: "pdf".into(),
+                    revision: task.revision,
+                    protected: snap.encrypted,
+                };
+                task.store.write(task.id, &meta, &snap.bytes).map_err(|e| e.to_string())
+            }
+        }
+        None => Err("the document could not be copied without its password fields".to_string()),
+    };
+    AutosaveJobOutcome { revision: task.revision, result }
+}
 
 /// How often unsaved changes are written to the recovery folder.
 pub const AUTOSAVE_SECS: f64 = 60.0;
@@ -85,15 +133,27 @@ pub fn default_dictionary_dir() -> Option<PathBuf> {
 
 impl PdfCraftApp {
     /// Write snapshots of every document with unsaved changes now (a frame panicked, or a
-    /// snapshot must replace an older one).
+    /// snapshot must replace an older one). Always synchronous so panic guards and redaction
+    /// renewals complete before returning.
     pub fn autosave_now(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_autosave_jobs();
         self.autosave.autosave_now();
-        self.autosave_pass(web_time::Instant::now());
+        self.autosave_pass_sync(web_time::Instant::now());
     }
 
-    /// Decide what is due at `now` and write it. Whatever the timer stops tracking (a saved,
-    /// undone-clean or closed document) loses its copy.
-    fn autosave_pass(&mut self, now: web_time::Instant) {
+    /// Drain completed background recovery autosaves and report them to [`Self::autosave`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_autosave_jobs(&mut self) {
+        while let Some(finished) = self.autosave_jobs.try_recv() {
+            if let Some(message) = self.autosave.finished(finished.key.0, finished.result.revision, finished.result.result) {
+                log::warn!("{message}");
+            }
+        }
+    }
+
+    /// Decide what is due at `now` and write it synchronously (used by [`Self::autosave_now`]).
+    fn autosave_pass_sync(&mut self, now: web_time::Instant) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(store) = self.recovery.clone() else { return };
@@ -101,15 +161,16 @@ impl PdfCraftApp {
                 self.session.autosave_docs().map(|(id, revision, dirty)| AutosaveDoc { id: id.0, revision, dirty }).collect();
             let due = self.autosave.due(now, docs.iter().cloned());
             for id in due.discard {
+                self.autosave_jobs.reprioritize(|k, priority| (*k != DocId(id)).then_some(priority));
                 if let Err(e) = store.discard(id) {
                     log::warn!("couldn't remove a recovery copy: {e}");
                 }
             }
             for id in due.save {
                 let revision = docs.iter().find(|d| d.id == id).map_or(0, |d| d.revision);
-                let result = match self.session.recovery_snapshot(pdfcraft_engine::DocId(id)) {
+                let result = match self.session.recovery_snapshot(DocId(id)) {
                     Some(snap) => {
-                        let meta = craft::platform::autosave::RecoveryMeta {
+                        let meta = RecoveryMeta {
                             name: snap.name,
                             original: snap.path.map(PathBuf::from),
                             extension: "pdf".into(),
@@ -130,6 +191,45 @@ impl PdfCraftApp {
         let _ = now;
     }
 
+    /// Decide what is due at `now` and dispatch recovery snapshots off the UI thread on the desktop
+    /// app (or run the same `prepare_recovery_job` -> `execute_recovery_job` pipeline inline in
+    /// headless `with_host` tests).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn autosave_pass_async(&mut self, now: web_time::Instant) {
+        let Some(store) = self.recovery.clone() else { return };
+        let docs: Vec<AutosaveDoc> = self.session.autosave_docs().map(|(id, revision, dirty)| AutosaveDoc { id: id.0, revision, dirty }).collect();
+        let due = self.autosave.due(now, docs.iter().cloned());
+        for id in due.discard {
+            self.autosave_jobs.reprioritize(|k, priority| (*k != DocId(id)).then_some(priority));
+            if let Err(e) = store.discard(id) {
+                log::warn!("couldn't remove a recovery copy: {e}");
+            }
+        }
+        for id in due.save {
+            let revision = docs.iter().find(|d| d.id == id).map_or(0, |d| d.revision);
+            let doc_id = DocId(id);
+            let Some(input) = self.session.prepare_recovery_job(doc_id) else {
+                let result = Err("the document could not be copied without its password fields".to_string());
+                if let Some(message) = self.autosave.finished(id, revision, result) {
+                    log::warn!("{message}");
+                }
+                continue;
+            };
+            let task = AutosaveTask { id, revision, input, store: store.clone() };
+            if self.async_saves {
+                self.autosave_jobs.submit(doc_id, Priority::BACKGROUND, move |cancel| run_autosave_job(task, cancel));
+            } else {
+                let outcome = run_autosave_job(task, &Cancel::new());
+                if let Some(message) = self.autosave.finished(id, outcome.revision, outcome.result) {
+                    log::warn!("{message}");
+                }
+            }
+        }
+        if self.async_saves {
+            self.poll_autosave_jobs();
+        }
+    }
+
     /// Drop a document's recovery entry (it was saved, discarded or closed).
     pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         // Saved (to a destination the user chose), closed or reloaded from its file: the path is
@@ -137,10 +237,13 @@ impl PdfCraftApp {
         self.recovered_paths.remove(&doc);
         self.autosave.forget(doc.0);
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(store) = &self.recovery
-            && let Err(e) = store.discard(doc.0)
         {
-            log::warn!("couldn't remove a recovery copy: {e}");
+            self.autosave_jobs.reprioritize(|k, priority| (*k != doc).then_some(priority));
+            if let Some(store) = &self.recovery
+                && let Err(e) = store.discard(doc.0)
+            {
+                log::warn!("couldn't remove a recovery copy: {e}");
+            }
         }
     }
 
@@ -161,7 +264,8 @@ impl PdfCraftApp {
         if self.recovery.is_none() {
             return;
         }
-        self.autosave_pass(now);
+        self.poll_autosave_jobs();
+        self.autosave_pass_async(now);
         // An idle native window has no input-driven frames: wake it at the timer's deadline,
         // which exists only while a changed document waits for its write.
         if let Some(deadline) = self.autosave.deadline() {
@@ -299,6 +403,7 @@ impl PdfCraftApp {
         if self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
+            self.autosave_jobs.reprioritize(|_, _| None);
             for view in &self.views {
                 if let Err(e) = store.discard(view.id.0) {
                     log::warn!("couldn't remove a recovery copy: {e}");
@@ -485,6 +590,45 @@ mod idle_tests {
             }
             assert_eq!(delay, Duration::MAX);
         }
+    }
+
+    /// Periodic autosaves on the desktop app dispatch onto `autosave_jobs` without blocking the UI
+    /// thread, avoid double-scheduling while in flight, and cancel cleanly on `forget_recovery`.
+    #[test]
+    fn async_autosave_runs_off_ui_thread_without_double_scheduling_and_cancels_on_forget() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("recovery");
+        let (mut app, _, jobs) = app_in(Some(&folder));
+        app.async_saves = true;
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let id = app.session.open_new("Untitled.pdf", bytes).unwrap();
+        let ctx = egui::Context::default();
+        let base = web_time::Instant::now();
+
+        frame(&mut app, &ctx, base);
+        frame(&mut app, &ctx, base + Duration::from_secs(60));
+        assert!(copies(&folder).is_empty(), "periodic autosave does not write synchronously on the UI thread");
+        assert!(app.autosave_jobs.contains(&id));
+        assert_eq!(app.autosave_jobs.counts().queued, 1);
+
+        // Subsequent ticks while the first autosave is in flight must not enqueue duplicates.
+        frame(&mut app, &ctx, base + Duration::from_secs(120));
+        assert_eq!(app.autosave_jobs.counts().queued, 1);
+
+        jobs.run_all();
+        app.poll_autosave_jobs();
+        assert_eq!(copies(&folder).len(), 1, "completed background autosave wrote the recovery snapshot");
+        assert!(!app.autosave_jobs.contains(&id));
+
+        // A new edit followed by `forget_recovery` before the worker runs cancels the queued write.
+        app.session.apply(id, pdfcraft_engine::Edit::SetInfo { key: "Title".into(), value: "Cancelled".into() }).unwrap();
+        frame(&mut app, &ctx, base + Duration::from_secs(180));
+        assert!(app.autosave_jobs.contains(&id));
+        app.forget_recovery(id);
+        assert!(!app.autosave_jobs.contains(&id));
+        jobs.run_all();
+        app.poll_autosave_jobs();
+        assert!(copies(&folder).is_empty(), "a forgotten document's cancelled autosave does not write back");
     }
 }
 

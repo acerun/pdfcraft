@@ -1,4 +1,4 @@
-use super::draw::draw_appearance;
+use super::draw::{draw_appearance, page_with_inherited_boxes};
 use super::lookup::{annot_dict, annot_ref, annots, change_annots, fill_sign_shape, page_ref};
 use super::modify::{circle_text_style, free_text_da, n, refuse_undrawable_thai, rich_text, set_part_keys, shape_text_box};
 use super::types::{
@@ -370,7 +370,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
             d.set(b"Name".to_vec(), Object::name(mark.name()));
             border(&mut d);
             // Drawn upright for the page as displayed, as a stamp is (#2392).
-            let turn = pdfcraft_model::pages(doc).get(new.page).map_or(0, |p| p.rotation(doc));
+            let turn = page_with_inherited_boxes(doc, page).rotation(doc);
             if matches!(turn, 90 | 180 | 270) {
                 d.set(b"PCStampRotate".to_vec(), Object::Int(turn));
             }
@@ -385,7 +385,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
                 d.set(b"PCByLine".to_vec(), PdfString::text(b));
             }
             // The label is drawn for the page as displayed. A later page rotation is a new edit.
-            let turn = pdfcraft_model::pages(doc).get(new.page).map_or(0, |p| p.rotation(doc));
+            let turn = page_with_inherited_boxes(doc, page).rotation(doc);
             if matches!(turn, 90 | 180 | 270) {
                 d.set(b"PCStampRotate".to_vec(), Object::Int(turn));
             }
@@ -410,7 +410,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
             // turned back (see `appearance::build`), so it reads upright as displayed. A stamp
             // with a line is laid out in the displayed box, so it needs the turn too.
             if lined.is_some() || (*image && matches!(clean.as_str(), "Signature" | "Initials")) {
-                let turn = pdfcraft_model::pages(doc).get(new.page).map_or(0, |p| p.rotation(doc));
+                let turn = page_with_inherited_boxes(doc, page).rotation(doc);
                 if turn != 0 {
                     d.set(b"PCPictureRotate".to_vec(), Object::Int(turn));
                 }
@@ -490,7 +490,7 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
             rich_text(&mut d);
             if !matches!(new.shape, Shape::Callout { .. }) {
                 // The text is laid out for the page as displayed, like a stamp's label.
-                let turn = pdfcraft_model::pages(doc).get(new.page).map_or(0, |p| p.rotation(doc));
+                let turn = page_with_inherited_boxes(doc, page).rotation(doc);
                 if matches!(turn, 90 | 180 | 270) {
                     d.set(b"PCTextRotate".to_vec(), Object::Int(turn));
                 }

@@ -39,7 +39,7 @@ impl PdfCraftApp {
                 self.run_declined(declined);
             }
             self.sync_host_locale();
-            let commands = crate::commands::catalog::command_input(self, ctx);
+            let commands = crate::commands::catalog::command_input(self, ctx, !output.fired.is_empty());
             FrameInput::new(self.root_env(ctx)).commands(commands).host(self.host.clone())
         });
         self.last_frame_active = self.active_ids().map(|(_, id)| id);
@@ -56,6 +56,98 @@ impl PdfCraftApp {
         let lang = catalogs.from_code(language.code()).unwrap_or(craft_i18n::Lang::EN);
         if self.host.lang() != lang {
             self.host = std::sync::Arc::new(self.host.with_lang(lang));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PdfCraftApp {
+    /// Submits a background Stage-2 hydration scan for `id` if the document opened progressively,
+    /// computing the file's content digest off-thread for [`Self::watch`] when `path` is present.
+    pub(crate) fn maybe_start_background_scan(
+        &mut self,
+        id: pdfcraft_engine::DocId,
+        path: Option<&str>,
+        stamp: Option<craft::platform::watch::FileStamp>,
+    ) {
+        if !self.session.get(id).is_some_and(pdfcraft_engine::Document::needs_background_scan) {
+            return;
+        }
+        let Some(input) = self.session.prepare_background_scan(id) else {
+            return;
+        };
+        let watch_target = path.and_then(|p| {
+            let saved_bytes = std::sync::Arc::downgrade(&self.session.get(id)?.saved_bytes());
+            Some((std::path::PathBuf::from(p), stamp, saved_bytes))
+        });
+        self.doc_scans.submit(id, craft::host::queue::Priority::BACKGROUND, move |cancel| {
+            if cancel.is_cancelled() {
+                return crate::DocScanOutcome { result: None, watch_info: None };
+            }
+            let digest_bytes = watch_target.as_ref().map(|_| std::sync::Arc::clone(input.bytes()));
+            let Ok(result) = pdfcraft_engine::guard(|| pdfcraft_engine::execute_background_scan(input)) else {
+                return crate::DocScanOutcome { result: None, watch_info: None };
+            };
+            if cancel.is_cancelled() {
+                return crate::DocScanOutcome { result: None, watch_info: None };
+            }
+            let watch_info = watch_target.zip(digest_bytes).map(|((path, stamp, saved_bytes), bytes)| {
+                let digest = craft::platform::watch::content_digest(bytes.as_slice());
+                crate::ScanWatchInfo { path, stamp, digest, saved_bytes }
+            });
+            crate::DocScanOutcome { result: Some(result), watch_info }
+        });
+    }
+
+    /// Drains completed Stage-2 background scans from [`Self::doc_scans`] and commits them on the
+    /// UI thread without invalidating page rasters.
+    pub(crate) fn poll_doc_scans(&mut self, ctx: &egui::Context) {
+        let mut any_committed = false;
+        while let Some(finished) = self.doc_scans.try_recv() {
+            let Some(result) = finished.result.result else {
+                continue;
+            };
+            let id = result.doc_id();
+            if !self.session.commit_background_scan(result) {
+                continue;
+            }
+            any_committed = true;
+            self.refresh_views_after_background_scan(id);
+            self.record_scan_watch_digest(id, finished.result.watch_info);
+            if self.session.get(id).is_some_and(|doc| doc.shared_review().is_some()) {
+                self.maybe_auto_check_shared_review(ctx, id);
+            }
+        }
+        if any_committed {
+            self.command_state_key = None;
+            ctx.request_repaint();
+        }
+    }
+
+    fn refresh_views_after_background_scan(&mut self, id: pdfcraft_engine::DocId) {
+        let Some(doc) = self.session.get(id) else {
+            return;
+        };
+        for view in self.views.iter_mut().filter(|view| view.id == id) {
+            // Hydrating metadata (annotations, links, outline, fields) leaves page rasters hot:
+            // never call `invalidate_content()` here.
+            view.ui_index.invalidate();
+            view.comments_cache = None;
+            view.bookmarks_cache = None;
+            view.session.comments.document_changed(&doc.info);
+        }
+    }
+
+    fn record_scan_watch_digest(&mut self, id: pdfcraft_engine::DocId, watch_info: Option<crate::ScanWatchInfo>) {
+        let Some(info) = watch_info else {
+            return;
+        };
+        let still_same_saved_file = self.session.get(id).is_some_and(|doc| {
+            doc.path.as_deref().is_some_and(|p| std::path::Path::new(p) == info.path.as_path())
+                && info.saved_bytes.upgrade().is_some_and(|b| std::sync::Arc::ptr_eq(&b, &doc.saved_bytes()))
+        });
+        if still_same_saved_file {
+            self.watch.known_as_digest(id, &info.path, info.stamp, info.digest);
         }
     }
 }

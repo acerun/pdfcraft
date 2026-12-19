@@ -497,8 +497,18 @@ pub(crate) struct DockSpecs {
 
 impl DockSpecs {
     /// The specs' inputs as `app` stands.
-    fn of(app: &PdfCraftApp) -> Self {
-        let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
+    fn of(app: &mut PdfCraftApp) -> Self {
+        let active = app.active_ids();
+        let comments = active.and_then(|(index, id)| {
+            let doc = app.session.get(id)?;
+            if let Some(view) = app.views.get_mut(index) {
+                view.ui_index.sync(doc);
+                Some(view.ui_index.comment_count)
+            } else {
+                Some(crate::comments_panel::count(&doc.info))
+            }
+        });
+        let doc = active.and_then(|(_, id)| app.session.get(id));
         let info = doc.map(|doc| &doc.info);
         let calc_order = app.left == LeftPanel::CalculationOrder;
         let tools_title = if calc_order {
@@ -513,7 +523,7 @@ impl DockSpecs {
         DockSpecs {
             side_labels: SIDE.into_iter().filter_map(PanelId::side).map(side_label).collect(),
             listed_layers: info.map(|info| info.layer_order.iter().filter(|row| matches!(row.item, pdfcraft_render::LayerItem::Layer(_))).count()),
-            comments: info.map(crate::comments_panel::count),
+            comments,
             pages: info.map(|info| info.pages.len()),
             attachments: info.map(|info| info.attachments.len()),
             signed: doc.map(|doc| doc.signatures.iter().filter(|signature| signature.signed).count()),
@@ -694,7 +704,10 @@ impl Panels<'_> {
         .collect();
         let command = {
             let Some(doc) = self.app.session.get(id) else { return };
-            crate::comments_panel::header(ui, doc, &mut self.app.views[index], &self.app.comment_prefs, |id| enabled.contains(&id))
+            let Some(view) = self.app.views.get_mut(index) else { return };
+            crate::comments_panel::header(ui, doc, &mut view.session.comments.panel, &mut view.comments_cache, &self.app.comment_prefs, |id| {
+                enabled.contains(&id)
+            })
         };
         if let Some(command) = command {
             self.app.run_command(&ui.ctx().clone(), command);

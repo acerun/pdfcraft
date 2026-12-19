@@ -1,7 +1,7 @@
 use super::{
-    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderCache, RenderConfig,
-    RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue, catch_unwind, finish,
-    panic_message, parse, render_page, take_warnings, warning_settings,
+    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderConfig, RenderErr,
+    RenderRequest, RenderStats, RenderStatus, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, VariantCaches,
+    WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
@@ -109,7 +109,12 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(super) fn same_request(a: RenderRequest, b: RenderRequest) -> bool {
     // `preview` is excluded on purpose: it names the same work for cancellation, only the
     // detail level of the result differs.
-    a.page == b.page && a.kind == b.kind && a.tile == b.tile && a.scale.to_bits() == b.scale.to_bits() && a.tag == b.tag
+    a.page == b.page
+        && a.kind == b.kind
+        && a.tile == b.tile
+        && a.scale.to_bits() == b.scale.to_bits()
+        && a.tag == b.tag
+        && a.extra_rotation == b.extra_rotation
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -384,6 +389,7 @@ impl RenderPool {
                 height: 0,
                 rgba: Pixels::default(),
                 error: Some("all render workers exceeded their time limits; close and reopen the document to try again".into()),
+                status: RenderStatus::Failed,
                 text: None,
                 warnings: Vec::new(),
                 millis: 0,
@@ -442,6 +448,7 @@ impl RenderPool {
                         height: 0,
                         rgba: Pixels::default(),
                         error: Some(error),
+                        status: RenderStatus::TimedOut,
                         text: None,
                         warnings: Vec::new(),
                         millis: 0,
@@ -562,6 +569,7 @@ pub(super) fn worker(
                         height: 0,
                         rgba: Pixels::default(),
                         error: Some(error),
+                        status: RenderStatus::Failed,
                         text: None,
                         warnings: Vec::new(),
                         millis: 0,
@@ -624,7 +632,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), shared_generation)
+                                (pdf, VariantCaches::new(), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -635,7 +643,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, RenderCache::new(), false)
+                                (pdf, VariantCaches::new(), false)
                             }
                         }
                     };
@@ -674,7 +682,7 @@ pub(super) fn worker(
                         return;
                     }
                     break Some((
-                        finish(req, start, Err(("the shared parser was retired".into(), false)), Vec::new()),
+                        finish(req, start, Err(RenderErr::Failed { message: "the shared parser was retired".into(), panicked: false }), Vec::new()),
                         vec![request_valid, shared.parser.valid.clone()],
                     ));
                 }
@@ -719,10 +727,15 @@ pub(super) fn worker(
                     }
                     match pdf {
                         Some(pdf) => render_page(pdf, cache, &settings, &config, req),
-                        None => Err(("the document could not be parsed".into(), false)),
+                        None => Err(RenderErr::Failed { message: "the document could not be parsed".into(), panicked: false }),
                     }
                 }))
-                .unwrap_or_else(|panic| Err((format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)));
+                .unwrap_or_else(|panic| {
+                    Err(RenderErr::Failed {
+                        message: format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)),
+                        panicked: true,
+                    })
+                });
                 let request_warnings = take_warnings(&warnings);
                 // If the watchdog cleared our slot meanwhile, it already answered for this request
                 // and started a replacement: drop the late result and retire.
@@ -734,7 +747,7 @@ pub(super) fn worker(
                     }
                     return;
                 }
-                let panicked = matches!(r, Err((_, true)));
+                let panicked = matches!(r, Err(RenderErr::Failed { panicked: true, .. }));
                 if panicked {
                     shared.parser.abandon();
                     lock(&shared.stuck).insert(req.into());

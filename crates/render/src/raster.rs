@@ -9,9 +9,7 @@
 //! rebuild loop, and a timed-out shared initialization is never started again in that pool.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -25,7 +23,7 @@ use work_queue::{ResultReceiver, WorkQueue};
 
 use craft_pdf::interpret::font::{FontData, FontQuery};
 use craft_pdf::interpret::hayro_cmap::CidFamily;
-use craft_pdf::interpret::{ExtendedWarning, InterpreterSettings, InterpreterWarning};
+use craft_pdf::interpret::{ExtendedWarning, InterpreterCache, InterpreterSettings, InterpreterWarning, SharedDecodeCache};
 use craft_pdf::raster::{self as shared_raster, Options as RasterOptions, RenderCache};
 use craft_pdf::syntax::Pdf;
 #[cfg(test)]
@@ -33,9 +31,11 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 #[cfg(test)]
 use hayro::{RenderSettings, render_into};
 
+use crate::parsed::ParsedPdf;
 use crate::{Pixels, ReadingColors};
 
 mod pool;
+pub mod runtime;
 
 use pool::lock;
 #[cfg(test)]
@@ -223,7 +223,8 @@ pub struct Tile {
 pub struct RenderRequest {
     pub page: usize,
     pub kind: RequestKind,
-    /// Render only this region (device pixels at `scale`). `None` renders the whole page.
+    /// Render only this region (device pixels at `scale`, after `extra_rotation`). `None` renders
+    /// the whole page.
     pub tile: Option<Tile>,
     /// Device pixels per PDF point.
     pub scale: f32,
@@ -233,6 +234,9 @@ pub struct RenderRequest {
     /// few device pixels are skipped. Never set it for a final render (tiles, whole pages,
     /// print, export): previews may differ by those pixels.
     pub preview: bool,
+    /// Extra clockwise view rotation in degrees (`0`, `90`, `180`, or `270`), applied after the
+    /// page's own `/Rotate` and before `tile` cropping. Any other value is treated as `0`.
+    pub extra_rotation: u16,
 }
 
 /// The tag bit of a print-preview raster. Such requests always render the document's true
@@ -263,20 +267,57 @@ impl From<RenderRequest> for RequestFailureKey {
     }
 }
 
+/// Outcome status of a render request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderStatus {
+    #[default]
+    Ok,
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
 #[derive(Debug)]
 pub struct RenderedPage {
     pub request: RenderRequest,
     pub width: u32,
     pub height: u32,
-    /// Premultiplied RGBA8, row-major. Empty when `error` is set.
+    /// Premultiplied RGBA8, row-major. Empty when `error` is set or `status != RenderStatus::Ok`.
     pub rgba: Pixels,
     /// Why the page could not be rendered (renderer panic, empty page box, …).
     pub error: Option<String>,
+    /// Outcome status of the request (`Ok`, `Cancelled`, `TimedOut`, or `Failed`).
+    pub status: RenderStatus,
     /// For `RequestKind::Text`.
     pub text: Option<Arc<crate::text::PageText>>,
     /// Non-fatal conditions that made the result partial or otherwise noteworthy.
     pub warnings: Vec<RenderWarning>,
     pub millis: u32,
+}
+
+impl RenderedPage {
+    pub(crate) fn cancelled(request: RenderRequest, millis: u32, warnings: Vec<RenderWarning>) -> Self {
+        Self { request, width: 0, height: 0, rgba: Pixels::default(), error: None, status: RenderStatus::Cancelled, text: None, warnings, millis }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn timed_out(request: RenderRequest, error: String) -> Self {
+        Self {
+            request,
+            width: 0,
+            height: 0,
+            rgba: Pixels::default(),
+            error: Some(error),
+            status: RenderStatus::TimedOut,
+            text: None,
+            warnings: Vec::new(),
+            millis: 0,
+        }
+    }
+
+    pub(crate) fn failed(request: RenderRequest, error: String, millis: u32, warnings: Vec<RenderWarning>) -> Self {
+        Self { request, width: 0, height: 0, rgba: Pixels::default(), error: Some(error), status: RenderStatus::Failed, text: None, warnings, millis }
+    }
 }
 
 /// A non-fatal condition reported while interpreting a page.
@@ -345,6 +386,10 @@ impl AtomicRenderStats {
         }
     }
 
+    fn record_filtered_text(&self) {
+        self.text_interpretations.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> RenderStats {
         RenderStats {
             parser_builds: self.parser_builds.load(Ordering::Relaxed),
@@ -377,30 +422,63 @@ pub fn device_pixels(pt: f32, scale: f32) -> u32 {
     if px.is_finite() { px.ceil().max(1.0) as u32 } else { 1 }
 }
 
-/// Render one page with a caller-owned parser and cache. Panics inside the renderer are caught
-/// and reported as `Err((message, panicked))`.
+/// Per-variant warm caches bound to one parsed [`Pdf`] lifetime.
+///
+/// Separating `screen` (with installed CJK fallbacks) from `output` (print previews, exports,
+/// OCR) avoids font-cache cross-contamination without cold cache allocations on print previews.
+pub(crate) struct VariantCaches<'a> {
+    pub(crate) render: RenderCache<'a>,
+    pub(crate) text: InterpreterCache<'a>,
+}
+
+impl<'a> VariantCaches<'a> {
+    pub(crate) fn new() -> Self {
+        Self::with_shared(SharedDecodeCache::default())
+    }
+
+    pub(crate) fn with_shared(shared: SharedDecodeCache) -> Self {
+        Self { render: RenderCache::with_shared(shared.clone()), text: InterpreterCache::with_shared(shared) }
+    }
+}
+
+pub(crate) fn uses_screen_cache(config: &RenderConfig, req: &RenderRequest) -> bool {
+    config.system_fonts && (req.tag & PRINT_TAG == 0)
+}
+
+/// Internal render outcome distinguishing cancellation from normal failures and panics.
+#[derive(Debug)]
+pub(crate) enum RenderErr {
+    Cancelled,
+    Failed { message: String, panicked: bool },
+}
+
+fn is_cancelled(settings: &InterpreterSettings) -> bool {
+    settings.cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+/// Render one page with a caller-owned parser and warm variant caches. Panics inside the renderer
+/// are caught and reported as `Err(RenderErr::Failed { panicked: true, .. })`.
 type Output = (u32, u32, Pixels, Option<Arc<crate::text::PageText>>);
 
-fn render_page<'a>(
+pub(crate) fn render_page<'a>(
     pdf: &'a Pdf,
-    cache: &RenderCache<'a>,
+    caches: &VariantCaches<'a>,
     settings: &InterpreterSettings,
     config: &RenderConfig,
     req: RenderRequest,
-) -> Result<Output, (String, bool)> {
-    // Print previews share the viewer pool, but must use the output font policy and the layers
-    // as they print (`print_layers`). Keep the caller's cancellation/warning hooks and annotation
-    // settings, except what a document's scripts show while it is read (`annotations`,
-    // `appearances`), which never prints. A fresh cache is essential: hayro keys cached fonts by PDF dictionary, not by the
-    // font resolver, so the viewer cache could supply an installed face even after changing the
-    // resolver (and a cached missing font from print preview could blank the viewer on switching
-    // back); nothing drawn with the viewer's layers is reused either.
+) -> Result<Output, RenderErr> {
+    if is_cancelled(settings) {
+        return Err(RenderErr::Cancelled);
+    }
+    // Print previews share the worker's `output` cache variant, and must use the output font
+    // policy and the layers as they print (`print_layers`). Keep the caller's cancellation/warning
+    // hooks and annotation settings, except what a document's scripts show while it is read
+    // (`annotations`, `appearances`), which never prints.
     let print_settings;
-    let print_cache;
     let print = req.tag & PRINT_TAG != 0;
     let print_layers = config.print_layers.as_ref().filter(|_| print);
     let live = !settings.annotation_overrides.is_empty() || !settings.appearance_overrides.is_empty();
-    let (settings, cache) = if print && (config.system_fonts || print_layers.is_some() || live) {
+    let settings = if print && (config.system_fonts || print_layers.is_some() || live) {
         print_settings = InterpreterSettings {
             font_resolver: RenderConfig { system_fonts: false, ..config.clone() }.settings().font_resolver,
             ocg_overrides: print_layers.cloned().unwrap_or_else(|| settings.ocg_overrides.clone()),
@@ -408,108 +486,199 @@ fn render_page<'a>(
             appearance_overrides: Arc::default(),
             ..settings.clone()
         };
-        print_cache = RenderCache::new();
-        (&print_settings, &print_cache)
+        &print_settings
     } else {
-        (settings, cache)
+        settings
     };
-    let reading = request_reading(config, &req);
     if req.kind == RequestKind::Text {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
-            Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
-            Ok(None) => Err((format!("page {} does not exist", req.page.saturating_add(1)), false)),
-            Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
-        };
+        return extract_text_output(pdf, &caches.text, settings, req.page);
     }
+    render_pixel_output(pdf, &caches.render, settings, config, req)
+}
+
+fn extract_text_output<'a>(pdf: &'a Pdf, cache: &InterpreterCache<'a>, settings: &InterpreterSettings, page: usize) -> Result<Output, RenderErr> {
+    match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_with_cache(pdf, page, cache, settings, crate::text::TextFilter::default()))) {
+        Ok(Ok(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
+        Ok(Err(crate::text::ExtractError::Cancelled)) => Err(RenderErr::Cancelled),
+        Ok(Err(crate::text::ExtractError::MissingPage)) => {
+            Err(RenderErr::Failed { message: format!("page {} does not exist", page.saturating_add(1)), panicked: false })
+        }
+        Ok(Err(crate::text::ExtractError::Failed(message))) => Err(RenderErr::Failed { message, panicked: false }),
+        Err(panic) => Err(RenderErr::Failed {
+            message: format!("text extraction crashed on page {}: {}", page.saturating_add(1), panic_message(&panic)),
+            panicked: true,
+        }),
+    }
+}
+
+fn normalize_extra_rotation(degrees: u16) -> u16 {
+    match degrees % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn raster_options(config: &RenderConfig, req: RenderRequest, reading: ReadingColors, w: f32, h: f32) -> Result<RasterOptions, RenderErr> {
+    // Reading colours: the page clears to the setting's background, and solid text and
+    // line-art paints are remapped (images and patterns never are). Off renders as before.
+    let (background, color_replacement) = match reading.params {
+        Some(p) => ([p.background[0], p.background[1], p.background[2], 255], Some(shared_raster::ColorReplacement::from(p))),
+        None => ([255; 4], None),
+    };
+    let background = if config.transparent { [0; 4] } else { background };
+    let extra_rotation = normalize_extra_rotation(req.extra_rotation);
+    match req.tile {
+        // Tiles are bounded by construction, so the page itself may be arbitrarily large.
+        // Tile coordinates are in device pixels of the scaled, rotated page.
+        Some(t) => {
+            let scale = req.scale.clamp(0.01, 400.0);
+            let (tw, th) = (t.w.clamp(1, 4096), t.h.clamp(1, 4096));
+            Ok(RasterOptions {
+                scale: [scale, scale],
+                size: Some([tw, th]),
+                offset: [t.x as f32, t.y as f32],
+                background,
+                color_replacement,
+                extra_rotation,
+                ..Default::default()
+            })
+        }
+        None => {
+            let (rw, rh) = if extra_rotation % 180 == 90 { (h, w) } else { (w, h) };
+            let scale = effective_scale(rw, rh, req.scale);
+            if config.reject_oversize && (!(req.scale.is_finite() && req.scale > 0.0) || req.scale > scale) {
+                return Err(RenderErr::Failed {
+                    message: format!(
+                        "requested page {} raster scale {req_scale} exceeds renderer limits (maximum scale {scale})",
+                        req.page.saturating_add(1),
+                        req_scale = req.scale
+                    ),
+                    panicked: false,
+                });
+            }
+            // hayro floors the size when none is given, losing the partial edge pixels. The
+            // scale keeps each side within MAX_SIDE (give or take float noise), so it fits u32.
+            let side = |pt: f32| device_pixels(pt, scale).min(MAX_SIDE as u32);
+            Ok(RasterOptions {
+                scale: [scale, scale],
+                size: Some([side(rw), side(rh)]),
+                offset: [0.0, 0.0],
+                background,
+                color_replacement,
+                extra_rotation,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+fn map_dimensions_error(error: shared_raster::Error, options: &RasterOptions, page: usize) -> RenderErr {
+    match error {
+        shared_raster::Error::OutputLimit => {
+            let [rw, rh] = options.size.unwrap_or([0, 0]);
+            RenderErr::Failed {
+                message: format!("page {} raster size {rw}x{rh} exceeds renderer pixel limit", page.saturating_add(1)),
+                panicked: false,
+            }
+        }
+        other => RenderErr::Failed { message: other.to_string(), panicked: false },
+    }
+}
+
+fn render_pixel_output<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    config: &RenderConfig,
+    req: RenderRequest,
+) -> Result<Output, RenderErr> {
+    let reading = request_reading(config, &req);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let pages = pdf.pages();
-        let page = pages.get(req.page).ok_or_else(|| (format!("page {} does not exist", req.page.saturating_add(1)), false))?;
+        let page = pages
+            .get(req.page)
+            .ok_or_else(|| RenderErr::Failed { message: format!("page {} does not exist", req.page.saturating_add(1)), panicked: false })?;
         let (w, h) = page.render_dimensions();
         if !(w.is_finite() && h.is_finite()) || w < 0.5 || h < 0.5 {
-            return Err((format!("page {} has an empty or invalid page box ({w}×{h} pt)", req.page.saturating_add(1)), false));
+            return Err(RenderErr::Failed {
+                message: format!("page {} has an empty or invalid page box ({w}×{h} pt)", req.page.saturating_add(1)),
+                panicked: false,
+            });
         }
-        // Reading colours: the page clears to the setting's background, and solid text and
-        // line-art paints are remapped (images and patterns never are). Off renders as before.
-        let (background, color_replacement) = match reading.params {
-            Some(p) => ([p.background[0], p.background[1], p.background[2], 255], Some(shared_raster::ColorReplacement::from(p))),
-            None => ([255; 4], None),
-        };
-        let background = if config.transparent { [0; 4] } else { background };
-        let options = match req.tile {
-            // Tiles are bounded by construction, so the page itself may be arbitrarily large.
-            Some(t) => {
-                let scale = req.scale.clamp(0.01, 400.0);
-                let (tw, th) = (t.w.clamp(1, 4096), t.h.clamp(1, 4096));
-                RasterOptions {
-                    scale: [scale, scale],
-                    size: Some([tw, th]),
-                    offset: [t.x as f32, t.y as f32],
-                    background,
-                    color_replacement,
-                    ..Default::default()
-                }
-            }
-            None => {
-                let scale = effective_scale(w, h, req.scale);
-                if config.reject_oversize && (!(req.scale.is_finite() && req.scale > 0.0) || req.scale > scale) {
-                    return Err((
-                        format!(
-                            "requested page {} raster scale {req_scale} exceeds renderer limits (maximum scale {scale})",
-                            req.page.saturating_add(1),
-                            req_scale = req.scale
-                        ),
-                        false,
-                    ));
-                }
-                // hayro floors the size when none is given, losing the partial edge pixels. The
-                // scale keeps each side within MAX_SIDE (give or take float noise), so it fits u32.
-                let side = |pt: f32| device_pixels(pt, scale).min(MAX_SIDE as u32);
-                RasterOptions {
-                    scale: [scale, scale],
-                    size: Some([side(w), side(h)]),
-                    offset: [0.0, 0.0],
-                    background,
-                    color_replacement,
-                    ..Default::default()
-                }
-            }
-        };
+        let options = raster_options(config, req, reading, w, h)?;
         // Rendered straight into a buffer of whole pixels, which the GUI takes over as is.
-        let [w, h] = shared_raster::dimensions(page, &options).map_err(|error| match error {
-            shared_raster::Error::OutputLimit => {
-                let [rw, rh] = options.size.unwrap_or([0, 0]);
-                (format!("page {} raster size {rw}x{rh} exceeds renderer pixel limit", req.page.saturating_add(1)), false)
-            }
-            other => (other.to_string(), false),
-        })?;
+        let [w, h] = shared_raster::dimensions(page, &options).map_err(|error| map_dimensions_error(error, &options, req.page))?;
         let (pw, ph) = (
-            usize::try_from(w).map_err(|_| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?,
-            usize::try_from(h).map_err(|_| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?,
+            usize::try_from(w)
+                .map_err(|_| RenderErr::Failed { message: format!("page {} is too large to render", req.page.saturating_add(1)), panicked: false })?,
+            usize::try_from(h)
+                .map_err(|_| RenderErr::Failed { message: format!("page {} is too large to render", req.page.saturating_add(1)), panicked: false })?,
         );
-        let mut pixels = Pixels::zeroed(pw, ph).ok_or_else(|| (format!("page {} is too large to render", req.page.saturating_add(1)), false))?;
+        if is_cancelled(settings) {
+            return Err(RenderErr::Cancelled);
+        }
+        let mut pixels = Pixels::zeroed(pw, ph)
+            .ok_or_else(|| RenderErr::Failed { message: format!("page {} is too large to render", req.page.saturating_add(1)), panicked: false })?;
         // Previews render at low detail (tiny images are skipped); finals always draw all.
         let mut preview_settings = settings.clone();
         preview_settings.preview = req.preview;
         // A print preview shows what prints, and printing is not the View event.
         preview_settings.view_auto_state &= req.tag & PRINT_TAG == 0;
         shared_raster::render_into(page, cache, &preview_settings, &options, pixels.bytes_mut()).map_err(|error| match error {
-            shared_raster::Error::BackendPanic => (format!("renderer crashed on page {}", req.page.saturating_add(1)), true),
-            other => (other.to_string(), false),
+            shared_raster::Error::Cancelled => RenderErr::Cancelled,
+            shared_raster::Error::BackendPanic => {
+                RenderErr::Failed { message: format!("renderer crashed on page {}", req.page.saturating_add(1)), panicked: true }
+            }
+            other => RenderErr::Failed { message: other.to_string(), panicked: false },
         })?;
         Ok((w, h, pixels, None))
     }));
     match result {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e),
-        Err(panic) => Err((format!("renderer crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
+        Err(panic) => Err(RenderErr::Failed {
+            message: format!("renderer crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)),
+            panicked: true,
+        }),
     }
 }
 
-fn finish(req: RenderRequest, start: Stopwatch, r: Result<Output, (String, bool)>, warnings: Vec<RenderWarning>) -> RenderedPage {
+fn finish(req: RenderRequest, start: Stopwatch, r: Result<Output, RenderErr>, warnings: Vec<RenderWarning>) -> RenderedPage {
     let millis = start.millis();
     match r {
-        Ok((width, height, rgba, text)) => RenderedPage { request: req, width, height, rgba, error: None, text, warnings, millis },
-        Err((e, _)) => RenderedPage { request: req, width: 0, height: 0, rgba: Pixels::default(), error: Some(e), text: None, warnings, millis },
+        Ok((width, height, rgba, text)) => {
+            RenderedPage { request: req, width, height, rgba, error: None, status: RenderStatus::Ok, text, warnings, millis }
+        }
+        Err(RenderErr::Cancelled) => RenderedPage::cancelled(req, millis, warnings),
+        Err(RenderErr::Failed { message, .. }) => RenderedPage::failed(req, message, millis, warnings),
+    }
+}
+
+fn request_settings(
+    settings: &InterpreterSettings,
+    warnings: Arc<Mutex<Vec<RenderWarning>>>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> InterpreterSettings {
+    let mut s = warning_settings(settings, warnings);
+    if let Some(flag) = cancel {
+        s.cancelled = Some(flag.clone());
+    }
+    s
+}
+
+fn record_stats(stats: &mut RenderStats, req: RenderRequest) {
+    stats.render_requests += 1;
+    if req.tile.is_some() {
+        stats.tile_requests += 1;
+    }
+    match req.kind {
+        RequestKind::Pixels => {
+            stats.page_interpretations += 1;
+            stats.rasterizations += 1;
+        }
+        RequestKind::Text => stats.text_interpretations += 1,
     }
 }
 
@@ -552,23 +721,85 @@ fn take_warnings(warnings: &Mutex<Vec<RenderWarning>>) -> Vec<RenderWarning> {
 
 /// A single-threaded renderer over one parsed document (used by the CLI and tests).
 pub struct PageRenderer {
-    bytes: Arc<Vec<u8>>,
     config: RenderConfig,
     /// The parsed document, or what to tell the user when it could not be opened.
-    pdf: Result<Pdf, String>,
+    pdf: Result<Arc<ParsedPdf>, String>,
     settings: InterpreterSettings,
     stats: RenderStats,
 }
 
+/// Stack-scoped warm rendering session bound to a single [`ParsedPdf`].
+///
+/// Holds separate `screen` and `output` [`VariantCaches`] so repeated page renders and text
+/// extractions reuse decoded fonts, images, and ICC profiles without `unsafe`.
+pub struct RenderSession<'a> {
+    pdf: &'a Pdf,
+    shared_cache: &'a SharedDecodeCache,
+    config: &'a RenderConfig,
+    settings: &'a InterpreterSettings,
+    stats: &'a mut RenderStats,
+    screen: VariantCaches<'a>,
+    output: VariantCaches<'a>,
+}
+
+impl<'a> RenderSession<'a> {
+    /// Render one page using the session's warm caches. Never panics.
+    pub fn render(&mut self, req: RenderRequest, cancel: Option<&Arc<AtomicBool>>) -> RenderedPage {
+        let start = Stopwatch::start();
+        record_stats(self.stats, req);
+        let caches = if uses_screen_cache(self.config, &req) { &mut self.screen } else { &mut self.output };
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let settings = request_settings(self.settings, warnings.clone(), cancel);
+        let r = render_page(self.pdf, caches, &settings, self.config, req);
+        if matches!(r, Err(RenderErr::Failed { panicked: true, .. })) {
+            *caches = VariantCaches::with_shared(self.shared_cache.clone());
+        }
+        let warnings = take_warnings(&warnings);
+        finish(req, start, r, warnings)
+    }
+
+    /// Extract one page for statistics, with semantic exclusions and warm text caches.
+    /// Never rasterizes or panics.
+    pub fn filtered_text(
+        &mut self,
+        page: usize,
+        filter: crate::text::TextFilter,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<crate::PageText, crate::text::ExtractError> {
+        self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(crate::text::ExtractError::Cancelled);
+        }
+        let caches = if self.config.system_fonts { &mut self.screen } else { &mut self.output };
+        let mut settings = self.settings.clone();
+        if let Some(flag) = cancel {
+            settings.cancelled = Some(flag.clone());
+        }
+        match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_with_cache(self.pdf, page, &caches.text, &settings, filter))) {
+            Ok(result) => result,
+            Err(panic) => {
+                *caches = VariantCaches::with_shared(self.shared_cache.clone());
+                Err(crate::text::ExtractError::Failed(format!("text extraction failed: {}", panic_message(&panic))))
+            }
+        }
+    }
+}
+
 impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        let pdf = load(&bytes, config.password.as_deref());
+        let pdf = ParsedPdf::open(bytes, config.password.as_deref()).map_err(open_error_message);
         let settings = config.settings();
-        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        Self { config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+    }
+
+    /// Create a renderer directly from an already-parsed [`ParsedPdf`] without re-parsing.
+    pub fn from_parsed(parsed: Arc<ParsedPdf>, config: RenderConfig) -> Self {
+        let settings = config.settings();
+        Self { config, pdf: Ok(parsed), settings, stats: RenderStats::default() }
     }
 
     pub fn page_count(&self) -> usize {
-        self.pdf.as_ref().map(|p| p.pages().len()).unwrap_or(0)
+        self.pdf.as_ref().map_or(0, |p| p.page_count())
     }
 
     /// Snapshot the work counters collected by this renderer.
@@ -580,40 +811,56 @@ impl PageRenderer {
     pub fn filtered_text(&mut self, page: usize, filter: crate::text::TextFilter) -> Result<crate::PageText, String> {
         let pdf = self.pdf.as_ref().map_err(String::clone)?;
         self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
-        catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered(pdf, page, &self.settings, filter)))
+        catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered(pdf.pdf(), page, &self.settings, filter)))
             .map_err(|e| format!("text extraction failed: {}", panic_message(&e)))?
     }
 
     /// Render one page. Never panics.
     pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
+        self.render_cancellable(req, None)
+    }
+
+    /// Render one page with optional cooperative cancellation. Never panics.
+    pub fn render_cancellable(&mut self, req: RenderRequest, cancel: Option<&Arc<AtomicBool>>) -> RenderedPage {
         let start = Stopwatch::start();
         if self.pdf.is_ok() {
-            self.stats.render_requests += 1;
-            if req.tile.is_some() {
-                self.stats.tile_requests += 1;
-            }
-            match req.kind {
-                RequestKind::Pixels => {
-                    self.stats.page_interpretations += 1;
-                    self.stats.rasterizations += 1;
-                }
-                RequestKind::Text => self.stats.text_interpretations += 1,
-            }
+            record_stats(&mut self.stats, req);
         }
-        let pdf = match self.pdf.as_ref() {
-            Ok(pdf) => pdf,
-            Err(e) => return finish(req, start, Err((e.clone(), false)), Vec::new()),
+        let parsed = match self.pdf.as_ref() {
+            Ok(parsed) => parsed,
+            Err(e) => return finish(req, start, Err(RenderErr::Failed { message: e.clone(), panicked: false }), Vec::new()),
         };
-        let cache = RenderCache::new();
+        let caches = VariantCaches::with_shared(parsed.shared_cache().clone());
         let warnings = Arc::new(Mutex::new(Vec::new()));
-        let settings = warning_settings(&self.settings, warnings.clone());
-        let r = render_page(pdf, &cache, &settings, &self.config, req);
+        let settings = request_settings(&self.settings, warnings.clone(), cancel);
+        let r = render_page(parsed.pdf(), &caches, &settings, &self.config, req);
         let warnings = take_warnings(&warnings);
-        if matches!(r, Err((_, true))) {
-            self.pdf = load(&self.bytes, self.config.password.as_deref());
-            self.stats.parser_builds += 1;
-        }
         finish(req, start, r, warnings)
+    }
+
+    /// Execute a batch of renders and text extractions sharing stack-scoped warm caches.
+    pub fn with_session<R>(&mut self, f: impl FnOnce(&mut RenderSession<'_>) -> R) -> Result<R, String> {
+        let parsed = self.pdf.as_ref().map_err(String::clone)?.clone();
+        let pdf = parsed.pdf();
+        let shared_cache = parsed.shared_cache();
+        let mut session = RenderSession {
+            pdf,
+            shared_cache,
+            config: &self.config,
+            settings: &self.settings,
+            stats: &mut self.stats,
+            screen: VariantCaches::with_shared(shared_cache.clone()),
+            output: VariantCaches::with_shared(shared_cache.clone()),
+        };
+        Ok(f(&mut session))
+    }
+}
+
+fn open_error_message(error: crate::OpenError) -> String {
+    match error {
+        e @ (crate::OpenError::NeedsPassword | crate::OpenError::WrongPassword) => e.to_string(),
+        crate::OpenError::Cancelled => "opening the document was cancelled".into(),
+        _ => "the document could not be parsed".into(),
     }
 }
 
@@ -625,11 +872,7 @@ fn parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Pdf> {
 /// [`inspect`](crate::inspect) uses (ISO 32000-2 §7.6.4.1), anything else as a parse failure.
 /// Never panics.
 fn load(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, String> {
-    match crate::backend::open(bytes.clone(), password) {
-        Ok(pdf) => Ok(pdf),
-        Err(e @ (crate::OpenError::NeedsPassword | crate::OpenError::WrongPassword)) => Err(e.to_string()),
-        Err(_) => Err("the document could not be parsed".into()),
-    }
+    crate::backend::open(bytes.clone(), password).map_err(open_error_message)
 }
 
 pub(crate) fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {

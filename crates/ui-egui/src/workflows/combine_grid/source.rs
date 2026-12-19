@@ -1,10 +1,11 @@
 //! Where the Combine grid's pictures come from: the first page each file contributes (and every page
-//! of an expanded file), rendered off the UI thread through [`RenderPool`], which keeps the renderer's
-//! panic guard, size caps and watchdog. The thumbnail store, its budgets and its lanes are the
-//! framework's ([`Thumbnails`]); this module only says what a key's picture is and how it is made.
+//! of an expanded file), rendered off the UI thread through [`RenderRuntime`], which keeps the
+//! renderer's panic guard, size caps and watchdog. The thumbnail store, its budgets and its lanes
+//! are the framework's ([`Thumbnails`]); this module only says what a key's picture is and how it is
+//! made.
 //!
-//! A file's render keeps its parsed document open for [`OpenDocuments::KEEP_OPEN`], so the next page
-//! of the same file does not read the whole file again.
+//! A file's render keeps its parsed document handle open for [`OpenDocuments::KEEP_OPEN`], so the
+//! next page of the same file does not read the whole file again (with zero idle worker threads).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,10 +15,12 @@ use craft::host::queue::Cancel;
 use craft::ui::primitives::textures::{
     LoadFailure, LoadedPicture, Revision, TextureState, ThumbJob, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
-use pdfcraft_render::{RenderPool, RenderRequest};
+use pdfcraft_render::{ParsedPdfHandle, RenderPriority, RenderRequest, RenderRuntime, RenderStatus};
 use web_time::Instant;
 
 use super::{PageList, thumbnail_config};
+use crate::canvas::pictures::render_cancel;
+use crate::canvas::texture_image;
 use crate::combine_ui::{CombineFile, CombineKey};
 
 /// The longest side of a thumbnail, in pixels. A card at the top of the zoom ladder on a dense screen
@@ -42,13 +45,13 @@ pub(super) fn lock(documents: &Mutex<OpenDocuments>) -> MutexGuard<'_, OpenDocum
     documents.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A pool whose render is done, with its document still open for the file's next page.
+/// A parsed document handle kept open for the file's next page (holds zero worker threads).
 struct Open {
     /// The address of the file's shared bytes: the same file, even after undo brings it back.
     source: usize,
     /// How the file was read (with which password).
     auth: u64,
-    pool: RenderPool,
+    parsed: ParsedPdfHandle,
     since: Instant,
 }
 
@@ -60,19 +63,28 @@ impl std::fmt::Debug for Open {
 
 /// The documents kept open between one page's render and the next, shared by the render jobs of one
 /// Combine tab.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct OpenDocuments {
     open: Vec<Open>,
+    /// Shared render runtime for Combine thumbnails, created lazily on first render so an unused
+    /// Combine tab holds zero threads.
+    runtime: Option<Arc<RenderRuntime>>,
     /// How many documents were opened (parsed) since the tab began.
     opened: usize,
+}
+
+impl std::fmt::Debug for OpenDocuments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenDocuments").field("open", &self.open).field("opened", &self.opened).finish_non_exhaustive()
+    }
 }
 
 impl OpenDocuments {
     /// A file whose render is done keeps its document open this long, so the next page of the same
     /// file renders without reading the whole file again.
     pub(super) const KEEP_OPEN: Duration = Duration::from_secs(2);
-    /// Documents kept open at once (each holds a parsed file and an idle thread).
-    const MAX_OPEN: usize = 3;
+    /// Documents kept open at once (each holds a parsed file handle and zero idle threads).
+    const MAX_OPEN: usize = 8;
 
     /// Closes the documents kept open past their time, as of `now`.
     pub(super) fn sweep(&mut self, now: Instant) {
@@ -82,6 +94,7 @@ impl OpenDocuments {
     /// Closes every document (the tab closed).
     pub(crate) fn clear(&mut self) {
         self.open.clear();
+        self.runtime = None;
     }
 
     /// How many documents were opened (parsed) since the tab began.
@@ -96,28 +109,47 @@ impl OpenDocuments {
         self.open.len()
     }
 
-    /// The pool that has `source` open as `auth` read it, or one from `make`; counts the ones made.
-    fn take_or_open(&mut self, source: usize, auth: u64, now: Instant, make: impl FnOnce() -> RenderPool) -> RenderPool {
+    /// Returns the cached parsed handle for `(source, auth)` (or creates one via `make`) together
+    /// with the tab's shared render runtime; counts new handles opened.
+    fn get_or_open(
+        &mut self,
+        source: usize,
+        auth: u64,
+        now: Instant,
+        make: impl FnOnce() -> ParsedPdfHandle,
+    ) -> (ParsedPdfHandle, Arc<RenderRuntime>) {
         self.sweep(now);
-        match self.open.iter().position(|o| o.source == source && o.auth == auth) {
-            Some(at) => self.open.swap_remove(at).pool,
-            None => {
-                self.opened = self.opened.saturating_add(1);
-                make()
-            }
+        let runtime = self.runtime.get_or_insert_with(RenderRuntime::new).clone();
+        if let Some(entry) = self.open.iter_mut().find(|o| o.source == source && o.auth == auth) {
+            entry.since = now;
+            return (entry.parsed.clone(), runtime);
         }
-    }
-
-    /// Keeps `pool` open for `source`'s next page; the longest-open document makes room.
-    fn keep(&mut self, source: usize, auth: u64, pool: RenderPool, now: Instant) {
-        self.sweep(now);
+        self.opened = self.opened.saturating_add(1);
+        let parsed = make();
         if self.open.len() >= Self::MAX_OPEN
             && let Some(oldest) = self.open.iter().enumerate().min_by_key(|(_, o)| o.since).map(|(at, _)| at)
         {
             self.open.swap_remove(oldest);
         }
-        self.open.push(Open { source, auth, pool, since: now });
+        self.open.push(Open { source, auth, parsed: parsed.clone(), since: now });
+        (parsed, runtime)
     }
+
+    /// Refreshes the keep-open timestamp of `(source, auth)` after a completed render.
+    fn touch(&mut self, source: usize, auth: u64, now: Instant) {
+        if let Some(entry) = self.open.iter_mut().find(|o| o.source == source && o.auth == auth) {
+            entry.since = now;
+        }
+    }
+}
+
+struct PageRenderJob {
+    bytes: Arc<Vec<u8>>,
+    auth: u64,
+    password: Option<Arc<str>>,
+    page: usize,
+    scale: f32,
+    preview: bool,
 }
 
 /// The job that renders `page` of `bytes` at `scale` pixels per point.
@@ -129,38 +161,27 @@ pub(super) fn page_job(
     page: usize,
     scale: f32,
 ) -> ThumbJob {
-    Box::new(move |cancel| render_page(&documents, &bytes, auth, password, page, scale, cancel))
+    page_job_with_preview(documents, PageRenderJob { bytes, auth, password, page, scale, preview: false })
 }
 
-/// Renders one page on the pool of its file, taking the document kept open if there is one.
-fn render_page(
-    documents: &Mutex<OpenDocuments>,
-    bytes: &Arc<Vec<u8>>,
-    auth: u64,
-    password: Option<Arc<str>>,
-    page: usize,
-    scale: f32,
-    cancel: &Cancel,
-) -> Result<LoadedPicture, LoadFailure> {
-    let source = Arc::as_ptr(bytes) as usize;
-    let pool = lock(documents)
-        .take_or_open(source, auth, Instant::now(), || RenderPool::new(bytes.clone(), 1, thumbnail_config(password)).without_replacements());
-    pool.set_queue(vec![RenderRequest { page, scale, tag: 1, ..Default::default() }]);
-    // Poll the pool: its worker is the one that can be given up on (the watchdog answers an error),
-    // so a page that never finishes holds no queue lane for good. A pool without threads renders
-    // inside `try_recv`, so there no answer is one that never comes.
-    let answer = loop {
-        if cancel.is_cancelled() {
-            return Err(LoadFailure::Missing);
-        }
-        match pool.try_recv() {
-            Some(out) if out.request.page == page => break Some(out),
-            Some(_) => {}
-            None if pool.is_inline() => break None,
-            None => std::thread::sleep(Duration::from_millis(4)),
-        }
-    };
-    let out = answer.ok_or_else(|| LoadFailure::Message("the page wasn't drawn".to_owned()))?;
+fn page_job_with_preview(documents: Arc<Mutex<OpenDocuments>>, job: PageRenderJob) -> ThumbJob {
+    Box::new(move |cancel| render_page(&documents, &job, cancel))
+}
+
+/// Renders one page through the shared runtime, reusing the file's cached parsed handle if open.
+fn render_page(documents: &Mutex<OpenDocuments>, job: &PageRenderJob, cancel: &Cancel) -> Result<LoadedPicture, LoadFailure> {
+    if cancel.is_cancelled() {
+        return Err(LoadFailure::Missing);
+    }
+    let source = Arc::as_ptr(&job.bytes) as usize;
+    let (parsed, runtime) =
+        lock(documents).get_or_open(source, job.auth, Instant::now(), || ParsedPdfHandle::deferred(job.bytes.clone(), job.password.clone()));
+    let config = thumbnail_config(job.password.clone());
+    let req = RenderRequest { page: job.page, scale: job.scale, tag: 1, preview: job.preview, ..Default::default() };
+    let out = runtime.render_blocking(&parsed, config, req, RenderPriority::Thumbnail, render_cancel(cancel));
+    if out.status == RenderStatus::Cancelled || cancel.is_cancelled() {
+        return Err(LoadFailure::Missing);
+    }
     if let Some(error) = out.error {
         return Err(LoadFailure::Message(error));
     }
@@ -172,11 +193,9 @@ fn render_page(
     if w.checked_mul(h).and_then(|p| p.checked_mul(4)) != Some(out.rgba.len()) {
         return Err(LoadFailure::Message("the thumbnail came back incomplete".to_owned()));
     }
-    // The renderer's words are premultiplied RGBA, as egui's colours are.
-    let image = egui::ColorImage::from_rgba_premultiplied([w, h], &out.rgba);
-    if pool.threads() <= 1 {
-        lock(documents).keep(source, auth, pool, Instant::now());
-    }
+    // Zero-copy handoff of the renderer's premultiplied RGBA buffer into egui's image.
+    let image = texture_image([w, h], out.rgba);
+    lock(documents).touch(source, job.auth, Instant::now());
     Ok(LoadedPicture::Image(image))
 }
 
@@ -265,6 +284,9 @@ impl ThumbSource<CombineKey> for CombineThumbs {
         if !(scale.is_finite() && scale > 0.0) {
             return ThumbRender::Blank;
         }
-        ThumbRender::Later(page_job(self.documents.clone(), entry.bytes.clone(), entry.auth, entry.password.clone(), page, scale))
+        ThumbRender::Later(page_job_with_preview(
+            self.documents.clone(),
+            PageRenderJob { bytes: entry.bytes.clone(), auth: entry.auth, password: entry.password.clone(), page, scale, preview: true },
+        ))
     }
 }

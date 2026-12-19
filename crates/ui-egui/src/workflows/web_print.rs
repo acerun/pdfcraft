@@ -156,6 +156,7 @@ impl WebPrintJob {
             config: Default::default(),
             pages: sheets.len(),
             sizes: sheets.iter().map(|&(w, h)| (w as f32, h as f32)).collect(),
+            parsed: None,
         };
         Ok(Self { exporter: Exporter::from_source(source), pdf, name, sheets, dpi, urls: Vec::new(), bytes: 0, max_bytes: MAX_JOB_BYTES })
     }

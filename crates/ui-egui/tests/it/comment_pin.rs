@@ -79,7 +79,7 @@ fn pin_from_quick_bar_survives_restart_and_unpinning() {
     assert!(h.state().comment_prefs.pinned);
     let doc = h.state().session.get(h.state().views[0].id).unwrap();
     assert!(doc.repair_log().is_empty(), "the synthetic page opens without repair");
-    assert_eq!(doc.bytes.as_slice(), PDF, "changing this preference leaves the PDF unchanged");
+    assert_eq!(doc.working_bytes().as_slice(), PDF, "changing this preference leaves the PDF unchanged");
     assert!(!doc.dirty);
     let saved = h.state().settings_snapshot();
     drop(h);

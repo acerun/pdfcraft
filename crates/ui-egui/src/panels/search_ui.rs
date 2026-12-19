@@ -3,8 +3,13 @@
 // PLAN: assumed `super::right::PanelResult` (pdf-chrome-w13).
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
+use craft::text::find::FindMatch;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::Text;
@@ -14,12 +19,15 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::style::Span;
 use craft::ui::text::TextField;
-use pdfcraft_render::PageInfo;
+use pdfcraft_engine::DocId;
+use pdfcraft_render::{PageInfo, PageText};
 
 use super::right::PanelResult;
 use crate::PdfCraftApp;
+use crate::canvas::DocView;
+use crate::canvas::search_coord::SearchIndex;
 
-/// Glyphs of context shown on each side of a match.
+/// Characters of context shown on each side of a match.
 const CONTEXT: usize = 36;
 /// The most results listed.
 const MAX_RESULTS: usize = 2000;
@@ -31,13 +39,74 @@ enum Hit {
     Match(usize),
 }
 
-/// The results in display order.
-struct Results {
-    rows: Vec<Hit>,
-    at: HashMap<Hit, usize>,
+#[derive(Clone, Debug)]
+struct CachedSnippet {
+    before_text: String,
+    hit: String,
+    after_text: String,
+    name: String,
 }
 
-impl DisplayOrder<Hit> for Results {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SearchCacheKey {
+    doc_id: DocId,
+    matches_gen: u64,
+    matches_len: usize,
+    query: String,
+    case_sensitive: bool,
+    whole_words: bool,
+}
+
+/// Cached Search panel row projection and preformatted snippets.
+/// Rebuilt only when the document, match set, query, or options change.
+pub(crate) struct CachedSearchResults {
+    key: SearchCacheKey,
+    revision: u64,
+    rows: Vec<Hit>,
+    at: HashMap<Hit, usize>,
+    /// Parallel to `rows`: `Some` for `Hit::Match` rows, `None` for `Hit::Page` headings.
+    snippets: Vec<Option<CachedSnippet>>,
+}
+
+impl CachedSearchResults {
+    fn matches_key(&self, key: &SearchCacheKey) -> bool {
+        self.key == *key
+    }
+
+    fn build(key: SearchCacheKey, matches: &[FindMatch], search_index: Option<&SearchIndex>, texts: &HashMap<usize, Arc<PageText>>) -> Self {
+        let mut rows = Vec::new();
+        let mut snippets = Vec::new();
+        let mut last_page = None;
+        for (i, m) in matches.iter().enumerate().take(MAX_RESULTS) {
+            let Some((before, hit, after)) = snippet_parts(search_index, texts, m.page, &m.range) else {
+                continue;
+            };
+            if last_page != Some(m.page) {
+                rows.push(Hit::Page(m.page));
+                snippets.push(None);
+                last_page = Some(m.page);
+            }
+            let name = format!("…{before} {hit} {after}…");
+            let before_text = format!("…{before} ");
+            let after_text = format!(" {after}…");
+            rows.push(Hit::Match(i));
+            snippets.push(Some(CachedSnippet { before_text, hit, after_text, name }));
+        }
+        let at = rows.iter().cloned().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        rows.len().hash(&mut hasher);
+        let revision = hasher.finish();
+        Self { key, revision, rows, at, snippets }
+    }
+
+    fn snippet_for(&self, key: &Hit) -> Option<&CachedSnippet> {
+        let &idx = self.at.get(key)?;
+        self.snippets.get(idx)?.as_ref()
+    }
+}
+
+impl DisplayOrder<Hit> for CachedSearchResults {
     fn len(&self) -> usize {
         self.rows.len()
     }
@@ -49,9 +118,72 @@ impl DisplayOrder<Hit> for Results {
     fn index_of(&self, key: &Hit) -> Option<usize> {
         self.at.get(key).copied()
     }
+
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
+    }
 }
 
-impl ItemSource<Hit> for Results {}
+impl ItemSource<Hit> for CachedSearchResults {}
+
+fn snippet_parts(
+    search_index: Option<&SearchIndex>,
+    texts: &HashMap<usize, Arc<PageText>>,
+    page: usize,
+    range: &Range<usize>,
+) -> Option<(String, String, String)> {
+    if let Some(sp) = search_index.and_then(|idx| idx.get(page)) {
+        return Some(sp.snippet_parts(range, CONTEXT));
+    }
+    let text = texts.get(&page)?;
+    let n = text.glyphs.len();
+    let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let before = flat(text.text_of(range.start.saturating_sub(CONTEXT)..range.start.min(n)));
+    let hit = flat(text.text_of(range.start.min(n)..range.end.min(n)));
+    let after = flat(text.text_of(range.end.min(n)..range.end.saturating_add(CONTEXT).min(n)));
+    Some((before, hit, after))
+}
+
+fn status_text(query: &str, count: usize, searched: usize, pages: usize) -> String {
+    if query.trim().is_empty() {
+        String::new()
+    } else if count == 0 && searched < pages {
+        crate::i18n::fmt(tl!("Searching… {s} of {p} pages"), &[("s", &searched.to_string()), ("p", &pages.to_string())])
+    } else {
+        let more = if searched < pages {
+            crate::i18n::fmt(tl!(" (searching… {s} of {p} pages)"), &[("s", &searched.to_string()), ("p", &pages.to_string())])
+        } else {
+            String::new()
+        };
+        // English keeps its singular; Chinese has no plural.
+        let label =
+            if count == 1 { crate::i18n::fmt(tl!("1 instance"), &[]) } else { crate::i18n::fmt(tl!("{n} instances"), &[("n", &count.to_string())]) };
+        format!("{label}{more}")
+    }
+}
+
+fn render_row(key: &Hit, cached: &CachedSearchResults, page_info: &[PageInfo]) -> ListRow<'static> {
+    match key {
+        Hit::Page(p) => {
+            // The page's label (iv, A-1), as the page box and the other panels show it.
+            let label = page_info.get(*p).map_or_else(|| (p + 1).to_string(), |info| info.label.clone());
+            ListRow::new(crate::i18n::fmt(tl!("Page {label}"), &[("label", &label)])).section_heading()
+        }
+        Hit::Match(_) => {
+            let Some(snip) = cached.snippet_for(key) else {
+                return ListRow::new(Label::Empty);
+            };
+            ListRow::new(Label::Empty)
+                .lines(vec![
+                    Span::new(snip.before_text.clone()).muted(),
+                    Span::new(snip.hit.clone()).highlight().strong(),
+                    Span::new(snip.after_text.clone()).muted(),
+                ])
+                .accessible_name(snip.name.clone())
+                .tooltip(tl!("Go to this result").to_string())
+        }
+    }
+}
 
 /// Draw the Search panel with its query, options, progress and clickable result excerpts.
 pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
@@ -59,8 +191,8 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let Some((index, id)) = app.active_ids() else { return result };
     let page_info: &[PageInfo] = app.session.get(id).map_or(&[], |d| &d.info.pages);
     let pages = page_info.len();
+    let runs_inline = app.host.jobs_shared().runs_inline();
     let Some(view) = app.views.get_mut(index) else { return result };
-    let searched = view.session.texts.len() + view.session.text_failed.len();
     let Some(find) = view.find.as_mut() else { return result };
     find.in_panel = true;
     Text::new(tl!("What word or phrase would you like to search for?").to_string()).show(ui);
@@ -80,71 +212,33 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     if find.query != find.case_query {
         view.rerun_find();
     }
-    let Some(find) = view.find.as_ref() else { return result };
+    view.sync_search(&app.session, ui.ctx(), runs_inline);
+    let searched = view.search_progress();
+    let DocView { find, search_coord, search_cache, session, .. } = &mut *view;
+    let Some(find) = find.as_ref() else { return result };
     let matches = find.matches.matches();
-    let status = if find.query.trim().is_empty() {
-        String::new()
-    } else if matches.is_empty() && searched < pages {
-        crate::i18n::fmt(tl!("Searching… {s} of {p} pages"), &[("s", &searched.to_string()), ("p", &pages.to_string())])
-    } else {
-        let n = matches.len();
-        let more = if searched < pages {
-            crate::i18n::fmt(tl!(" (searching… {s} of {p} pages)"), &[("s", &searched.to_string()), ("p", &pages.to_string())])
-        } else {
-            String::new()
-        };
-        // English keeps its singular; Chinese has no plural.
-        let count = if n == 1 { crate::i18n::fmt(tl!("1 instance"), &[]) } else { crate::i18n::fmt(tl!("{n} instances"), &[("n", &n.to_string())]) };
-        format!("{count}{more}")
-    };
+    let status = status_text(&find.query, matches.len(), searched, pages);
     if !status.is_empty() {
         Text::new(status).show(ui);
     }
-    let mut rows = Vec::new();
-    let mut last_page = None;
-    for (i, m) in matches.iter().enumerate().take(MAX_RESULTS) {
-        if !view.session.texts.contains_key(&m.page) {
-            continue;
-        }
-        if last_page != Some(m.page) {
-            rows.push(Hit::Page(m.page));
-            last_page = Some(m.page);
-        }
-        rows.push(Hit::Match(i));
+    let cache_key = SearchCacheKey {
+        doc_id: id,
+        matches_gen: find.matches_gen,
+        matches_len: matches.len(),
+        query: find.case_query.clone(),
+        case_sensitive: find.options.match_case,
+        whole_words: find.options.whole_word,
+    };
+    if search_cache.as_ref().is_none_or(|c| !c.matches_key(&cache_key)) {
+        *search_cache = Some(CachedSearchResults::build(cache_key, matches, search_coord.index(), &session.texts));
     }
-    let at = rows.iter().cloned().enumerate().map(|(i, h)| (h, i)).collect();
-    let results = Results { rows, at };
+    let Some(cached) = search_cache.as_ref() else { return result };
     let current = find.matches.current().map(|i| Selection::single(Hit::Match(i))).unwrap_or_default();
-    let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let out = List::<Hit>::new(tl!("Search results").to_string())
         .select(SelectMode::Single)
         .selection(Bind::given(current))
         .natural_height(true)
-        .show_items(ui, &results, &mut |key, _| match key {
-            Hit::Page(p) => {
-                // The page's label (iv, A-1), as the page box and the other panels show it.
-                let label = page_info.get(*p).map_or_else(|| (p + 1).to_string(), |info| info.label.clone());
-                ListRow::new(crate::i18n::fmt(tl!("Page {label}"), &[("label", &label)])).section_heading()
-            }
-            Hit::Match(i) => {
-                let Some(m) = matches.get(*i) else { return ListRow::new(Label::Empty) };
-                let Some(text) = view.session.texts.get(&m.page) else { return ListRow::new(Label::Empty) };
-                let n = text.glyphs.len();
-                let range = &m.range;
-                let before = flat(text.text_of(range.start.saturating_sub(CONTEXT)..range.start.min(n)));
-                let hit = flat(text.text_of(range.start.min(n)..range.end.min(n)));
-                let after = flat(text.text_of(range.end.min(n)..range.end.saturating_add(CONTEXT).min(n)));
-                let name = format!("…{before} {hit} {after}…");
-                ListRow::new(Label::Empty)
-                    .lines(vec![
-                        Span::new(format!("…{before} ")).muted(),
-                        Span::new(hit).highlight().strong(),
-                        Span::new(format!(" {after}…")).muted(),
-                    ])
-                    .accessible_name(name)
-                    .tooltip(tl!("Go to this result").to_string())
-            }
-        });
+        .show_items(ui, cached, &mut |key, _| render_row(key, cached, page_info));
     let mut go = None;
     for event in &out.events {
         match event {

@@ -559,7 +559,7 @@ fn a_relative_gotor_waits_for_consent_and_opens_the_resolved_path() {
     assert_eq!(h.state().views[1].current(), 1);
     let target_doc = h.state().session.get(h.state().views[1].id).unwrap();
     assert_eq!(target_doc.path.as_deref(), target.to_str());
-    assert_eq!(target_doc.bytes.as_slice(), target_bytes.as_slice());
+    assert_eq!(target_doc.working_bytes().as_slice(), target_bytes.as_slice());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -750,7 +750,7 @@ fn an_absolute_gotor_waits_for_consent_and_keeps_its_destination_across_tabs() {
     assert_eq!(h.state().active, Some(2));
     let target_doc = h.state().session.get(h.state().views[2].id).unwrap();
     assert_eq!(target_doc.path.as_deref(), Some(file));
-    assert_eq!(target_doc.bytes.as_slice(), target_bytes.as_slice());
+    assert_eq!(target_doc.working_bytes().as_slice(), target_bytes.as_slice());
     assert!(!h.state().session.get(source).unwrap().dirty);
     assert!(support::step_collecting_urls(&mut h, 1).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
@@ -764,7 +764,7 @@ fn cancelling_an_absolute_gotor_by_button_or_escape_changes_nothing() {
     for answer in ["button", "escape"] {
         let mut h = remote_harness(None, target.to_str().unwrap(), "[1 /Fit]");
         let source = h.state().views[0].id;
-        let before = h.state().session.get(source).unwrap().bytes.clone();
+        let before = h.state().session.get(source).unwrap().working_bytes();
         click_remote_link(&mut h);
         assert!(h.state().pending_remote_link.is_some());
         match answer {
@@ -778,7 +778,7 @@ fn cancelling_an_absolute_gotor_by_button_or_escape_changes_nothing() {
         assert_eq!(h.state().active, Some(0));
         assert_eq!(h.state().views[0].current(), 0);
         let doc = h.state().session.get(source).unwrap();
-        assert_eq!(doc.bytes, before);
+        assert_eq!(doc.working_bytes(), before);
         assert!(!doc.dirty);
         assert!(doc.can_undo().is_none());
         assert!(support::shown_notice(&h).is_none());
@@ -813,7 +813,7 @@ fn consenting_to_absolute_gotor_still_validates_the_target() {
         let target = dir.join(name);
         let mut h = remote_harness(None, target.to_str().unwrap(), "[0 /Fit]");
         let source = h.state().views[0].id;
-        let before = h.state().session.get(source).unwrap().bytes.clone();
+        let before = h.state().session.get(source).unwrap().working_bytes();
         click_remote_link(&mut h);
         assert!(h.state().pending_remote_link.is_some());
         assert!(support::shown_notice(&h).is_none(), "{name} isn't checked before consent");
@@ -829,7 +829,7 @@ fn consenting_to_absolute_gotor_still_validates_the_target() {
         assert_eq!(h.state().active_ids().map(|(_, id)| id), Some(source));
         assert_eq!(h.state().views[0].current(), 0);
         let doc = h.state().session.get(source).unwrap();
-        assert_eq!(doc.bytes, before);
+        assert_eq!(doc.working_bytes(), before);
         assert!(!doc.dirty);
         assert!(doc.can_undo().is_none());
         assert!(h.state().password_prompt.is_none());

@@ -136,9 +136,8 @@ mod tests {
         text.glyphs.reserve(32);
         text.line_of.reserve(48);
         text.space_before.reserve(64);
-        let mut word = String::with_capacity(1000);
-        word.push('a');
-        text.glyphs.push(TextGlyph { text: word, rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] });
+        let word = "a".repeat(1000);
+        text.glyphs.push(TextGlyph { text: word.into(), rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] });
         let cost = retained_bytes(&text);
         assert!(cost >= 32 * std::mem::size_of::<TextGlyph>() + 48 * 4 + 64 + 1000);
         let text = Arc::new(text);

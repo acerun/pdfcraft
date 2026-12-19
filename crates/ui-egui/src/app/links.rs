@@ -79,7 +79,7 @@ impl PdfCraftApp {
             self.notify_fmt("This PDF uses the unsupported {s} action.", &[("s", "GoToE")]);
             return;
         };
-        let bytes = match pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att) {
+        let bytes = match pdfcraft_render::attachment_data(&d.working_bytes(), d.password.as_deref(), &att) {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.notify_fmt("Couldn't read {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]);
@@ -140,7 +140,7 @@ impl PdfCraftApp {
     /// this answers `None`. Elsewhere it is read here.
     fn look_up_named_destination(&mut self, id: DocId, name: String) -> Option<pdfcraft_render::RemoteDestination> {
         let doc = self.session.get(id)?;
-        let (bytes, password) = (doc.bytes.clone(), doc.password.clone());
+        let (bytes, password) = (doc.working_bytes(), doc.password.clone());
         #[cfg(not(target_arch = "wasm32"))]
         {
             let looked_up = name.clone();

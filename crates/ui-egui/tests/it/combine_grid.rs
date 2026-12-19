@@ -219,7 +219,7 @@ fn disabled(h: &Harness<'static, PdfCraftApp>, label: &str) -> bool {
 
 fn texts_of(app: &PdfCraftApp, tab: usize) -> Vec<String> {
     let doc = app.session.get(app.views[tab].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });

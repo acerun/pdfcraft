@@ -1,8 +1,9 @@
 //! Undo/redo: the editing state of a document, its snapshots and their labels.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::{AppearanceCache, Edit, EditError, Shape};
+use crate::{AppearanceCache, Edit, EditError, EditImpact, Shape};
 
 /// Undo/redo depth. Snapshots share unchanged data, so this is memory-cheap.
 pub(crate) const MAX_UNDO: usize = 100;
@@ -125,9 +126,18 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, what it changed, and the
-/// redaction lineage (the identities of the Apply redactions steps in that state).
-pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, Arc<Vec<u64>>);
+/// One undo/redo step: its label, the document state, its passwords, what it changed, its
+/// per-page edit impact, and the redaction lineage (the identities of the Apply redactions steps
+/// in that state).
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    pub(crate) label: Label,
+    pub(crate) cos: pdfcraft_cos::Document,
+    pub(crate) keys: Keys,
+    pub(crate) scope: Scope,
+    pub(crate) impact: EditImpact,
+    pub(crate) redaction_lineage: Arc<Vec<u64>>,
+}
 
 /// Whether this undoable edit includes an Apply redactions step.
 pub(crate) fn applies_redactions(edit: &Edit) -> bool {
@@ -163,13 +173,17 @@ pub(crate) struct Editor {
     pub(crate) saved_redaction_lineage: Arc<Vec<u64>>,
     pub(crate) keys: Keys,
     /// Display appearances built for annotations without any, reused while no annotation edit
-    /// runs (content edits leave every annotation dictionary alone). Cleared on any refresh
-    /// that may change annotations; see [`AppearanceCache`].
-    pub(crate) appearances: AppearanceCache,
+    /// runs (content edits leave every annotation dictionary alone). Wrapped in a mutex so
+    /// [`crate::Document::page_comment_layer`] and lazy display materialization can reuse and
+    /// populate cached appearances from `&Document`.
+    pub(crate) appearances: SharedAppearanceCache,
     /// Display appearances drawn for form fields the file leaves to the viewer (#3470), reused
     /// for each widget while the objects it was drawn from are unchanged; see
     /// [`pdfcraft_forms::FieldAppearanceCache`].
-    pub(crate) field_appearances: pdfcraft_forms::FieldAppearanceCache,
+    pub(crate) field_appearances: SharedFieldAppearanceCache,
+    /// Lazily populated 0-based page index → page [`pdfcraft_cos::ObjRef`] cache, avoiding
+    /// repeated page-tree walks on comment edits and layered comment rendering.
+    pub(crate) page_refs: PageRefCache,
     /// The text blocks last computed for one page, reused while the document is unchanged.
     pub(crate) text_blocks: TextBlocksCache,
     /// A signed file that opening appended revisions to (an XFA form's layout, the values from
@@ -183,6 +197,81 @@ pub(crate) struct Editor {
 pub(crate) struct AsOpened {
     pub(crate) cos: pdfcraft_cos::Document,
     pub(crate) bytes: Arc<Vec<u8>>,
+}
+
+/// Mutex-wrapped [`AppearanceCache`] with deep-cloning [`Clone`] so [`Editor`] stays cloneable
+/// and `&Document` callers can build and cache appearances safely.
+#[derive(Default)]
+pub(crate) struct SharedAppearanceCache(Mutex<AppearanceCache>);
+
+impl Clone for SharedAppearanceCache {
+    fn clone(&self) -> Self {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Self(Mutex::new(inner))
+    }
+}
+
+impl SharedAppearanceCache {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, AppearanceCache> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub(crate) fn invalidate(&self, refs: &[pdfcraft_cos::ObjRef]) {
+        self.lock().invalidate(refs);
+    }
+}
+
+/// Mutex-wrapped [`pdfcraft_forms::FieldAppearanceCache`] so lazy display materialization can
+/// reuse cached widget appearances from `&Document`.
+#[derive(Default)]
+pub(crate) struct SharedFieldAppearanceCache(Mutex<pdfcraft_forms::FieldAppearanceCache>);
+
+impl Clone for SharedFieldAppearanceCache {
+    fn clone(&self) -> Self {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Self(Mutex::new(inner))
+    }
+}
+
+impl SharedFieldAppearanceCache {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, pdfcraft_forms::FieldAppearanceCache> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builds(&self) -> u64 {
+        self.lock().builds()
+    }
+}
+
+/// Per-page `ObjRef` cache populated lazily via O(log N) [`pdfcraft_annot::lookup::page_ref`],
+/// cleared whenever the page tree or object numbering changes.
+#[derive(Default)]
+pub(crate) struct PageRefCache(Mutex<HashMap<usize, pdfcraft_cos::ObjRef>>);
+
+impl Clone for PageRefCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PageRefCache {
+    pub(crate) fn get(&self, cos: &pdfcraft_cos::Document, page: usize) -> Option<pdfcraft_cos::ObjRef> {
+        if let Some(&r) = self.0.lock().unwrap_or_else(PoisonError::into_inner).get(&page) {
+            return Some(r);
+        }
+        let r = pdfcraft_annot::lookup::page_ref(cos, page).ok()?;
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(page, r);
+        Some(r)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
 }
 
 /// One page's text blocks ([`pdfcraft_edit::text_blocks`]) and the document state they were read

@@ -1,13 +1,19 @@
 // PLAN: the `craft` dependency in crates/ui-egui/Cargo.toml needs the `text` feature for `craft::text` (owner: pdf-hub-w1).
 use craft::behavior::kurbo::Point;
 use craft::behavior::overlay::Align;
-use craft::pages::ui::{PageTexts as _, TextMark, TextSelection};
+use craft::host::Wake;
+use craft::pages::ui::{PageTexts as _, PlacedPage, TextMark, TextSelection};
 use craft::text::find::{FindMatches, FindOptions};
 use craft::text::ui::find::{FindBar, FindBarState, FindRequest};
 use craft::ui::canvas_controls::TaskBar;
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
+use pdfcraft_render::PageText;
+
+use super::search_coord::{SearchBatch, SearchIndex, SearchParams, SyncOutcome};
 use super::{DocView, Rect, ViewAction};
 
 fn escape_id() -> egui::Id {
@@ -55,14 +61,84 @@ pub struct Find {
     /// The pass [`Find::bar_rect`] was drawn in: a tab in the background keeps the rect from when it was last shown,
     /// so only the bars drawn in the latest pass take a click.
     pub bar_pass: u64,
+    /// Monotonic counter bumped whenever `matches` changes (invalidates the Search panel row cache).
+    pub(crate) matches_gen: u64,
+    /// Monotonic counter bumped whenever a fresh document-wide search must be dispatched.
+    pub(crate) search_epoch: u64,
+    /// Page of the current match awaiting its `PageText` to centre pixel-accurately in the viewport.
+    pub(crate) pending_flash: Option<usize>,
 }
 
 impl Find {
     /// The matches as highlights for the page view's text marks, the current one stronger.
     pub fn marks(&self) -> Vec<TextMark> {
-        let current = self.matches.current();
-        self.matches.matches().iter().enumerate().map(|(i, m)| TextMark::new(m.page, m.range.clone(), current == Some(i))).collect()
+        let current = self.matches.current_match();
+        let mut out = Vec::with_capacity(self.matches.len());
+        for (_, page_matches) in self.matches.pages_with_matches() {
+            for m in page_matches {
+                out.push(TextMark::new(m.page, m.range.clone(), current.is_some_and(|c| std::ptr::eq(c, m))));
+            }
+        }
+        out
     }
+
+    /// The matches on `page` alone, found in O(log P + K_page) without flattening all matches.
+    pub fn marks_on(&self, page: usize) -> Vec<TextMark> {
+        let mut marks = Vec::new();
+        self.extend_marks_on(page, &mut marks);
+        marks
+    }
+
+    /// Appends the matches on `page` into `out` in O(log P + K_page) without flattening all matches.
+    pub(crate) fn extend_marks_on(&self, page: usize, out: &mut Vec<TextMark>) {
+        let page_matches = self.matches.page_matches(page);
+        if page_matches.is_empty() {
+            return;
+        }
+        let current = self.matches.current_match().filter(|m| m.page == page);
+        out.reserve(page_matches.len());
+        for m in page_matches {
+            out.push(TextMark::new(m.page, m.range.clone(), current.is_some_and(|c| std::ptr::eq(c, m))));
+        }
+    }
+
+    /// Builds highlight marks for only the currently visible `pages`, avoiding cloning off-screen matches.
+    pub(crate) fn marks_for_pages(&self, pages: &[PlacedPage]) -> Vec<TextMark> {
+        if let [only] = pages {
+            return self.marks_on(only.page);
+        }
+        let mut marks = Vec::new();
+        for placed in pages {
+            self.extend_marks_on(placed.page, &mut marks);
+        }
+        marks
+    }
+}
+
+/// Scans already-indexed non-resident pages of a small document (`<= 32` pages) synchronously.
+fn scan_small_index(f: &mut Find, index: &SearchIndex, resident: &HashMap<usize, Arc<PageText>>) -> bool {
+    if index.len() > 32 {
+        return false;
+    }
+    let mut updates = Vec::new();
+    for p in 0..index.len() {
+        if resident.contains_key(&p) {
+            continue;
+        }
+        if let Some(sp) = index.get(p) {
+            let found = sp.find_opts(&f.case_query, f.options.match_case, f.options.whole_word, usize::MAX);
+            if !found.is_empty() {
+                updates.push((p, found));
+            }
+        }
+    }
+    !updates.is_empty() && f.matches.set_pages_batch(updates)
+}
+
+/// Whether `matches` already holds the exact `ranges` for `page`, in O(log P + K_page) without flattening.
+fn page_matches_equal(matches: &FindMatches, page: usize, ranges: &[Range<usize>]) -> bool {
+    let slice = matches.page_matches(page);
+    slice.len() == ranges.len() && slice.iter().zip(ranges).all(|(m, r)| m.range == *r)
 }
 
 /// The longest selection ⌘F takes as the search text, in characters: a selection past a few
@@ -136,44 +212,202 @@ impl DocView {
     /// reader where the selection is.
     fn rerun_find_covering(&mut self, selected: Option<(usize, Range<usize>)>) {
         let current = self.view.current;
-        let Some(f) = self.find.as_mut() else { return };
-        f.case_query = f.query.clone();
-        // Refining the query keeps the page the reader started searching from, even when an
-        // automatic choice has already scrolled them to a match.
-        let from = f.matches.from().unwrap_or(current);
-        f.matches = FindMatches::new(from);
-        if f.case_query.trim().is_empty() {
-            return;
-        }
-        let mut pages: Vec<usize> = self.session.texts.keys().copied().collect();
-        pages.sort();
-        let mut reveal = false;
-        for &p in &pages {
-            if let Some(text) = self.session.texts.get(&p) {
-                reveal |= f.matches.set_page(p, text.find_opts(&f.case_query, f.options.match_case, f.options.whole_word));
+        let reveal_page = {
+            let DocView { find, session, search_coord, .. } = self;
+            let Some(f) = find.as_mut() else { return };
+            f.case_query = f.query.clone();
+            // Refining the query keeps the page the reader started searching from, even when an
+            // automatic choice has already scrolled them to a match.
+            let from = f.matches.from().unwrap_or(current);
+            f.matches = FindMatches::new(from);
+            f.pending_flash = None;
+            f.matches_gen = f.matches_gen.wrapping_add(1);
+            f.search_epoch = f.search_epoch.wrapping_add(1);
+            if f.case_query.trim().is_empty() {
+                search_coord.cancel();
+                return;
             }
-        }
-        let covering = selected.and_then(|(page, glyphs)| {
-            f.matches.matches().iter().position(|m| m.page == page && m.range.start < glyphs.end && glyphs.start < m.range.end)
-        });
-        if let Some(i) = covering.filter(|&i| f.matches.current() != Some(i)) {
-            f.matches.pick(i);
-            reveal = true;
-        }
-        let target = f.matches.current_match().map(|m| m.page).filter(|_| reveal);
-        if let Some(p) = target {
+            let mut pages: Vec<usize> = session.texts.keys().copied().collect();
+            pages.sort_unstable();
+            let mut updates = Vec::new();
+            for &p in &pages {
+                if let Some(text) = session.texts.get(&p) {
+                    search_coord.insert_from_page_text(p, text);
+                    let found = text.find_opts(&f.case_query, f.options.match_case, f.options.whole_word);
+                    if !found.is_empty() {
+                        updates.push((p, found));
+                    }
+                }
+            }
+            let mut reveal = !updates.is_empty() && f.matches.set_pages_batch(updates);
+            if let Some(index) = search_coord.index() {
+                reveal |= scan_small_index(f, index, &session.texts);
+            }
+            let covering = selected.and_then(|(page, glyphs)| {
+                let page_matches = f.matches.page_matches(page);
+                let local = page_matches.iter().position(|m| m.range.start < glyphs.end && glyphs.start < m.range.end)?;
+                let before: usize = f.matches.pages_with_matches().take_while(|&(p, _)| p < page).map(|(_, ms)| ms.len()).sum();
+                Some(before + local)
+            });
+            if let Some(i) = covering.filter(|&i| f.matches.current() != Some(i)) {
+                f.matches.pick(i);
+                reveal = true;
+            }
+            f.matches.current_match().map(|m| m.page).filter(|_| reveal)
+        };
+        if let Some(p) = reveal_page {
             self.flash_match(p);
         }
     }
 
     pub(super) fn refresh_find_page(&mut self, page: usize) {
-        let (Some(f), Some(text)) = (self.find.as_mut(), self.session.texts.get(&page)) else { return };
-        if f.case_query.trim().is_empty() {
+        if let Some(text) = self.session.texts.get(&page) {
+            self.search_coord.insert_from_page_text(page, text);
+        }
+        let target = {
+            let (Some(f), Some(text)) = (self.find.as_mut(), self.session.texts.get(&page)) else { return };
+            if f.case_query.trim().is_empty() {
+                return;
+            }
+            let found = text.find_opts(&f.case_query, f.options.match_case, f.options.whole_word);
+            let mut reveal = false;
+            if !page_matches_equal(&f.matches, page, &found) {
+                reveal = f.matches.set_page(page, found);
+                f.matches_gen = f.matches_gen.wrapping_add(1);
+            }
+            if f.pending_flash == Some(page) && f.matches.current_match().is_some_and(|m| m.page == page) {
+                f.pending_flash = None;
+                Some(page)
+            } else {
+                f.matches.current_match().map(|m| m.page).filter(|_| reveal)
+            }
+        };
+        if let Some(p) = target {
+            self.flash_match(p);
+        }
+    }
+
+    /// Seeds the compact [`super::search_coord::SearchIndex`] from any resident `PageText`s.
+    pub(crate) fn seed_search_index_from_texts(&self) {
+        for (&page, text) in &self.session.texts {
+            self.search_coord.insert_from_page_text(page, text);
+        }
+    }
+
+    /// Pages searched so far for the Find bar and Search panel progress display.
+    pub(crate) fn search_progress(&self) -> usize {
+        if self.search_coord.has_search() { self.search_coord.searched_pages() } else { self.session.texts.len() + self.session.text_failed.len() }
+    }
+
+    /// Reconciles the view's `Find` state with [`Self::search_coord`], syncing index invalidation,
+    /// starting or cancelling off-thread search workers, and draining arrived match batches.
+    pub(crate) fn sync_search(&mut self, session: &pdfcraft_engine::Session, ctx: &egui::Context, run_inline: bool) {
+        if self.find.is_none() {
+            if self.search_coord.is_active() {
+                self.search_coord.cancel();
+            }
             return;
         }
-        let reveal = f.matches.set_page(page, text.find_opts(&f.case_query, f.options.match_case, f.options.whole_word));
-        let target = f.matches.current_match().map(|m| m.page).filter(|_| reveal);
-        if let Some(p) = target {
+        if self.find.as_ref().and_then(|f| f.pending_flash).is_some_and(|p| self.session.text_failed.contains(&p))
+            && let Some(f) = self.find.as_mut()
+        {
+            f.pending_flash = None;
+        }
+        let Some(doc) = session.get(self.id) else { return };
+        let parsed = if doc.uses_layered_comments() { doc.base_parsed().clone() } else { doc.parsed() };
+        let config = session.render_config(self.id).unwrap_or_default();
+        let sync = self.search_coord.sync_document(doc, &parsed, &config, self.revisions.base_of(0).0);
+        self.apply_search_sync(sync);
+        self.seed_search_index_from_texts();
+
+        let Some((query, case_sensitive, whole_words, epoch, start_page)) = self.find.as_ref().map(|f| {
+            let start = f.matches.from().or_else(|| f.matches.current_match().map(|m| m.page)).unwrap_or(self.view.current);
+            (f.case_query.clone(), f.options.match_case, f.options.whole_word, f.search_epoch, start)
+        }) else {
+            return;
+        };
+        if query.trim().is_empty() {
+            self.search_coord.cancel();
+            return;
+        }
+        if self.search_coord.needs_start(epoch, &query, case_sensitive, whole_words) {
+            let wake_ctx = ctx.clone();
+            let wake = Wake::new(move || wake_ctx.request_repaint());
+            self.search_coord.start_search(SearchParams {
+                parsed,
+                config,
+                runtime: session.render_runtime(),
+                page_count: self.page_count,
+                start_page,
+                query,
+                case_sensitive,
+                whole_words,
+                epoch,
+                run_inline,
+                wake,
+            });
+        }
+        let batches = self.search_coord.poll();
+        if !batches.is_empty() {
+            self.apply_search_batches(batches);
+        }
+        if self.search_coord.has_more_queued() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn apply_search_sync(&mut self, sync: SyncOutcome) {
+        let current = self.view.current;
+        let Some(f) = self.find.as_mut() else { return };
+        match sync {
+            SyncOutcome::Clean => {}
+            SyncOutcome::InvalidatedAll => {
+                f.matches = FindMatches::new(current);
+                f.pending_flash = None;
+                f.matches_gen = f.matches_gen.wrapping_add(1);
+                f.search_epoch = f.search_epoch.wrapping_add(1);
+            }
+            SyncOutcome::InvalidatedPages(pages) => {
+                let clears: Vec<(usize, Vec<Range<usize>>)> =
+                    pages.into_iter().filter(|&page| !page_matches_equal(&f.matches, page, &[])).map(|page| (page, Vec::new())).collect();
+                if !clears.is_empty() {
+                    f.matches.set_pages_batch(clears);
+                    f.matches_gen = f.matches_gen.wrapping_add(1);
+                }
+                f.search_epoch = f.search_epoch.wrapping_add(1);
+            }
+        }
+    }
+
+    fn apply_search_batches(&mut self, batches: Vec<SearchBatch>) {
+        let mut reveal = false;
+        {
+            let Some(f) = self.find.as_mut() else { return };
+            if f.case_query.trim().is_empty() {
+                return;
+            }
+            let multi = batches.len() > 1;
+            let mut touched = HashSet::new();
+            let mut updates = Vec::new();
+            for batch in batches {
+                for (page, ranges, truncated) in batch.pages {
+                    if truncated {
+                        self.reports.cut(page);
+                    }
+                    if !page_matches_equal(&f.matches, page, &ranges) || (multi && touched.contains(&page)) {
+                        if multi {
+                            touched.insert(page);
+                        }
+                        updates.push((page, ranges));
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                reveal = f.matches.set_pages_batch(updates);
+                f.matches_gen = f.matches_gen.wrapping_add(1);
+            }
+        }
+        if reveal && let Some(p) = self.find.as_ref().and_then(|f| f.matches.current_match()).map(|m| m.page) {
             self.flash_match(p);
         }
     }
@@ -231,9 +465,13 @@ impl DocView {
         // off to one side or near an edge.
         // Finite only: a hostile page's glyphs can span -inf..inf, and NaN survives `clamp`.
         if let Some(centre) = self.match_centre().filter(|c| c.x.is_finite() && c.y.is_finite()) {
+            if let Some(f) = self.find.as_mut() {
+                f.pending_flash = None;
+            }
             self.view.go_to_point(page, centre, (0.5, 0.5));
         } else {
             // The match line's top, centred on that axis alone (a NaN axis keeps its offset).
+            let has_text = self.session.texts.contains_key(&page);
             let top = self
                 .find
                 .as_ref()
@@ -242,6 +480,9 @@ impl DocView {
                 .map(|g| f64::from(g.rect[1]))
                 .zip(self.page_sizes.get(page).map(|&(_, h)| f64::from(h)))
                 .filter(|(y, h)| y.is_finite() && h.is_finite() && *h > 0.0);
+            if let Some(f) = self.find.as_mut() {
+                f.pending_flash = (!has_text && !self.session.text_failed.contains(&page)).then_some(page);
+            }
             match top {
                 Some((y, h)) => self.view.go_to_point(page, Point::new(f64::NAN, y.clamp(0.0, h)), (0.5, 0.5)),
                 None => self.view.go_to(page),
@@ -255,6 +496,7 @@ impl DocView {
     pub(super) fn end_find_following(&mut self) {
         if let Some(f) = self.find.as_mut() {
             f.matches.stop_following();
+            f.pending_flash = None;
         }
     }
 }
@@ -263,7 +505,7 @@ impl DocView {
 /// Replace row: Replace changes the highlighted match, Replace all every match, each inside its own
 /// paragraph.
 pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, editing: bool, ui: &mut egui::Ui) {
-    let searched = view.session.texts.len() + view.session.text_failed.len();
+    let searched = view.search_progress();
     let key = view.pane.key;
     let Some(find) = view.find.as_mut() else { return };
     // The Search panel shows this search.
@@ -295,6 +537,8 @@ pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, editing: bo
     let cleared_by_escape = escape && had_query && view.find.as_ref().is_some_and(|f| f.query.is_empty());
     if out.closed || cleared_by_escape {
         view.find = None;
+        view.search_coord.cancel();
+        view.search_cache = None;
         return;
     }
     match out.request {

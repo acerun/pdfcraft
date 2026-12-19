@@ -1,15 +1,16 @@
 //! An open document: its working file, view data and edit state.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use pdfcraft_cos::{SaveOptions, write_incremental};
-use pdfcraft_render::{DocInfo, RenderConfig, RenderPool};
+use pdfcraft_render::{DocInfo, ParsedPdfHandle, RenderCancel, RenderConfig, RenderRuntime};
 
 use crate::history::Editor;
 use crate::{
-    CalculationOrder, CheckStyle, DocId, Edit, EditError, EditableObject, FormFieldKind, Hidden, InitialView, Label, MarkKind, SecuritySummary,
-    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, js, measure, optimize, renderer_password, signatures_of,
-    unrestricted,
+    CalculationOrder, CheckStyle, DocId, Edit, EditError, EditImpact, EditableObject, FormFieldKind, Hidden, InitialView, Label, MarkKind,
+    SecuritySummary, SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, js, measure, optimize, renderer_password,
+    signatures_of, unrestricted,
 };
 #[cfg(test)]
 use crate::{record_link_scan, record_marker_scan};
@@ -18,14 +19,35 @@ pub struct Document {
     pub id: DocId,
     pub name: String,
     pub path: Option<String>,
-    /// The working file: what Save writes.
-    pub bytes: Arc<Vec<u8>>,
-    /// What is displayed (the page view, `page_render`, page images): `bytes`, plus what is drawn
-    /// for display only ([`display_bytes`]): appearances for comments that have none, and the
-    /// states of named-layer signatures. Never saved.
-    pub display: Arc<Vec<u8>>,
+    /// The immutable base revision bytes (unchanged by comment edits; updated on open, reload,
+    /// non-comment refreshes, and saves).
+    pub(crate) base_bytes: Arc<Vec<u8>>,
+    /// The working bytes that [`Self::base_display`] was derived from, so lazy display
+    /// materialization knows whether `base_display` still matches an unmodified `editor.cos`.
+    pub(crate) base_display_for_bytes: Arc<Vec<u8>>,
+    /// Base display bytes (signatures/form captions baked; unchanged by comment edits).
+    pub(crate) base_display: Arc<Vec<u8>>,
     pub info: DocInfo,
-    pub renderer: RenderPool,
+    /// Shared parsed-PDF handle for [`Self::base_display`], consumed by layered renderers without
+    /// evicting or reparsing on comment edits or fast incremental saves.
+    pub(crate) base_parsed: ParsedPdfHandle,
+    /// Lazily materialized working bytes (`write_incremental(&editor.cos, ...)` only when asked).
+    pub(crate) materialized_bytes: OnceLock<Arc<Vec<u8>>>,
+    /// Lazily materialized single-pass display bytes (only when full non-layered display is asked).
+    pub(crate) materialized_display: OnceLock<Arc<Vec<u8>>>,
+    /// Lazily materialized parsed-PDF handle for [`Self::materialized_display`]; aliases
+    /// [`Self::base_parsed`] whenever [`Self::base_display`] is already up to date.
+    pub(crate) materialized_parsed: Mutex<Option<ParsedPdfHandle>>,
+    /// O(1) approximate working file size (no serialization).
+    pub(crate) approx_file_size: usize,
+    /// Lazily built per-page comment overlay layers for layered rendering.
+    pub(crate) comment_layers: Mutex<HashMap<usize, Option<Arc<pdfcraft_annot::PageCommentLayer>>>>,
+    /// Impact of the most recent edit, undo, redo, save, or shared-review sync.
+    pub(crate) last_impact: EditImpact,
+    /// Bounded ring buffer of `(generation, EditImpact)` entries (cap 32).
+    pub(crate) recent_impacts: VecDeque<(u64, EditImpact)>,
+    /// Generation right before the oldest entry retained in [`Self::recent_impacts`].
+    pub(crate) recent_impacts_base: u64,
     /// The password the document was opened with (needed to read attachments, etc.).
     pub password: Option<String>,
     /// `true` when there are edits that have not been saved.
@@ -91,6 +113,34 @@ pub struct Document {
     pub(crate) shared_review: Option<crate::shared_review::SharedReviewMetadata>,
     /// Tracking state for shared-review pull/publish sync.
     pub(crate) shared_review_sync: crate::shared_review::SyncTracker,
+    /// Bumped whenever shared-review tracking state changes independently of `generation`.
+    pub(crate) review_sync_generation: u64,
+    /// Memoized [`Document::shared_review_pending`] count for the current document/sync state.
+    pub(crate) pending_review_cache: Mutex<Option<PendingReviewCache>>,
+    /// `true` once full structure, form, standalone-timestamp, and shared-review annotation
+    /// scanning has completed. Progressive GUI opens of large documents (>64 pages) start with
+    /// `false` until Stage 2 commits.
+    pub(crate) scan_complete: bool,
+    /// `true` once [`DocInfo::fonts`] has been populated (upfront or via [`crate::Session::ensure_fonts_loaded`]).
+    pub(crate) fonts_loaded: bool,
+    /// `true` once [`DocInfo::transitions`] has been populated (upfront or via [`crate::Session::ensure_transitions_loaded`]).
+    pub(crate) transitions_loaded: bool,
+    /// `true` once standalone document timestamps have been scanned (Stage 1 when hinted or
+    /// Complete mode, otherwise Stage 2).
+    pub(crate) sig_timestamps_scanned: bool,
+    /// `true` when document-level / `/OpenAction` opening scripts were deferred until Stage 2
+    /// completes so Stage 1 never walks the entire page tree on the UI thread.
+    pub(crate) open_scripts_pending: bool,
+}
+
+/// Memoized result of [`Document::shared_review_pending`] for one reviewer identity and document
+/// revision, avoiding a full COS annotation scan on every UI frame.
+pub(crate) struct PendingReviewCache {
+    pub edit_generation: u64,
+    pub review_sync_generation: u64,
+    pub author: String,
+    pub email: String,
+    pub result: pdfcraft_xfdf::shared_review::PendingChanges,
 }
 
 /// Something the last successful edit did that the user should hear about, never left silent
@@ -245,11 +295,28 @@ impl std::fmt::Display for TextNotice {
 /// `pdfcraft_fonts::UNDRAWN_MARK`), one notice per field or comment, in page order.
 pub(crate) fn undrawn_notices(prev: &pdfcraft_cos::Document, next: &pdfcraft_cos::Document) -> Vec<TextNotice> {
     let Ok(pages) = pdfcraft_annot::page_refs(next) else { return Vec::new() };
+    let indexed: Vec<(usize, pdfcraft_cos::ObjRef)> = pages.into_iter().enumerate().collect();
+    undrawn_notices_for_pages(prev, next, &indexed)
+}
+
+/// [`undrawn_notices`] restricted to `pages` (0-based), avoiding a full page-tree walk on
+/// single-page comment edits.
+pub(crate) fn undrawn_notices_on_pages(prev: &pdfcraft_cos::Document, next: &pdfcraft_cos::Document, pages: &[usize]) -> Vec<TextNotice> {
+    let resolved: Vec<(usize, pdfcraft_cos::ObjRef)> =
+        pages.iter().filter_map(|&page| pdfcraft_annot::lookup::page_ref(next, page).ok().map(|r| (page, r))).collect();
+    undrawn_notices_for_pages(prev, next, &resolved)
+}
+
+fn undrawn_notices_for_pages(
+    prev: &pdfcraft_cos::Document,
+    next: &pdfcraft_cos::Document,
+    pages: &[(usize, pdfcraft_cos::ObjRef)],
+) -> Vec<TextNotice> {
     let redrawn_elsewhere = pdfcraft_forms::need_appearances(next);
-    let mut names: Option<std::collections::HashMap<pdfcraft_cos::ObjRef, String>> = None;
+    let mut names: Option<HashMap<pdfcraft_cos::ObjRef, String>> = None;
     let mut out: Vec<TextNotice> = Vec::new();
-    for (page, p) in pages.iter().enumerate() {
-        let annots = next.get(*p).as_dict().and_then(|d| d.get(b"Annots").cloned()).map(|a| next.resolve(&a));
+    for &(page, p) in pages {
+        let annots = next.get(p).as_dict().and_then(|d| d.get(b"Annots").cloned()).map(|a| next.resolve(&a));
         for r in annots.as_deref().and_then(pdfcraft_cos::Object::as_array).into_iter().flatten().filter_map(pdfcraft_cos::Object::as_ref) {
             let now = next.get(r);
             let Some(d) = now.as_dict() else { continue };
@@ -278,6 +345,245 @@ pub(crate) fn undrawn_notices(prev: &pdfcraft_cos::Document, next: &pdfcraft_cos
 }
 
 impl Document {
+    /// The working file bytes, lazily serialized via incremental write when modified by comment
+    /// edits so editing never copies the full PDF on the UI thread.
+    pub fn working_bytes(&self) -> Arc<Vec<u8>> {
+        self.materialized_bytes
+            .get_or_init(|| {
+                let Some(editor) = self.editor.as_ref() else {
+                    return self.base_bytes.clone();
+                };
+                if !editor.cos.is_modified() {
+                    return if Arc::ptr_eq(editor.cos.bytes(), &self.base_bytes) { self.base_bytes.clone() } else { editor.cos.bytes().clone() };
+                }
+                write_incremental(&editor.cos, &SaveOptions::default()).map(Arc::new).unwrap_or_else(|_| editor.cos.bytes().clone())
+            })
+            .clone()
+    }
+
+    /// The single-pass display bytes (working bytes plus any synthesized missing appearances and
+    /// signature status layers), lazily materialized only when non-layered callers request them.
+    pub fn display_bytes(&self) -> Arc<Vec<u8>> {
+        self.materialized_display
+            .get_or_init(|| {
+                let Some(editor) = self.editor.as_ref() else {
+                    return self.base_display.clone();
+                };
+                if !editor.cos.is_modified() && Arc::ptr_eq(editor.cos.bytes(), &self.base_display_for_bytes) {
+                    return self.base_display.clone();
+                }
+                let working = self.working_bytes();
+                display_bytes_shared(editor, &working, &self.signatures, &self.captions)
+            })
+            .clone()
+    }
+
+    /// O(1) approximate working file size without forcing incremental serialization.
+    pub fn approx_file_size(&self) -> usize {
+        self.approx_file_size
+    }
+
+    /// Immutable base parsed-PDF handle (kept hot across all comment edits and fast incremental
+    /// saves for layered rendering).
+    pub fn base_parsed(&self) -> &ParsedPdfHandle {
+        &self.base_parsed
+    }
+
+    /// Shared parsed-PDF handle for [`Self::display_bytes`], lazily materialized after comment
+    /// edits so direct single-pass callers (exports, `Session::render_page`, automation) always
+    /// observe the latest comments.
+    pub fn parsed(&self) -> ParsedPdfHandle {
+        if let Some(handle) = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return handle.clone();
+        }
+        let display = self.display_bytes();
+        let next = if Arc::ptr_eq(&display, &self.base_display) {
+            self.base_parsed.clone()
+        } else {
+            ParsedPdfHandle::deferred(display, self.password.as_deref().map(Arc::from))
+        };
+        let mut slot = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.get_or_insert(next).clone()
+    }
+
+    /// Whether the UI can composite comments as a separate per-page overlay on top of
+    /// [`Self::base_parsed`] (rendered with `hide_comments = true`).
+    pub fn uses_layered_comments(&self) -> bool {
+        self.editor.is_some()
+            && self.config.reading_colors.params.is_none()
+            && self.config.annotations.is_empty()
+            && self.config.appearances.is_empty()
+            && !self.signatures.iter().any(|s| s.verdict_shown)
+    }
+
+    /// Lazily build and cache the comment overlay layer for `page` (0-based). Returns `None` when
+    /// the document is not editable, `page` is out of bounds, or `page` has no comment overlays.
+    pub fn page_comment_layer(&self, page: usize) -> Option<Arc<pdfcraft_annot::PageCommentLayer>> {
+        {
+            let cache = self.comment_layers.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = cache.get(&page) {
+                return cached.clone();
+            }
+        }
+        let editor = self.editor.as_ref()?;
+        let page_ref = self.page_ref_cached(page)?;
+        let built = {
+            let mut appearances = editor.appearances.lock();
+            pdfcraft_annot::build_page_comment_layer(&editor.cos, page_ref, &mut appearances).map(Arc::new)
+        };
+        let mut cache = self.comment_layers.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.insert(page, built.clone());
+        built
+    }
+
+    /// Impact summary of the most recent edit, undo, redo, save, or shared-review sync.
+    pub fn last_edit_impact(&self) -> &EditImpact {
+        &self.last_impact
+    }
+
+    /// Merged [`EditImpact`] of all operations after `since_generation` up to the current
+    /// [`Self::edit_generation`]. Returns `Some(EditImpact::none())` when `since_generation` is
+    /// already current, or `None` if the bounded impact log overflowed past `since_generation`
+    /// (signaling callers to perform a conservative full refresh).
+    pub fn impacts_since(&self, since_generation: u64) -> Option<EditImpact> {
+        if since_generation == self.generation {
+            return Some(EditImpact::none());
+        }
+        if since_generation > self.generation || since_generation < self.recent_impacts_base {
+            return None;
+        }
+        if self.recent_impacts.back().map(|(g, _)| *g) != Some(self.generation) {
+            return None;
+        }
+        let mut merged: Option<EditImpact> = None;
+        for (generation, impact) in &self.recent_impacts {
+            if *generation > since_generation {
+                match &mut merged {
+                    None => merged = Some(impact.clone()),
+                    Some(acc) => acc.merge(impact),
+                }
+            }
+        }
+        merged
+    }
+
+    /// Resolve `page` (0-based) to its COS page [`pdfcraft_cos::ObjRef`], using the per-page
+    /// cache backed by O(log N) [`pdfcraft_annot::lookup::page_ref`].
+    pub(crate) fn page_ref_cached(&self, page: usize) -> Option<pdfcraft_cos::ObjRef> {
+        let editor = self.editor.as_ref()?;
+        editor.page_refs.get(&editor.cos, page)
+    }
+
+    /// Invalidate lazily materialized buffers and per-page comment overlay caches for `pages`
+    /// (empty means all comment pages) without touching or evicting [`Self::base_parsed`].
+    pub(crate) fn invalidate_comment_pages(&mut self, runtime: &RenderRuntime, pages: &[usize]) {
+        self.materialized_bytes = OnceLock::new();
+        self.materialized_display = OnceLock::new();
+        let base_id = self.base_parsed.id();
+        let old_mat = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(old) = old_mat
+            && old.id() != base_id
+        {
+            runtime.evict(old.id());
+        }
+        {
+            let mut layers = self.comment_layers.lock().unwrap_or_else(PoisonError::into_inner);
+            if pages.is_empty() {
+                layers.clear();
+            } else {
+                for &page in pages {
+                    layers.remove(&page);
+                }
+            }
+        }
+        if let Some(editor) = self.editor.as_ref() {
+            if pages.is_empty() {
+                editor.appearances.clear();
+            } else {
+                let refs = page_annot_refs(editor, pages);
+                if !refs.is_empty() {
+                    editor.appearances.invalidate(&refs);
+                }
+            }
+            self.approx_file_size = if editor.cos.is_modified() { self.approx_file_size.saturating_add(512) } else { editor.cos.bytes().len() };
+            self.info.file_size = self.approx_file_size;
+        }
+    }
+
+    /// Record `impact` for the document's current [`Self::generation`] in the bounded ring buffer.
+    pub(crate) fn record_impact(&mut self, impact: EditImpact) {
+        const MAX_RECENT_IMPACTS: usize = 32;
+        self.last_impact = impact.clone();
+        self.recent_impacts.push_back((self.generation, impact));
+        while self.recent_impacts.len() > MAX_RECENT_IMPACTS {
+            if let Some((evicted_gen, _)) = self.recent_impacts.pop_front() {
+                self.recent_impacts_base = self.recent_impacts_base.max(evicted_gen);
+            }
+        }
+    }
+
+    /// Replace base bytes/display/parsed handles (evicting superseded parsed IDs), reset
+    /// materialized slots to alias the new base, clear comment layers, and sync file size.
+    pub(crate) fn reset_all_caches_for_new_base(
+        &mut self,
+        runtime: &RenderRuntime,
+        bytes: Arc<Vec<u8>>,
+        display: Arc<Vec<u8>>,
+        parsed: ParsedPdfHandle,
+    ) {
+        let old_base_id = self.base_parsed.id();
+        let old_mat_id = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).replace(parsed.clone()).map(|h| h.id());
+        self.base_bytes = bytes.clone();
+        self.base_display_for_bytes = bytes.clone();
+        self.base_display = display.clone();
+        self.base_parsed = parsed;
+        self.materialized_bytes = OnceLock::from(bytes);
+        self.materialized_display = OnceLock::from(display);
+        self.approx_file_size = self.base_bytes.len();
+        self.comment_layers.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        if old_base_id != self.base_parsed.id() {
+            runtime.evict(old_base_id);
+        }
+        if let Some(mat_id) = old_mat_id
+            && mat_id != old_base_id
+            && mat_id != self.base_parsed.id()
+        {
+            runtime.evict(mat_id);
+        }
+    }
+
+    /// Evict both [`Self::base_parsed`] and any distinct materialized handle from `runtime`.
+    pub(crate) fn evict_all_parsed(&self, runtime: &RenderRuntime) {
+        let base_id = self.base_parsed.id();
+        runtime.evict(base_id);
+        if let Some(mat_id) = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(ParsedPdfHandle::id)
+            && mat_id != base_id
+        {
+            runtime.evict(mat_id);
+        }
+    }
+
+    /// Build a single-threaded [`pdfcraft_render::PageRenderer`] over [`Self::working_bytes`] with
+    /// `config`, reusing cached parsed handles when their backing buffer matches.
+    pub(crate) fn page_renderer_for_bytes(&self, config: RenderConfig) -> pdfcraft_render::PageRenderer {
+        let bytes = self.working_bytes();
+        if config.password.as_deref() == self.password.as_deref() {
+            if Arc::ptr_eq(&self.base_display, &bytes)
+                && let Ok(parsed) = self.base_parsed.get_or_open(&RenderCancel::none())
+            {
+                return pdfcraft_render::PageRenderer::from_parsed(parsed, config);
+            }
+            let mat = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(handle) = mat
+                && Arc::ptr_eq(handle.bytes(), &bytes)
+                && let Ok(parsed) = handle.get_or_open(&RenderCancel::none())
+            {
+                return pdfcraft_render::PageRenderer::from_parsed(parsed, config);
+            }
+        }
+        pdfcraft_render::PageRenderer::new(bytes, config)
+    }
+
     /// The places the last edit's applied redactions left that still hold the removed text
     /// ([`EditNotice::RedactionElsewhere`]), or `None` when there are none or the last edit
     /// applied none.
@@ -314,12 +620,12 @@ impl Document {
 
     /// PDF Optimizer ▸ Audit space usage.
     pub fn audit_space(&self) -> Vec<optimize::SpaceUse> {
-        self.editor.as_ref().map(|e| optimize::audit_space(&e.cos, self.bytes.len() as u64)).unwrap_or_default()
+        self.editor.as_ref().map(|e| optimize::audit_space(&e.cos, self.working_bytes().len() as u64)).unwrap_or_default()
     }
 
     /// [`Self::audit_space`] as a job over a copy of the document's state, to run in the background.
     pub fn space_audit_job(&self) -> SpaceAuditJob {
-        SpaceAuditJob { cos: self.editor.as_ref().map(|e| e.cos.clone()), size: self.bytes.len() as u64 }
+        SpaceAuditJob { cos: self.editor.as_ref().map(|e| e.cos.clone()), size: self.working_bytes().len() as u64 }
     }
 
     /// The backdrop `page` (0-based) paints itself, which hides a background (Add Background).
@@ -467,6 +773,12 @@ impl Document {
     /// Identifies the current loaded incarnation of this document id.
     pub fn reload_generation(&self) -> u64 {
         self.reload_generation
+    }
+
+    /// Advance the shared-review sync generation and clear any memoized pending-change count.
+    pub(crate) fn bump_review_sync_generation(&mut self) {
+        self.review_sync_generation = self.review_sync_generation.wrapping_add(1);
+        *self.pending_review_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The styles the document's text is set in, the largest first, for bookmarks from text
@@ -623,12 +935,12 @@ impl Document {
 
     /// What Undo would undo, in parts, for an interface that says it in another language.
     pub fn undo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.undo.last()).map(|s| &s.label)
     }
 
     /// What Redo would redo, in parts.
     pub fn redo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.redo.last()).map(|s| &s.label)
     }
 
     pub fn editable(&self) -> bool {
@@ -677,6 +989,32 @@ impl Document {
     /// Redaction marks waiting to be applied.
     pub fn redaction_marks(&self) -> usize {
         self.info.annotations.iter().filter(|a| a.subtype == "Redact").count()
+    }
+
+    /// Whether full document scanning (all pages' annotations, fields, links, forms, standalone
+    /// timestamps, and shared-review sync tracking) has completed.
+    pub fn is_scan_complete(&self) -> bool {
+        self.scan_complete
+    }
+
+    /// Whether this document was opened progressively and still needs Stage 2 background hydration.
+    pub fn needs_background_scan(&self) -> bool {
+        !self.scan_complete
+    }
+
+    /// Whether `info.fonts` has been populated (`false` on progressive opens until loaded lazily).
+    pub fn fonts_loaded(&self) -> bool {
+        self.fonts_loaded
+    }
+
+    /// Whether `info.transitions` has been populated (`false` on progressive opens until loaded lazily).
+    pub fn transitions_loaded(&self) -> bool {
+        self.transitions_loaded
+    }
+
+    /// Already-computed page marks, if [`Self::marks`] has been scanned; never triggers a scan.
+    pub fn cached_marks(&self) -> Option<&[MarkKind]> {
+        self.marker_scan.get().map(|m| m.marks.as_slice())
     }
 
     /// Page marks present (headers and footers, watermarks, backgrounds), for Update/Remove.
@@ -907,7 +1245,7 @@ impl Document {
     /// The file as last opened or saved, without unsaved edits: what an incremental save appends
     /// to. This stays that file when undo has restored an older snapshot.
     pub fn saved_bytes(&self) -> Arc<Vec<u8>> {
-        self.editor.as_ref().map_or_else(|| self.bytes.clone(), |e| e.saved.clone())
+        self.editor.as_ref().map_or_else(|| self.base_bytes.clone(), |e| e.saved.clone())
     }
 
     /// The file where the document belongs as it is on disk: as opened, then as last saved.
@@ -915,7 +1253,7 @@ impl Document {
     /// (an XFA form's layout, a page tree recovered by scanning), so a save that keeps it as
     /// its first bytes is the one that is incremental.
     pub fn file_bytes(&self) -> Arc<Vec<u8>> {
-        self.editor.as_ref().map_or_else(|| self.bytes.clone(), |e| e.file.clone())
+        self.editor.as_ref().map_or_else(|| self.base_bytes.clone(), |e| e.file.clone())
     }
 
     /// Notes about damage repaired while opening (Document Properties ▸ Advanced, notices).
@@ -935,6 +1273,19 @@ impl Document {
     pub fn unreadable_objects(&self) -> Vec<String> {
         self.editor.as_ref().map(|e| e.cos.unreadable_objects()).unwrap_or_default()
     }
+}
+
+/// Collect all indirect annotation object references listed in `/Annots` across `pages`.
+fn page_annot_refs(editor: &Editor, pages: &[usize]) -> Vec<pdfcraft_cos::ObjRef> {
+    let mut refs = Vec::new();
+    for &page in pages {
+        let Some(page_ref) = editor.page_refs.get(&editor.cos, page) else { continue };
+        let annots = editor.cos.get(page_ref).as_dict().and_then(|d| d.get(b"Annots").cloned()).map(|a| editor.cos.resolve(&a));
+        for r in annots.as_deref().and_then(pdfcraft_cos::Object::as_array).into_iter().flatten().filter_map(pdfcraft_cos::Object::as_ref) {
+            refs.push(r);
+        }
+    }
+    refs
 }
 
 /// A title that names no document: what a web browser writes when it saves a blank page or a
@@ -968,8 +1319,14 @@ pub(crate) fn display_bytes(
         sig.verdict_shown = false;
     }
     let Some(e) = editor else { return bytes.clone() };
-    let comments = pdfcraft_annot::with_missing_appearances_cached(&e.cos, &mut e.appearances);
-    let fields = pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(&e.cos), &mut e.field_appearances);
+    let comments = {
+        let mut cache = e.appearances.lock();
+        pdfcraft_annot::with_missing_appearances_cached(&e.cos, &mut cache)
+    };
+    let fields = {
+        let mut cache = e.field_appearances.lock();
+        pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(&e.cos), &mut cache)
+    };
     if let Some(mut display) = fields.or(comments) {
         // Written whether or not a signature changed: the copy exists for the comments and fields.
         let _ = pdfcraft_sign::show_status_layers(&mut display, signatures, captions);
@@ -985,6 +1342,35 @@ pub(crate) fn display_bytes(
         return bytes.clone();
     }
     write_display_copy(e, bytes, &display, signatures)
+}
+
+/// Shared-reference display copy builder used by [`Document::display_bytes`] during lazy
+/// materialization after comment edits (without mutating the editor or signature verdicts).
+fn display_bytes_shared(e: &Editor, bytes: &Arc<Vec<u8>>, signatures: &[SignatureInfo], captions: &StatusCaptions) -> Arc<Vec<u8>> {
+    let comments = {
+        let mut cache = e.appearances.lock();
+        pdfcraft_annot::with_missing_appearances_cached(&e.cos, &mut cache)
+    };
+    let fields = {
+        let mut cache = e.field_appearances.lock();
+        pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(&e.cos), &mut cache)
+    };
+    if let Some(mut display) = fields.or(comments) {
+        if !signatures.is_empty() {
+            let mut sigs = signatures.to_vec();
+            let _ = pdfcraft_sign::show_status_layers(&mut display, &mut sigs, captions);
+        }
+        return write_incremental(&display, &SaveOptions::default()).map(Arc::new).unwrap_or_else(|_| bytes.clone());
+    }
+    if signatures.is_empty() || !pdfcraft_sign::has_status_layers(&e.cos, signatures) {
+        return bytes.clone();
+    }
+    let mut display = e.cos.clone();
+    let mut sigs = signatures.to_vec();
+    if !pdfcraft_sign::show_status_layers(&mut display, &mut sigs, captions) {
+        return bytes.clone();
+    }
+    write_incremental(&display, &SaveOptions::default()).map(Arc::new).unwrap_or_else(|_| bytes.clone())
 }
 
 /// Write the display copy, or keep the working file when it cannot be written. The page then
@@ -1045,17 +1431,83 @@ pub(crate) fn same_pages(a: &[pdfcraft_render::PageInfo], b: &[pdfcraft_render::
         && a.iter().zip(b).all(|(x, y)| (x.width - y.width).abs() < 0.01 && (x.height - y.height).abs() < 0.01 && x.rotation == y.rotation)
 }
 
+/// Read the six standard document-information fields from `cos` (`/Info`, else XMP), resolving
+/// `/Info` and checking `/Root /Metadata` at most once. When `skip_present` is given, fields that
+/// already hold a value in `skip_present` are skipped without reading `/Info` or XMP.
+fn read_info_values(cos: &pdfcraft_cos::Document, skip_present: Option<&DocInfo>) -> [Option<String>; 6] {
+    let info_obj = cos.trailer().get(b"Info").map(|o| cos.resolve(o));
+    let info_dict = info_obj.as_deref().and_then(pdfcraft_cos::Object::as_dict);
+    let mut has_xmp: Option<bool> = None;
+    let mut read = |key: &str, existing: Option<&Option<String>>| -> Option<String> {
+        if existing.is_some_and(Option::is_some) {
+            return None;
+        }
+        let from_dict = info_dict
+            .and_then(|d| d.get(key.as_bytes()))
+            .and_then(|v| cos.resolve(v).as_string().map(|s| s.to_text()))
+            .map(|v| v.trim_matches('\0').trim().to_string())
+            .filter(|v| !v.is_empty());
+        if from_dict.is_some() {
+            return from_dict;
+        }
+        let xmp_present = *has_xmp.get_or_insert_with(|| {
+            cos.root()
+                .and_then(|root| cos.get(root).as_dict().and_then(|c| c.reference(b"Metadata")))
+                .is_some_and(|r| matches!(&*cos.get(r), pdfcraft_cos::Object::Stream(_)))
+        });
+        if !xmp_present {
+            return None;
+        }
+        pdfcraft_organize::info(cos, key).map(|v| v.trim_matches('\0').trim().to_string()).filter(|v| !v.is_empty())
+    };
+    [
+        read("Title", skip_present.map(|i| &i.title)),
+        read("Author", skip_present.map(|i| &i.author)),
+        read("Subject", skip_present.map(|i| &i.subject)),
+        read("Keywords", skip_present.map(|i| &i.keywords)),
+        read("Creator", skip_present.map(|i| &i.creator)),
+        read("Producer", skip_present.map(|i| &i.producer)),
+    ]
+}
+
+/// Fill any empty document-information fields of `info` from `cos` (`/Info`, else XMP), skipping
+/// fields that inspection already populated and avoiding XMP work when unneeded.
+pub(crate) fn fill_missing_info_fields(info: &mut DocInfo, cos: &pdfcraft_cos::Document) {
+    if info.title.is_some()
+        && info.author.is_some()
+        && info.subject.is_some()
+        && info.keywords.is_some()
+        && info.creator.is_some()
+        && info.producer.is_some()
+    {
+        return;
+    }
+    let [title, author, subject, keywords, creator, producer] = read_info_values(cos, Some(info));
+    for (slot, value) in [
+        (&mut info.title, title),
+        (&mut info.author, author),
+        (&mut info.subject, subject),
+        (&mut info.keywords, keywords),
+        (&mut info.creator, creator),
+        (&mut info.producer, producer),
+    ] {
+        if slot.is_none() {
+            *slot = value;
+        }
+    }
+}
+
 /// Each document-information field of `info` with its value in `cos` (`/Info`, else XMP), read
 /// the way the full inspection reads them: NULs and spaces trimmed, empty is none.
 pub(crate) fn info_fields<'a>(info: &'a mut DocInfo, cos: &pdfcraft_cos::Document) -> [(&'a mut Option<String>, Option<String>); 6] {
-    let read = |key| pdfcraft_organize::info(cos, key).map(|v| v.trim_matches('\0').trim().to_string()).filter(|v| !v.is_empty());
+    let [title, author, subject, keywords, creator, producer] = read_info_values(cos, None);
     [
-        (&mut info.title, read("Title")),
-        (&mut info.author, read("Author")),
-        (&mut info.subject, read("Subject")),
-        (&mut info.keywords, read("Keywords")),
-        (&mut info.creator, read("Creator")),
-        (&mut info.producer, read("Producer")),
+        (&mut info.title, title),
+        (&mut info.author, author),
+        (&mut info.subject, subject),
+        (&mut info.keywords, keywords),
+        (&mut info.creator, creator),
+        (&mut info.producer, producer),
     ]
 }
 
@@ -1176,91 +1628,132 @@ pub(crate) fn shown_under_redactions(
     }
     let bytes = Arc::new(write_incremental(&shown, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?);
     // Page geometry comes from the document as it is now written: a page moved earlier in the batch
-    // brings its own size and rotation with it.
-    let pages = pdfcraft_render::inspect(bytes.clone(), password).map_err(|e| EditError::Write(e.to_string()))?.pages;
+    // brings its own size and rotation with it. Reuse the parsed PDF across both residue passes.
+    let (info, parsed) = pdfcraft_render::inspect_with_parsed(bytes.clone(), password, None).map_err(|e| EditError::Write(e.to_string()))?;
+    let pages = info.pages;
     // The model counts one entry per `/Kids` entry; the renderer one per page it draws. If they
     // disagree, a mark's index could land on another page's text, and the check cannot confirm
     // the redaction.
     if pages.len() != model.len() {
         return Err(RedactError::AmbiguousPages.into());
     }
-    let config = RenderConfig { password: password.map(Arc::from), ..Default::default() };
-    let mut renderer = pdfcraft_render::PageRenderer::new(bytes.clone(), config);
-    let mut residue = 0;
-    for &pi in &marked {
-        let request = pdfcraft_render::RenderRequest { page: pi, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() };
-        // A page that cannot be read back cannot be confirmed clean.
-        let (Some(info), Some(text)) = (pages.get(pi), renderer.render(request).text) else { return Err(RedactError::Unreadable(pi + 1).into()) };
-        let rects = rects_of.get(&pi).cloned().unwrap_or_default();
-        for glyph in text.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
-            let [x0, y0, x1, y1] = info.view_rect_to_user(glyph.rect).map(f64::from);
-            let area = (x1 - x0) * (y1 - y0);
-            if area.is_nan() || area <= 0.0 {
-                continue;
-            }
-            // Redaction itself takes any glyph a fifth under a mark; one that is half under it
-            // and still drawn was not where redaction thought it was.
-            let under = |r: &[f64; 4]| (x1.min(r[2]) - x0.max(r[0])).max(0.0) * (y1.min(r[3]) - y0.max(r[1])).max(0.0) >= 0.5 * area;
-            if rects.iter().any(under) {
-                residue += 1;
-            }
-        }
+    let text_config = RenderConfig { password: password.map(Arc::from), ..Default::default() };
+    let text_residue = check_redaction_text_residue(Arc::clone(&parsed), text_config, &marked, &pages, &rects_of)?;
+    if text_residue > 0 {
+        return Err(RedactError::Residue(text_residue).into());
     }
-    if residue > 0 {
-        return Err(RedactError::Residue(residue).into());
+    let pixel_config = RenderConfig { password: password.map(Arc::from), transparent: true, ..Default::default() };
+    let pixel_residue = check_redaction_pixel_residue(parsed, pixel_config, &marked, &pages, &rects_of)?;
+    if pixel_residue > 0 {
+        return Err(RedactError::Residue(pixel_residue).into());
     }
-    let config = RenderConfig { password: password.map(Arc::from), transparent: true, ..Default::default() };
-    let mut renderer = pdfcraft_render::PageRenderer::new(bytes, config);
+    Ok(())
+}
+
+/// Count extractable glyphs that still lie mostly under a redaction mark after applying it.
+fn check_redaction_text_residue(
+    parsed: Arc<pdfcraft_render::ParsedPdf>,
+    config: RenderConfig,
+    marked: &[usize],
+    pages: &[pdfcraft_render::PageInfo],
+    rects_of: &std::collections::HashMap<usize, Vec<[f64; 4]>>,
+) -> Result<usize, EditError> {
+    use pdfcraft_redact::RedactError;
+    let mut renderer = pdfcraft_render::PageRenderer::from_parsed(parsed, config);
+    let first_page = marked.first().copied().unwrap_or(0);
+    renderer
+        .with_session(|session| -> Result<usize, EditError> {
+            let mut residue = 0;
+            for &pi in marked {
+                let request = pdfcraft_render::RenderRequest { page: pi, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() };
+                // A page that cannot be read back cannot be confirmed clean.
+                let (Some(info), Some(text)) = (pages.get(pi), session.render(request, None).text) else {
+                    return Err(RedactError::Unreadable(pi + 1).into());
+                };
+                let rects = rects_of.get(&pi).cloned().unwrap_or_default();
+                for glyph in text.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+                    let [x0, y0, x1, y1] = info.view_rect_to_user(glyph.rect).map(f64::from);
+                    let area = (x1 - x0) * (y1 - y0);
+                    if area.is_nan() || area <= 0.0 {
+                        continue;
+                    }
+                    // Redaction itself takes any glyph a fifth under a mark; one that is half under it
+                    // and still drawn was not where redaction thought it was.
+                    let under = |r: &[f64; 4]| (x1.min(r[2]) - x0.max(r[0])).max(0.0) * (y1.min(r[3]) - y0.max(r[1])).max(0.0) >= 0.5 * area;
+                    if rects.iter().any(under) {
+                        residue += 1;
+                    }
+                }
+            }
+            Ok(residue)
+        })
+        .unwrap_or_else(|_| Err(RedactError::Unreadable(first_page + 1).into()))
+}
+
+/// Count redaction mark interiors that still contain painted pixels on a transparent page.
+fn check_redaction_pixel_residue(
+    parsed: Arc<pdfcraft_render::ParsedPdf>,
+    config: RenderConfig,
+    marked: &[usize],
+    pages: &[pdfcraft_render::PageInfo],
+    rects_of: &std::collections::HashMap<usize, Vec<[f64; 4]>>,
+) -> Result<usize, EditError> {
+    use pdfcraft_redact::RedactError;
+    let mut renderer = pdfcraft_render::PageRenderer::from_parsed(parsed, config);
+    let first_page = marked.first().copied().unwrap_or(0);
     // A drawing that left content out at the renderer's limits can't show the page clean.
     let unclear = |d: &pdfcraft_render::RenderedPage| {
         d.error.is_some() || d.width == 0 || d.height == 0 || d.warnings.contains(&pdfcraft_render::RenderWarning::ContentTruncated)
     };
-    for &pi in &marked {
-        let inner: Vec<[f64; 4]> = rects_of.get(&pi).into_iter().flatten().filter_map(|r| mark_interior(*r)).collect();
-        let (Some(info), false) = (pages.get(pi), inner.is_empty()) else { continue };
-        // Two pixels a point, the longer side at most 4096 pixels.
-        let scale = 2.0_f32.min(4096.0 / info.width.max(info.height).max(1.0));
-        let drawn = renderer.render(pdfcraft_render::RenderRequest { page: pi, scale, ..Default::default() });
-        if unclear(&drawn) {
-            return Err(RedactError::Unreadable(pi + 1).into());
-        }
-        // Marks that share their pixels are looked at once.
-        let mut looked: std::collections::HashMap<[usize; 4], bool> = std::collections::HashMap::new();
-        for r in inner {
-            let (a, b) = (info.user_to_view(r[0] as f32, r[1] as f32), info.user_to_view(r[2] as f32, r[3] as f32));
-            // Only the page as shown is drawn: the part of a mark past its edge (a mark hanging over
-            // it, a page cropped after marking) shows nothing, and a mark wholly past it is skipped.
-            let lo = [a[0].min(b[0]).max(0.0), a[1].min(b[1]).max(0.0)];
-            let hi = [a[0].max(b[0]).min(info.width), a[1].max(b[1]).min(info.height)];
-            if !(lo[0] < hi[0] && lo[1] < hi[1]) {
-                continue;
-            }
-            let found = match whole_pixels(&drawn, scale, [0, 0], lo, hi) {
-                Some(px) => *looked.entry(px).or_insert_with(|| painted(&drawn, px)),
-                // No whole pixel of the page's drawing is inside it (a narrow mark, a large page):
-                // it is drawn on its own, finer, at most 4000 pixels long.
-                None => {
-                    let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
-                    let fine = (4.0 / dx.min(dy)).clamp(2.0, 400.0).min(4000.0 / dx.max(dy));
-                    let corner = |v: f32| (v * fine).floor() as u32;
-                    let length = |v: f32| ((v * fine).ceil() as u32).saturating_add(2);
-                    let tile = pdfcraft_render::Tile { x: corner(lo[0]), y: corner(lo[1]), w: length(dx), h: length(dy) };
-                    let part = renderer.render(pdfcraft_render::RenderRequest { page: pi, scale: fine, tile: Some(tile), ..Default::default() });
-                    match whole_pixels(&part, fine, [tile.x, tile.y], lo, hi) {
-                        Some(px) if !unclear(&part) => painted(&part, px),
-                        _ => return Err(RedactError::Unreadable(pi + 1).into()),
+    renderer
+        .with_session(|session| -> Result<usize, EditError> {
+            let mut residue = 0;
+            for &pi in marked {
+                let inner: Vec<[f64; 4]> = rects_of.get(&pi).into_iter().flatten().filter_map(|r| mark_interior(*r)).collect();
+                let (Some(info), false) = (pages.get(pi), inner.is_empty()) else { continue };
+                // Two pixels a point, the longer side at most 4096 pixels.
+                let scale = 2.0_f32.min(4096.0 / info.width.max(info.height).max(1.0));
+                let drawn = session.render(pdfcraft_render::RenderRequest { page: pi, scale, ..Default::default() }, None);
+                if unclear(&drawn) {
+                    return Err(RedactError::Unreadable(pi + 1).into());
+                }
+                // Marks that share their pixels are looked at once.
+                let mut looked: std::collections::HashMap<[usize; 4], bool> = std::collections::HashMap::new();
+                for r in inner {
+                    let (a, b) = (info.user_to_view(r[0] as f32, r[1] as f32), info.user_to_view(r[2] as f32, r[3] as f32));
+                    // Only the page as shown is drawn: the part of a mark past its edge (a mark hanging over
+                    // it, a page cropped after marking) shows nothing, and a mark wholly past it is skipped.
+                    let lo = [a[0].min(b[0]).max(0.0), a[1].min(b[1]).max(0.0)];
+                    let hi = [a[0].max(b[0]).min(info.width), a[1].max(b[1]).min(info.height)];
+                    if !(lo[0] < hi[0] && lo[1] < hi[1]) {
+                        continue;
+                    }
+                    let found = match whole_pixels(&drawn, scale, [0, 0], lo, hi) {
+                        Some(px) => *looked.entry(px).or_insert_with(|| painted(&drawn, px)),
+                        // No whole pixel of the page's drawing is inside it (a narrow mark, a large page):
+                        // it is drawn on its own, finer, at most 4000 pixels long.
+                        None => {
+                            let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
+                            let fine = (4.0 / dx.min(dy)).clamp(2.0, 400.0).min(4000.0 / dx.max(dy));
+                            let corner = |v: f32| (v * fine).floor() as u32;
+                            let length = |v: f32| ((v * fine).ceil() as u32).saturating_add(2);
+                            let tile = pdfcraft_render::Tile { x: corner(lo[0]), y: corner(lo[1]), w: length(dx), h: length(dy) };
+                            let part = session
+                                .render(pdfcraft_render::RenderRequest { page: pi, scale: fine, tile: Some(tile), ..Default::default() }, None);
+                            match whole_pixels(&part, fine, [tile.x, tile.y], lo, hi) {
+                                Some(px) if !unclear(&part) => painted(&part, px),
+                                _ => return Err(RedactError::Unreadable(pi + 1).into()),
+                            }
+                        }
+                    };
+                    if found {
+                        residue += 1;
                     }
                 }
-            };
-            if found {
-                residue += 1;
             }
-        }
-    }
-    if residue > 0 {
-        return Err(RedactError::Residue(residue).into());
-    }
-    Ok(())
+            Ok(residue)
+        })
+        .unwrap_or_else(|_| Err(RedactError::Unreadable(first_page + 1).into()))
 }
 
 /// The inner part of a mark (`r`, normalized user space) that must be drawn empty: a quarter of

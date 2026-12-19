@@ -512,7 +512,9 @@ pub fn is_enabled(spec: &CommandSpec, session: &Session, active: Option<DocId>) 
         Copying => doc.is_some_and(|d| d.allows_copying()),
         Printing => doc.is_some_and(|d| d.allows_printing()),
         FillForms => doc.is_some_and(|d| d.allows_form_filling() && !d.form.is_empty()),
-        Marks(k) => doc.is_some_and(|d| d.allows_modification() && d.marks().contains(&k)),
+        Marks(k) => doc.is_some_and(|d| {
+            d.allows_modification() && if d.is_scan_complete() { d.marks().contains(&k) } else { d.cached_marks().is_some_and(|m| m.contains(&k)) }
+        }),
         HasComments => doc.is_some_and(|d| d.allows_modification() && !d.info.annotations.is_empty()),
         HasFields => doc.is_some_and(|d| d.allows_modification() && !d.form.is_empty()),
         Import => doc.is_some_and(|d| {

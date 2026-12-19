@@ -21,7 +21,7 @@ use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
 mod create;
 mod draw;
 mod info;
-mod lookup;
+pub mod lookup;
 mod model3d;
 mod modify;
 mod threed;
@@ -33,13 +33,14 @@ pub use create::{
     CALLOUT_KNEE_LINE, CUSTOM_LINE_BAND, CUSTOM_LINE_TEXT, Side, add_annotation, callout_attach, callout_knee, callout_knee_on, callout_side,
     custom_stamp_size, orient_image_stamp,
 };
-pub use draw::{AppearanceCache, set_appearance, with_missing_appearances, with_missing_appearances_cached};
-pub use info::{PopupInfo, Props, Summary, is_comment_subtype, is_group_subordinate, props, set_info, summaries};
+pub use draw::{AppearanceCache, set_appearance, set_appearance_on_page, with_missing_appearances, with_missing_appearances_cached};
+pub use info::{PopupInfo, Props, Summary, is_comment_subtype, is_group_subordinate, props, set_info, summaries, summaries_for_page};
+pub use layer::{CommentLayerPass, PageCommentLayer, build_page_comment_layer};
+use lookup::annots;
 #[cfg(test)]
 use lookup::{ANNOTS_ENTRIES_COPIED, PageWalk, annot_dict, annot_ref};
-use lookup::{annots, page_ref};
 pub use lookup::{
-    has_visible_fill_sign, is_fill_sign, isolate_annotation, isolate_annotations, page_refs, picture_rotation, set_annots, signature_image,
+    has_visible_fill_sign, is_fill_sign, isolate_annotation, isolate_annotations, page_ref, page_refs, picture_rotation, set_annots, signature_image,
 };
 pub use model3d::{Model3d, Model3dKind, model_3d, model_3d_annotations};
 pub(crate) use modify::n;
@@ -55,6 +56,7 @@ pub use types::{
 };
 
 pub mod appearance;
+pub mod layer;
 pub mod links;
 pub mod text_style;
 

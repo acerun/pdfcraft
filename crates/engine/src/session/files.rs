@@ -173,7 +173,7 @@ impl Session {
     /// [`EditError::UnusableCopy`]. A copy that isn't smaller comes back unchecked, for the caller
     /// to report and not write.
     pub fn reduced_bytes(&self, id: DocId) -> Result<(Arc<Vec<u8>>, usize, usize), EditError> {
-        let before = self.get(id).ok_or(EditError::NoDocument)?.bytes.len();
+        let before = self.get(id).ok_or(EditError::NoDocument)?.working_bytes().len();
         let (bytes, report, check) = self.optimized_candidate(id, &optimize::Settings::default(), &[])?;
         if bytes.len() < before {
             check.check(&bytes, crate::CopyOf::Reduce)?;
@@ -213,9 +213,8 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
-            None => {
-                pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
-            }
+            None => pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref())
+                .map_err(|e| EditError::Write(e.to_string()))?,
         };
         // An XFA form's data is its datasets, as Acrobat exports it: XML or an XDP.
         let xfa = doc.info.xfa.is_some();
@@ -292,9 +291,8 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
-            None => {
-                pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
-            }
+            None => pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref())
+                .map_err(|e| EditError::Write(e.to_string()))?,
         };
         guard(|| pdfcraft_xfdf::export_xfdf_comments(&cos, which, &doc.name)).map_err(EditError::Write)
     }
@@ -314,9 +312,8 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let mut cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
-            None => {
-                pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
-            }
+            None => pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref())
+                .map_err(|e| EditError::Write(e.to_string()))?,
         };
         let mut pages = pages.to_vec();
         pages.sort_unstable();
@@ -377,9 +374,8 @@ impl Session {
         }
         let mut cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
-            None => {
-                pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
-            }
+            None => pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref())
+                .map_err(|e| EditError::Write(e.to_string()))?,
         };
         // Comments and fields without an appearance print as the page shows them (and as Print
         // as Image already printed them): the vector print drew only appearance streams, so a
@@ -427,7 +423,7 @@ impl Session {
         let Some(doc) = self.get(id) else { return Vec::new() };
         let cos = match doc.editor.as_ref() {
             Some(e) => e.cos.clone(),
-            None => match pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()) {
+            None => match pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref()) {
                 Ok(c) => c,
                 Err(_) => return Vec::new(),
             },

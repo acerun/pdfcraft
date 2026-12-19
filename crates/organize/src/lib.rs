@@ -47,7 +47,7 @@ pub use outline::{
 pub use outline_io::{MAX_IMPORT_BOOKMARKS, OutlineNode, OutlineTree, import_outline, outline_tree, unmapped, view_arity};
 pub use templates::{Template, set_template_hidden, spawn_template, templates};
 pub use transition::{TRANSITION_DIRECTIONS, TRANSITION_STYLES, Transition, TransitionSpec, set_transition};
-pub use view::{InitialView, displays_doc_title, initial_view, set_initial_view};
+pub use view::{InitialView, displays_doc_title, initial_view, initial_view_with_open_page, set_initial_view};
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum OrganizeError {
@@ -172,6 +172,90 @@ pub fn page_rotations(doc: &Document) -> Result<Vec<i64>, OrganizeError> {
 
 pub fn page_count(doc: &Document) -> Result<usize, OrganizeError> {
     Ok(walk(doc)?.len())
+}
+
+/// Whether the document's page tree reaches at least one leaf page.
+///
+/// Walks `/Root -> /Pages -> /Kids` depth-first with a visited set and a depth cap of 256,
+/// returning `true` on the very first leaf page encountered (`O(depth)` instead of walking every
+/// page as [`page_count`] does).
+pub fn has_any_page(doc: &Document) -> bool {
+    const MAX_DEPTH: usize = 256;
+    let Ok(top) = pages_root(doc) else { return false };
+    let mut seen = HashSet::new();
+    let top_arr = std::sync::Arc::new(Object::Array(vec![Object::Ref(top)]));
+    let mut pending: Vec<(std::sync::Arc<Object>, usize)> = vec![(top_arr, 0)];
+    while let Some((kids, next)) = pending.last_mut() {
+        let Some(kid) = kids.as_array().and_then(|a| a.get(*next)) else {
+            pending.pop();
+            continue;
+        };
+        let node = kid.as_ref();
+        *next += 1;
+        let Some(node) = node else { continue };
+        if seen.len() >= 1_000_000 {
+            return false;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        #[cfg(test)]
+        work(1);
+        let obj = doc.get(node);
+        let Some(d) = obj.as_dict() else { continue };
+        let is_pages = d.name(b"Type") == Some(b"Pages") || (d.contains(b"Kids") && d.name(b"Type") != Some(b"Page"));
+        if is_pages {
+            if pending.len() <= MAX_DEPTH
+                && let Some(kids) = d.get(b"Kids")
+            {
+                pending.push((doc.resolve(kids), 0));
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// 0-based page index of leaf page `target`, stopping as soon as `target` is reached rather than
+/// materialising every page in the tree.
+pub(crate) fn page_index_of(doc: &Document, target: ObjRef) -> Option<usize> {
+    let top = pages_root(doc).ok()?;
+    let mut seen = HashSet::new();
+    let top_arr = std::sync::Arc::new(Object::Array(vec![Object::Ref(top)]));
+    let mut pending: Vec<(std::sync::Arc<Object>, usize)> = vec![(top_arr, 0)];
+    let mut index = 0usize;
+    while let Some((kids, next)) = pending.last_mut() {
+        let Some(kid) = kids.as_array().and_then(|a| a.get(*next)) else {
+            pending.pop();
+            continue;
+        };
+        let node = kid.as_ref();
+        *next += 1;
+        let Some(node) = node else { continue };
+        if seen.len() >= 1_000_000 {
+            return None;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        #[cfg(test)]
+        work(1);
+        let obj = doc.get(node);
+        let Some(d) = obj.as_dict() else { continue };
+        let is_pages = d.name(b"Type") == Some(b"Pages") || (d.contains(b"Kids") && d.name(b"Type") != Some(b"Page"));
+        if is_pages {
+            if let Some(kids) = d.get(b"Kids") {
+                pending.push((doc.resolve(kids), 0));
+            }
+        } else {
+            if node == target {
+                return Some(index);
+            }
+            index += 1;
+        }
+    }
+    None
 }
 
 fn resolved_rotation(doc: &Document, attrs: &Dict) -> i64 {
@@ -915,3 +999,102 @@ fn take_work() -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod has_any_page_tests {
+    use super::{Dict, Document, ObjRef, Object, has_any_page, page_count, page_index_of, take_work};
+
+    fn page_dict(parent: ObjRef) -> Dict {
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("Page"));
+        d.set(b"Parent".to_vec(), Object::Ref(parent));
+        d
+    }
+
+    fn pages_dict(kids: Vec<ObjRef>, parent: Option<ObjRef>) -> Dict {
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("Pages"));
+        d.set(b"Kids".to_vec(), Object::Array(kids.into_iter().map(Object::Ref).collect()));
+        if let Some(p) = parent {
+            d.set(b"Parent".to_vec(), Object::Ref(p));
+        }
+        d
+    }
+
+    fn set_pages_root(doc: &mut Document, pages_root: ObjRef) {
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"Pages".to_vec(), Object::Ref(pages_root))).expect("pages");
+    }
+
+    #[test]
+    fn has_any_page_handles_missing_empty_cyclic_and_nested_trees_in_o_depth() {
+        let mut missing_pages = Document::new_empty();
+        let root = missing_pages.root().expect("catalog");
+        missing_pages
+            .update_dict(root, |d| {
+                d.remove(b"Pages");
+            })
+            .expect("remove pages");
+        assert!(!has_any_page(&missing_pages));
+        assert_eq!(page_count(&missing_pages).unwrap_or(0), 0);
+
+        // Empty /Pages node -> false.
+        let mut doc = Document::new_empty();
+        let empty_root = doc.add(pages_dict(Vec::new(), None));
+        set_pages_root(&mut doc, empty_root);
+        assert!(!has_any_page(&doc));
+
+        // Cyclic /Pages tree -> false without hanging.
+        let mut cyclic = Document::new_empty();
+        let a = cyclic.add(Object::Null);
+        let b = cyclic.add(pages_dict(vec![a], Some(a)));
+        cyclic.set(a, Object::Dict(pages_dict(vec![b], None)));
+        set_pages_root(&mut cyclic, a);
+        assert!(!has_any_page(&cyclic));
+
+        // Leading empty branch followed by a 200-page branch -> true in O(depth).
+        let mut nested = Document::new_empty();
+        let root_pages = nested.add(Object::Null);
+        let empty_branch = nested.add(pages_dict(Vec::new(), Some(root_pages)));
+        let branch = nested.add(Object::Null);
+        let mut leaves = Vec::with_capacity(200);
+        for _ in 0..200 {
+            leaves.push(nested.add(page_dict(branch)));
+        }
+        nested.set(branch, Object::Dict(pages_dict(leaves.clone(), Some(root_pages))));
+        nested.set(root_pages, Object::Dict(pages_dict(vec![empty_branch, branch], None)));
+        set_pages_root(&mut nested, root_pages);
+
+        take_work();
+        assert!(has_any_page(&nested));
+        let steps = take_work();
+        assert!(steps <= 4, "expected O(depth) steps, took {steps}");
+
+        // page_index_of stops at page 0 in O(depth) too, and agrees with later pages.
+        take_work();
+        assert_eq!(page_index_of(&nested, leaves[0]), Some(0));
+        let first_steps = take_work();
+        assert!(first_steps <= 4, "expected O(depth) steps for page 0, took {first_steps}");
+        assert_eq!(page_index_of(&nested, leaves[199]), Some(199));
+        assert_eq!(page_index_of(&nested, root_pages), None);
+    }
+
+    #[test]
+    fn has_any_page_enforces_256_depth_cap() {
+        let make_chain = |pages_levels: usize| {
+            let mut doc = Document::new_empty();
+            let mut child = doc.add(Object::Dict({
+                let mut d = Dict::new();
+                d.set(b"Type".to_vec(), Object::name("Page"));
+                d
+            }));
+            for _ in 0..pages_levels {
+                child = doc.add(pages_dict(vec![child], None));
+            }
+            set_pages_root(&mut doc, child);
+            doc
+        };
+        assert!(has_any_page(&make_chain(256)), "depth 256 leaf must be found");
+        assert!(!has_any_page(&make_chain(257)), "depth past 256 cap must stop");
+    }
+}

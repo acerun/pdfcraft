@@ -16,6 +16,13 @@ pub fn set_appearance(doc: &mut Document, r: ObjRef) -> Result<(), AnnotError> {
     draw_appearance(doc, r)
 }
 
+/// Like [`set_appearance`], when the caller already knows the page `page` that will list `r`
+/// (avoiding an O(pages) scan when `r` has not yet been appended to `page`'s `/Annots`).
+pub fn set_appearance_on_page(doc: &mut Document, r: ObjRef, page: ObjRef) -> Result<(), AnnotError> {
+    refuse_foreign_text(doc, &annot_dict(doc, r))?;
+    draw_appearance_on_page(doc, r, page)
+}
+
 /// Put `before` back when redrawing fails, so a refused edit does not keep the new rectangle or style.
 pub(crate) fn redraw_or_restore(doc: &mut Document, r: ObjRef, before: Dict) -> Result<(), AnnotError> {
     if let Err(e) = set_appearance(doc, r) {
@@ -36,6 +43,16 @@ pub(crate) fn draw_appearance(doc: &mut Document, r: ObjRef) -> Result<(), Annot
     let page = appearance::is_drawn_from_points(&d).then(|| page_box_listing(doc, r)).flatten();
     let direct = with_direct_values(doc, &d);
     let Some(stream) = build_appearance(doc, &d, &direct, page) else { return Err(AnnotError::Unsupported(subtype)) };
+    let built = Built::new(stream, &direct);
+    apply_appearance(doc, r, &d, built)
+}
+
+pub(crate) fn draw_appearance_on_page(doc: &mut Document, r: ObjRef, page: ObjRef) -> Result<(), AnnotError> {
+    let d = annot_dict(doc, r);
+    let subtype = String::from_utf8_lossy(d.name(b"Subtype").unwrap_or_default()).into_owned();
+    let crop = appearance::is_drawn_from_points(&d).then(|| page_with_inherited_boxes(doc, page).crop(doc));
+    let direct = with_direct_values(doc, &d);
+    let Some(stream) = build_appearance(doc, &d, &direct, crop) else { return Err(AnnotError::Unsupported(subtype)) };
     let built = Built::new(stream, &direct);
     apply_appearance(doc, r, &d, built)
 }
@@ -74,10 +91,10 @@ fn page_box_listing(doc: &Document, r: ObjRef) -> Option<[f64; 4]> {
     pdfcraft_model::pages(doc).into_iter().find(|p| annots(doc, p.obj).iter().any(|a| a.as_ref() == Some(r))).map(|p| p.crop(doc))
 }
 
-/// The page `page` with the `/MediaBox` and `/CropBox` it inherits from its ancestors filled in
-/// (ISO 32000-2 §7.7.3.4), enough for [`pdfcraft_model::Page::crop`]. Follows at most 64
-/// `/Parent` links and stops at a loop.
-fn page_with_inherited_boxes(doc: &Document, page: ObjRef) -> pdfcraft_model::Page {
+/// The page `page` with the `/MediaBox`, `/CropBox` and `/Rotate` it inherits from its ancestors
+/// filled in (ISO 32000-2 §7.7.3.4), enough for [`pdfcraft_model::Page::crop`] and
+/// [`pdfcraft_model::Page::rotation`]. Follows at most 64 `/Parent` links and stops at a loop.
+pub(crate) fn page_with_inherited_boxes(doc: &Document, page: ObjRef) -> pdfcraft_model::Page {
     let mut dict = doc.get(page).as_dict().cloned().unwrap_or_default();
     let mut seen = std::collections::HashSet::from([page]);
     let mut up = dict.reference(b"Parent");
@@ -87,7 +104,7 @@ fn page_with_inherited_boxes(doc: &Document, page: ObjRef) -> pdfcraft_model::Pa
         }
         let obj = doc.get(node);
         let Some(d) = obj.as_dict() else { break };
-        for key in [&b"MediaBox"[..], b"CropBox"] {
+        for key in [&b"MediaBox"[..], b"CropBox", b"Rotate"] {
             if !dict.contains(key)
                 && let Some(v) = d.get(key)
             {
@@ -104,7 +121,7 @@ fn page_with_inherited_boxes(doc: &Document, page: ObjRef) -> pdfcraft_model::Pa
 /// expensive half of [`set_appearance`]. `direct` is `d` with references followed
 /// ([`with_direct_values`]). Pure from the dictionary, the objects it points at and the page, so
 /// [`AppearanceCache`] can reuse it.
-fn build_appearance(doc: &Document, d: &Dict, direct: &Dict, page: Option<[f64; 4]>) -> Option<Stream> {
+pub(crate) fn build_appearance(doc: &Document, d: &Dict, direct: &Dict, page: Option<[f64; 4]>) -> Option<Stream> {
     // References followed first. Where that turns up something the builder doesn't draw (a
     // cloudy `/BE` on a square), the drawing made without them stays, rather than none.
     let mut stream = match appearance::build_on_page(doc, direct, page) {
@@ -291,13 +308,47 @@ impl Built {
         }
         Built { stream, missing, rect, markup_rect, callout_rd }
     }
+
+    pub(crate) fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// Adjusted `/Rect` for this built appearance: fixed `NOTE_SIZE` for note/attachment icons, or
+    /// the widened markup rectangle enclosing points past `/Rect`.
+    pub(crate) fn adjusted_rect(&self) -> Option<[f64; 4]> {
+        // A note icon has a fixed size (`NOTE_SIZE`); viewers draw it at the upper-left corner of `/Rect`.
+        // The appearance's box is mapped onto `/Rect`, so any other `/Rect` (a large one, or one with
+        // no width, as LaTeX `pdfcomment` writes) would stretch the icon or shrink it to nothing.
+        let icon_rect = self.rect.as_ref().filter(|q| q.len() == 4 && finite(q)).map(|q| {
+            let (x, top) = (q[0].min(q[2]), q[1].max(q[3]));
+            [x, top - NOTE_SIZE, x + NOTE_SIZE, top]
+        });
+        icon_rect.or(self.markup_rect)
+    }
+
+    /// Apply this built appearance's dictionary-level adjustments (`/AP /N`, `/Rect`, `/RD`,
+    /// removing `/AS`, and undrawn-glyph mark) onto `d`.
+    pub(crate) fn apply_dict_adjustments(&self, d: &mut Dict, ap_ref: ObjRef) {
+        let mut apd = Dict::new();
+        apd.set(b"N".to_vec(), Object::Ref(ap_ref));
+        d.set(b"AP".to_vec(), Object::Dict(apd));
+        if let Some(rect) = self.adjusted_rect() {
+            d.set(b"Rect".to_vec(), num_array(&rect));
+        }
+        if let Some(rd) = self.callout_rd {
+            d.set(b"RD".to_vec(), num_array(&rd));
+        }
+        d.remove(b"AS");
+        pdfcraft_fonts::set_undrawn_mark(d, self.missing);
+    }
 }
 
 /// Store a built appearance on the annotation: the cheap half of [`set_appearance`].
 fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, built: Built) -> Result<(), AnnotError> {
     // `missing`: characters the standard fonts can't draw came out as `?`; the annotation is
     // marked with the first.
-    let Built { mut stream, missing, rect, markup_rect, callout_rd } = built;
+    let adjusted_rect = built.adjusted_rect();
+    let Built { mut stream, missing, callout_rd, .. } = built;
     // A text box's Thai glyphs are streams of their own.
     pdfcraft_fonts::shaped_text::store_streams(doc, &mut stream.dict);
     let ap = doc.add(Object::Stream(stream));
@@ -307,16 +358,9 @@ fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, built: Built) -> Re
     apd.remove(b"D");
     apd.remove(b"R");
     apd.set(b"N".to_vec(), Object::Ref(ap));
-    // A note icon has a fixed size (`NOTE_SIZE`); viewers draw it at the upper-left corner of `/Rect`.
-    // The appearance's box is mapped onto `/Rect`, so any other `/Rect` (a large one, or one with
-    // no width, as LaTeX `pdfcomment` writes) would stretch the icon or shrink it to nothing.
-    let icon_rect = rect.filter(|q| q.len() == 4 && finite(q)).map(|q| {
-        let (x, top) = (q[0].min(q[2]), q[1].max(q[3]));
-        [x, top - NOTE_SIZE, x + NOTE_SIZE, top]
-    });
     doc.update_dict(r, |d| {
         d.set(b"AP".to_vec(), Object::Dict(apd));
-        if let Some(rect) = icon_rect.or(markup_rect) {
+        if let Some(rect) = adjusted_rect {
             d.set(b"Rect".to_vec(), num_array(&rect));
         }
         if let Some(rd) = callout_rd {
@@ -357,6 +401,16 @@ impl AppearanceCache {
         *self = Self::default();
     }
 
+    /// Forget cached entries for `refs` (e.g. edited or deleted annotations), subtracting their
+    /// stored stream sizes from the tracked byte total.
+    pub fn invalidate(&mut self, refs: &[ObjRef]) {
+        for r in refs {
+            if let Some((_, built)) = self.entries.remove(r) {
+                self.bytes = self.bytes.saturating_sub(built.stream.raw.len());
+            }
+        }
+    }
+
     fn get(&mut self, r: ObjRef, crop: Option<[f64; 4]>) -> Option<Built> {
         let built = self.entries.get(&r).filter(|(drawn_for, _)| *drawn_for == crop)?.1.clone();
         self.hits += 1;
@@ -369,11 +423,44 @@ impl AppearanceCache {
         if self.entries.len() >= 1_000_000 {
             self.clear();
         }
-        if self.bytes.saturating_add(stream.raw.len()) <= Self::MAX_BYTES {
-            self.bytes += stream.raw.len();
+        let replaced = self.entries.get(&r).map_or(0, |(_, prev)| prev.stream.raw.len());
+        let next_bytes = self.bytes.saturating_sub(replaced).saturating_add(stream.raw.len());
+        if next_bytes <= Self::MAX_BYTES {
+            self.bytes = next_bytes;
             self.entries.insert(r, (crop, built.clone()));
         }
         // Else over budget: keep serving the entries already cached instead of growing.
+    }
+
+    /// Return a cached display appearance for `key` (when indirect) and `crop`, or synthesize one
+    /// from `d` (with the [`appearance::display_stamp`] fallback) and store it when indirect.
+    pub(crate) fn get_or_build(
+        &mut self,
+        doc: &Document,
+        key: Option<ObjRef>,
+        d: &Dict,
+        crop: Option<[f64; 4]>,
+        budget: &mut usize,
+    ) -> Option<Built> {
+        if let Some(r) = key
+            && let Some(built) = self.get(r, crop)
+        {
+            return Some(built);
+        }
+        // Another program's stamp gets a drawing for display only (ISO 32000-2 Table 184). Its
+        // `/AP`, if any, has no `/N` to keep here.
+        let other_stamp = || {
+            let mut bare = d.clone();
+            bare.remove(b"AP");
+            appearance::display_stamp(&bare)
+        };
+        let direct = with_direct_values_within(doc, d, budget);
+        let stream = build_appearance(doc, d, &direct, crop).or_else(other_stamp)?;
+        let built = Built::new(stream, &direct);
+        if let Some(r) = key {
+            self.insert(r, crop, &built);
+        }
+        Some(built)
     }
 
     /// Cache hits so far (reused appearances); for tests.
@@ -424,25 +511,73 @@ pub fn with_missing_appearances_cached(doc: &Document, cache: &mut AppearanceCac
             let crop = appearance::is_drawn_from_points(&d)
                 .then(|| crops.get_or_insert_with(|| pdfcraft_model::pages(doc).iter().map(|p| (p.obj, p.crop(doc))).collect()).get(&page).copied())
                 .flatten();
-            if let Some(built) = cache.get(r, crop) {
-                // Fails only when `r` isn't a dictionary, which the cached build ruled out.
-                apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, built).ok();
-                continue;
-            }
-            // Another program's stamp gets a drawing for display only (ISO 32000-2 Table 184). Its
-            // `/AP`, if any, has no `/N` to keep here.
-            let other_stamp = || {
-                let mut bare = d.clone();
-                bare.remove(b"AP");
-                appearance::display_stamp(&bare)
-            };
-            let direct = with_direct_values_within(doc, &d, &mut budget);
-            let Some(stream) = build_appearance(doc, &d, &direct, crop).or_else(other_stamp) else { continue };
-            let built = Built::new(stream, &direct);
-            cache.insert(r, crop, &built);
+            let Some(built) = cache.get_or_build(doc, Some(r), &d, crop, &mut budget) else { continue };
             // Fails only when `r` isn't a dictionary, which the build just ruled out.
             apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, built).ok();
         }
     }
     copy
+}
+
+#[cfg(test)]
+mod tests {
+    use pdfcraft_cos::{Dict, Document, ObjRef, Object};
+
+    use super::{AppearanceCache, with_missing_appearances_cached};
+
+    fn note_without_ap(doc: &mut Document, x: f64, y: f64) -> ObjRef {
+        let mut d = Dict::new();
+        d.set(b"Type".to_vec(), Object::name("Annot"));
+        d.set(b"Subtype".to_vec(), Object::name("Text"));
+        d.set(b"Rect".to_vec(), Object::Array(vec![Object::Real(x), Object::Real(y), Object::Real(x + 20.0), Object::Real(y + 20.0)]));
+        d.set(b"C".to_vec(), Object::Array(vec![Object::Real(1.0), Object::Real(0.9), Object::Real(0.0)]));
+        d.set(b"Name".to_vec(), Object::name("Comment"));
+        doc.add(Object::Dict(d))
+    }
+
+    #[test]
+    fn appearance_cache_invalidate_drops_targeted_entries_and_reclaims_bytes() {
+        let mut doc = Document::new_empty();
+        let root = doc.root().expect("catalog");
+        let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).expect("pages");
+        let note_a = note_without_ap(&mut doc, 20.0, 700.0);
+        let note_b = note_without_ap(&mut doc, 80.0, 700.0);
+        let mut page = Dict::new();
+        page.set(b"Type".to_vec(), Object::name("Page"));
+        page.set(b"Parent".to_vec(), Object::Ref(pages));
+        page.set(b"MediaBox".to_vec(), Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(612.0), Object::Real(792.0)]));
+        page.set(b"Annots".to_vec(), Object::Array(vec![Object::Ref(note_a), Object::Ref(note_b)]));
+        let page_ref = doc.add(Object::Dict(page));
+        doc.update_dict(pages, |d| {
+            d.set(b"Count".to_vec(), Object::Int(1));
+            d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(page_ref)]));
+        })
+        .expect("update pages");
+
+        let mut cache = AppearanceCache::default();
+        assert!(with_missing_appearances_cached(&doc, &mut cache).is_some());
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.hits(), 0);
+        let bytes_both = cache.bytes;
+        assert!(bytes_both > 0);
+
+        // Second pass reuses both cached entries.
+        assert!(with_missing_appearances_cached(&doc, &mut cache).is_some());
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(cache.hits(), 2);
+
+        // Invalidate only `note_a`: `bytes` shrinks and only `note_a` rebuilds on the next pass.
+        cache.invalidate(&[note_a]);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.bytes < bytes_both && cache.bytes > 0);
+
+        assert!(with_missing_appearances_cached(&doc, &mut cache).is_some());
+        assert_eq!(cache.builds(), 3);
+        assert_eq!(cache.hits(), 3);
+
+        // Invalidating all entries plus an unknown ref empties the cache without underflow.
+        cache.invalidate(&[note_a, note_b, ObjRef::new(999, 0)]);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
 }

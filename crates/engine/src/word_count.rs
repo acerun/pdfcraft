@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{Dict, ObjRef, Object};
-use pdfcraft_render::{PageRenderer, text::TextFilter};
+use pdfcraft_render::{ExtractError, PageRenderer, RenderCancel, text::TextFilter};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::export::ExportSource;
@@ -64,28 +64,52 @@ fn count_inner(source: ExportSource, pages: &[usize], options: Options, mut prog
         return Err("word count cancelled".into());
     }
     let (mut excluded, unclassified) = if options != Options::default() { exclusions(&source, options)? } else { (HashMap::new(), false) };
-    let mut renderer = PageRenderer::new(source.bytes, source.config);
     let mut report = Report { unclassified_structure: unclassified, ..Report::default() };
+    let Some(&first_page) = pages.first() else {
+        return Ok(report);
+    };
+    let mut renderer = match source
+        .parsed
+        .as_ref()
+        .filter(|h| std::sync::Arc::ptr_eq(h.bytes(), &source.bytes))
+        .and_then(|h| h.get_or_open(&RenderCancel::none()).ok())
+    {
+        Some(parsed) => PageRenderer::from_parsed(parsed, source.config),
+        None => PageRenderer::new(source.bytes, source.config),
+    };
     let mut seen = HashSet::new();
-    for &page in pages {
-        if !seen.insert(page) {
-            continue;
+    match renderer.with_session(|session| -> Result<(), String> {
+        for &page in pages {
+            if !seen.insert(page) {
+                continue;
+            }
+            if !progress(report.pages.len()) {
+                return Err("word count cancelled".into());
+            }
+            let filter = TextFilter {
+                tables: options.exclude_tables,
+                code: options.exclude_code,
+                images: options.exclude_images,
+                painted: false,
+                mcids: excluded.remove(&page).unwrap_or_default(),
+            };
+            let text = session
+                .filtered_text(page, filter, None)
+                .map_err(|e| match e {
+                    ExtractError::MissingPage => format!("page {} does not exist", page.saturating_add(1)),
+                    ExtractError::Cancelled => "word count cancelled".into(),
+                    ExtractError::Failed(msg) => format!("page {}: {msg}", page.saturating_add(1)),
+                })?
+                .plain_text();
+            let counts = Counts::of(&text);
+            report.pages_without_text += usize::from(text.trim().is_empty());
+            report.total.add(counts);
+            report.pages.push((page, counts));
         }
-        if !progress(report.pages.len()) {
-            return Err("word count cancelled".into());
-        }
-        let filter = TextFilter {
-            tables: options.exclude_tables,
-            code: options.exclude_code,
-            images: options.exclude_images,
-            painted: false,
-            mcids: excluded.remove(&page).unwrap_or_default(),
-        };
-        let text = renderer.filtered_text(page, filter).map_err(|e| format!("page {}: {e}", page.saturating_add(1)))?.plain_text();
-        let counts = Counts::of(&text);
-        report.pages_without_text += usize::from(text.trim().is_empty());
-        report.total.add(counts);
-        report.pages.push((page, counts));
+        Ok(())
+    }) {
+        Ok(res) => res?,
+        Err(msg) => return Err(format!("page {}: {msg}", first_page.saturating_add(1))),
     }
     if !progress(report.pages.len()) {
         return Err("word count cancelled".into());
@@ -226,7 +250,13 @@ mod tests {
             bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
         bytes.extend_from_slice(format!("trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
-        ExportSource { bytes: std::sync::Arc::new(bytes), config: Default::default(), pages: bodies.len(), sizes: vec![(200.0, 300.0); bodies.len()] }
+        ExportSource {
+            bytes: std::sync::Arc::new(bytes),
+            config: Default::default(),
+            pages: bodies.len(),
+            sizes: vec![(200.0, 300.0); bodies.len()],
+            parsed: None,
+        }
     }
 
     const MARKED: &str = "BT /F1 12 Tf 10 270 Td (Body words) Tj ET
@@ -276,7 +306,7 @@ mod tests {
         assert_eq!(count(src.clone(), &[], Options::default(), |_| true).unwrap().total, Counts::default());
         assert!(count(src.clone(), &[2], Options::default(), |_| true).unwrap_err().contains("bounds"));
         assert!(count(src.clone(), &[0, 1], Options::default(), |done| done < 1).unwrap_err().contains("cancelled"));
-        let invalid = ExportSource { bytes: std::sync::Arc::new(b"not a PDF".to_vec()), ..src };
+        let invalid = ExportSource { bytes: std::sync::Arc::new(b"not a PDF".to_vec()), parsed: None, ..src };
         assert!(count(invalid, &[0], Options::default(), |_| true).is_err());
     }
 

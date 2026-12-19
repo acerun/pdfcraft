@@ -206,7 +206,7 @@ pub fn layout(glyphs: Vec<TextGlyph>) -> PageText {
     let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(Some).collect();
     // Each glyph is emitted exactly once.
     let glyphs = order.iter().filter_map(|i| slots.get_mut(*i).and_then(Option::take)).collect();
-    PageText { glyphs, line_of, space_before, truncated: false }
+    PageText::new(glyphs, line_of, space_before, false)
 }
 
 /// The word-gap threshold between neighbouring glyphs `p` and `c` on a line whose threshold is `threshold`: it follows
@@ -327,6 +327,269 @@ fn glyphs_without_redraws(glyphs: &[TextGlyph]) -> Vec<bool> {
     keep
 }
 
+/// The glyph's text as `&str`, compatible with both `String` and `Deref<Target = str>` representations.
+fn glyph_str(g: &TextGlyph) -> &str {
+    &g.text
+}
+
+/// Whether `sa` can merge with `sb` on one baseline in the `(sa, sb)` direction.
+fn can_merge_dir(sa: &Seg, sb: &Seg) -> bool {
+    let h = sa.h.min(sb.h);
+    let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
+    let joined = (gap < h * 1.2 || sa.padded_towards(sb, h)) && sa.barcode == sb.barcode;
+    (sa.cy() - sb.cy()).abs() < h * 0.3 && (sa.h / sb.h - 1.0).abs() < 0.35 && joined
+}
+
+/// Whether `sa` and `sb` can merge on one baseline in either direction.
+fn can_merge_baseline(sa: &Seg, sb: &Seg) -> bool {
+    can_merge_dir(sa, sb) || can_merge_dir(sb, sa)
+}
+
+/// Attempts to merge active segment `b` into active segment `a`.
+fn try_merge_pair(slots: &mut [Option<Seg>], a: usize, b: usize) -> bool {
+    if a == b {
+        return false;
+    }
+    let (Some(sa), Some(sb)) = (slots.get(a).and_then(Option::as_ref), slots.get(b).and_then(Option::as_ref)) else {
+        return false;
+    };
+    if !can_merge_baseline(sa, sb) {
+        return false;
+    }
+    let Some(sb) = slots.get_mut(b).and_then(Option::take) else { return false };
+    if let Some(sa) = slots.get_mut(a).and_then(Option::as_mut) {
+        sa.merge(sb);
+        return true;
+    }
+    false
+}
+
+/// Narrow `cy`-band scan window for [`scan_cy_band`].
+struct CyScan {
+    a: usize,
+    start: usize,
+    end: usize,
+    cy: f32,
+    /// When set, entries with `cy == self.cy` starting at or past this x cannot merge with `a`.
+    skip_x_limit: Option<f32>,
+}
+
+/// Scans `by_cy[scan.start..scan.end]` and merges any eligible partners into `slots[scan.a]`.
+fn scan_cy_band(slots: &mut [Option<Seg>], by_cy: &[(f32, f32, usize)], scan: &CyScan) -> bool {
+    let mut merged = false;
+    let mut k = scan.start;
+    while k < scan.end {
+        let Some(&(cy_b, x0_b, b)) = by_cy.get(k) else { break };
+        if !merged
+            && let Some(x_limit) = scan.skip_x_limit
+            && cy_b.total_cmp(&scan.cy).is_eq()
+            && x0_b >= x_limit
+        {
+            let tail = by_cy.get(k..scan.end).unwrap_or_default();
+            let step = tail.partition_point(|&(c, _, _)| c.total_cmp(&scan.cy).is_le());
+            k += step.max(1);
+            continue;
+        }
+        if try_merge_pair(slots, scan.a, b) {
+            merged = true;
+        }
+        k += 1;
+    }
+    merged
+}
+
+/// Absorbs active segments in `a`'s narrow `cy` band until quiescent. Returns `(merged_any, cy_shifted)`.
+fn absorb_cy_neighbors(slots: &mut [Option<Seg>], by_cy: &[(f32, f32, usize)], pos: usize, all_valid_x: bool) -> (bool, bool) {
+    let Some(&(orig_cy, _, a)) = by_cy.get(pos) else { return (false, false) };
+    let mut merged_any = false;
+    let mut first_scan = true;
+    while let Some(sa) = slots.get(a).and_then(Option::as_ref) {
+        let (cy_a, h_a, x2_a, ink_a) = (sa.cy(), sa.h, sa.bbox[2], sa.ink);
+        if !cy_a.is_finite() || !h_a.is_finite() {
+            break;
+        }
+        // Any mergeable partner satisfies `|cy_a - cy_b| < min(h_a, h_b) * 0.3 <= h_a * 0.3`.
+        let reach = h_a * 0.3 + 1e-4;
+        let start = if first_scan { pos + 1 } else { by_cy.partition_point(|&(c, _, _)| c < cy_a - reach) };
+        let end = by_cy.partition_point(|&(c, _, _)| c <= cy_a + reach);
+        // When `a` is not a space-padded field (`PADDED_FIELD = 2.0`), no partner with identical `cy`
+        // starting at or past `x2_a + h_a * 1.2` can merge with `a`.
+        let skip_x_limit = (first_scan && all_valid_x && (!ink_a.is_finite() || x2_a - ink_a < h_a)).then_some(x2_a + h_a * 1.2);
+        let scan = CyScan { a, start, end, cy: cy_a, skip_x_limit };
+        if !scan_cy_band(slots, by_cy, &scan) {
+            break;
+        }
+        merged_any = true;
+        first_scan = false;
+    }
+    let cy_shifted = merged_any && slots.get(a).and_then(Option::as_ref).is_some_and(|sa| sa.cy().to_bits() != orig_cy.to_bits());
+    (merged_any, cy_shifted)
+}
+
+/// Merges active same-baseline segments via a `cy`-sorted interval sweep until fixpoint.
+fn merge_baseline_segments(slots: &mut [Option<Seg>]) {
+    let mut by_cy: Vec<(f32, f32, usize)> = Vec::new();
+    loop {
+        by_cy.clear();
+        let mut all_valid_x = true;
+        for (idx, slot) in slots.iter().enumerate() {
+            let Some(s) = slot.as_ref() else { continue };
+            let cy = s.cy();
+            if cy.is_finite() && s.h.is_finite() && s.bbox[0].is_finite() && s.bbox[2].is_finite() {
+                all_valid_x &= s.bbox[0] <= s.bbox[2];
+                by_cy.push((cy, s.bbox[0], idx));
+            }
+        }
+        by_cy.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut pass_merged = false;
+        let mut cy_shifted = false;
+        for pos in 0..by_cy.len() {
+            let (merged, shifted) = absorb_cy_neighbors(slots, &by_cy, pos, all_valid_x);
+            pass_merged |= merged;
+            cy_shifted |= shifted;
+        }
+        if !pass_merged || !cy_shifted {
+            break;
+        }
+    }
+}
+
+/// Whether `sa` is a valid host line segment for candidate superscript/subscript `sb`.
+fn is_valid_script_host(sa: &Seg, sb: &Seg, glyphs: &[&TextGlyph]) -> bool {
+    let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
+    let sb_w = sb.bbox[2] - sb.bbox[0];
+    sa.bbox[2] - sa.bbox[0] > sb_w
+        && gap < sa.h * 1.2
+        && sa.barcode == sb.barcode
+        && is_script_on(&sa.bbox, sa.h, &sb.bbox, sb.h)
+        // Last, as it scans the host's glyphs: only pairs that pass the geometry checks pay for it.
+        && sa.covered(glyphs, sb.bbox[0], sb.bbox[2]) <= sb_w * 0.5
+}
+
+/// Attaches remaining superscript and subscript segments to their closest valid host line segment.
+///
+/// `is_script_on` requires `sb.h >= sa.h * 0.45`, so `sa.h <= sb.h / 0.45`. Combined with
+/// `sa.cy() - sb.cy() < sa.h * 0.7` (superscript) and `sb.cy() - sa.cy() < sa.h * 0.5`
+/// (subscript), every valid host lies in `cy` band `[sb.cy() - sb.h * 1.15, sb.cy() + sb.h * 1.6]`,
+/// and every valid script satisfies `sb_w < sa.h * 3.0 < sb.h * 6.75`. Because `Seg::attach`
+/// leaves `sa.bbox[1]`, `sa.bbox[3]`, `sa.cy()`, and `sa.h` unchanged, `by_cy` remains exact
+/// throughout the pass.
+fn attach_scripts(slots: &mut [Option<Seg>], glyphs: &[&TextGlyph]) -> bool {
+    let mut by_cy: Vec<(f32, usize)> = Vec::new();
+    let mut max_h = 0.0f32;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(s) = slot.as_ref() else { continue };
+        let cy = s.cy();
+        if cy.is_finite() && s.h.is_finite() {
+            max_h = max_h.max(s.h);
+            by_cy.push((cy, idx));
+        }
+    }
+    by_cy.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut attached_any = false;
+    for b in 0..slots.len() {
+        let Some(sb) = slots.get(b).and_then(Option::as_ref) else { continue };
+        let (cy_b, h_b, sb_w) = (sb.cy(), sb.h, sb.bbox[2] - sb.bbox[0]);
+        if !cy_b.is_finite() || !h_b.is_finite() || !sb_w.is_finite() || sb_w >= h_b * 6.75 || sb_w >= max_h * 3.0 {
+            continue;
+        }
+        let start = by_cy.partition_point(|&(c, _)| c < cy_b - h_b * 1.15);
+        let end = by_cy.partition_point(|&(c, _)| c <= cy_b + h_b * 1.6);
+        let best = by_cy
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&(_, a)| {
+                if a == b {
+                    return None;
+                }
+                let sa = slots.get(a).and_then(Option::as_ref)?;
+                if !is_valid_script_host(sa, sb, glyphs) {
+                    return None;
+                }
+                Some(((sa.cy() - cy_b).abs(), a))
+            })
+            .min_by(|&(d1, a1), &(d2, a2)| d1.total_cmp(&d2).then(a1.cmp(&a2)));
+        if let Some((_, a)) = best
+            && let Some(script) = slots.get_mut(b).and_then(Option::take)
+            && let Some(sa) = slots.get_mut(a).and_then(Option::as_mut)
+        {
+            sa.attach(script);
+            attached_any = true;
+        }
+    }
+    attached_any
+}
+
+/// Runs same-baseline merging and superscript/subscript attachment to a joint fixpoint, compacting
+/// surviving segments once at the end.
+fn merge_and_attach_segments(segs: Vec<Seg>, glyphs: &[&TextGlyph]) -> Vec<Seg> {
+    let mut slots: Vec<Option<Seg>> = segs.into_iter().map(Some).collect();
+    loop {
+        merge_baseline_segments(&mut slots);
+        if !attach_scripts(&mut slots, glyphs) {
+            break;
+        }
+    }
+    slots.into_iter().flatten().collect()
+}
+
+/// Whether a block with `members` and bounding box `bb` accepts `s` as its next line.
+fn block_accepts_segment(segs: &[Seg], members: &[usize], bb: &[f32; 4], s: &Seg) -> bool {
+    let Some(last) = members.last().and_then(|&m| segs.get(m)) else { return false };
+    let vgap = s.bbox[1] - last.bbox[3];
+    let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
+    let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
+    vgap > -last.h * 0.5 && vgap < last.h.max(s.h) * 1.1 && overlap > minw * 0.3 && (last.h / s.h - 1.0).abs() < 0.6 && last.barcode == s.barcode
+}
+
+/// Groups segments into vertically stacked blocks using active-block expiry.
+///
+/// Segments are visited in ascending `bbox[1]` order. Any block whose last segment cannot match
+/// `s` or any later segment under the height-ratio and vertical-gap bounds is pruned from `active`
+/// while keeping `active` in ascending block-index order for exact first-match semantics.
+fn form_blocks(segs: &[Seg]) -> Vec<(Vec<usize>, [f32; 4])> {
+    let mut by_top: Vec<usize> = (0..segs.len()).collect();
+    by_top.sort_by(|a, b| segs[*a].bbox[1].total_cmp(&segs[*b].bbox[1]));
+    let max_h = segs.iter().map(|s| s.h).filter(|h| h.is_finite()).fold(0.0f32, f32::max);
+    let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for si in by_top {
+        let Some(s) = segs.get(si) else { continue };
+        let s_top = s.bbox[1];
+        active.retain(|&b| {
+            let Some(last) = blocks.get(b).and_then(|(members, _)| members.last()).and_then(|&m| segs.get(m)) else {
+                return false;
+            };
+            if !last.bbox[3].is_finite() || !last.h.is_finite() {
+                return false;
+            }
+            if !s_top.is_finite() {
+                return true;
+            }
+            // Matching requires `(last.h / s.h - 1.0).abs() < 0.6`, so `s.h < last.h * 2.5`,
+            // and `s.h <= max_h`; `vgap < last.h.max(s.h) * 1.1` is therefore bounded by `max_vgap`.
+            let max_vgap = last.h.max(max_h).min(last.h * 2.55) * 1.11;
+            s_top - last.bbox[3] < max_vgap
+        });
+        let target = active.iter().copied().find(|&b| blocks.get(b).is_some_and(|(members, bb)| block_accepts_segment(segs, members, bb, s)));
+        match target {
+            Some(b) => {
+                if let Some((members, bb)) = blocks.get_mut(b) {
+                    members.push(si);
+                    let sb = s.bbox;
+                    union(bb, &sb);
+                }
+            }
+            None => {
+                active.push(blocks.len());
+                blocks.push((vec![si], s.bbox));
+            }
+        }
+    }
+    blocks
+}
+
 /// [`layout`] as the reading order of indices into `glyphs`, with each one's line and word gap.
 fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     let keep = glyphs_without_redraws(glyphs);
@@ -430,85 +693,10 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     mark_barcode_rows(&mut segs);
     // Merge same-baseline segments that nearly touch, and a padded cell with the next of its row, then attach any remaining superscript or
     // subscript segments to the closest host line segment they sit on.
-    let mut merged = true;
-    while merged {
-        merged = false;
-        'outer: for a in 0..segs.len() {
-            for b in 0..segs.len() {
-                if a == b {
-                    continue;
-                }
-                let (sa, sb) = (&segs[a], &segs[b]);
-                let h = sa.h.min(sb.h);
-                let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
-                let joined = (gap < h * 1.2 || sa.padded_towards(sb, h)) && sa.barcode == sb.barcode;
-                if (sa.cy() - sb.cy()).abs() < h * 0.3 && (sa.h / sb.h - 1.0).abs() < 0.35 && joined {
-                    let sb = segs.remove(b);
-                    let a = if b < a { a - 1 } else { a };
-                    segs[a].merge(sb);
-                    merged = true;
-                    break 'outer;
-                }
-            }
-        }
-        if !merged {
-            let mut b = 0;
-            while b < segs.len() {
-                let sb = &segs[b];
-                let best_host = (0..segs.len())
-                    .filter(|&a| {
-                        if a == b {
-                            return false;
-                        }
-                        let sa = &segs[a];
-                        let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
-                        sa.bbox[2] - sa.bbox[0] > sb.bbox[2] - sb.bbox[0]
-                            && gap < sa.h * 1.2
-                            && sa.barcode == sb.barcode
-                            && is_script_on(&sa.bbox, sa.h, &sb.bbox, sb.h)
-                            // Last, as it scans the host's glyphs: only pairs that pass the geometry checks pay for it.
-                            && sa.covered(&glyphs, sb.bbox[0], sb.bbox[2]) <= (sb.bbox[2] - sb.bbox[0]) * 0.5
-                    })
-                    .min_by(|&a1, &a2| (segs[a1].cy() - sb.cy()).abs().total_cmp(&(segs[a2].cy() - sb.cy()).abs()));
-                if let Some(a) = best_host {
-                    let sb = segs.remove(b);
-                    let a = if b < a { a - 1 } else { a };
-                    segs[a].attach(sb);
-                    merged = true;
-                } else {
-                    b += 1;
-                }
-            }
-        }
-    }
+    let segs = merge_and_attach_segments(segs, &glyphs);
 
     // 2. Blocks.
-    let mut by_top: Vec<usize> = (0..segs.len()).collect();
-    by_top.sort_by(|a, b| segs[*a].bbox[1].total_cmp(&segs[*b].bbox[1]));
-    let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
-    for si in by_top {
-        let s = &segs[si];
-        let target = blocks.iter().position(|(members, bb)| {
-            let Some(&m) = members.last() else { return false };
-            let last = &segs[m];
-            let vgap = s.bbox[1] - last.bbox[3];
-            let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
-            let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
-            vgap > -last.h * 0.5
-                && vgap < last.h.max(s.h) * 1.1
-                && overlap > minw * 0.3
-                && (last.h / s.h - 1.0).abs() < 0.6
-                && last.barcode == s.barcode
-        });
-        match target {
-            Some(b) => {
-                blocks[b].0.push(si);
-                let bb = s.bbox;
-                union(&mut blocks[b].1, &bb);
-            }
-            None => blocks.push((vec![si], s.bbox)),
-        }
-    }
+    let blocks = form_blocks(&segs);
 
     // 3. Block order.
     // A barcode drawn with a font is a picture, not text to read: it comes after the page's text
@@ -597,7 +785,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
             let h = segs[si].h;
             measure_cluster_gaps(&glyphs, &mut sc);
             // The text of the cluster that glyph `i` belongs to: its base's.
-            let cluster_text = |i: usize| sc.anchor.get(i).and_then(|&a| glyphs.get(a)).map_or("", |g| g.text.as_str());
+            let cluster_text = |i: usize| sc.anchor.get(i).and_then(|&a| glyphs.get(a).copied()).map_or("", glyph_str);
             // Word gaps relative to this line's typical letter gap (handles tracking).
             // Long runs of repeated punctuation belong to leaders, not letter tracking: a TOC leader
             // must not raise the threshold above the word gaps in its title (#3086).
@@ -725,4 +913,172 @@ fn joins_line(segs: &[Seg], last: Option<(usize, bool, bool)>, si: usize, first:
     let (p, s) = (segs.get(p)?, segs.get(si)?);
     let label = p_alone && p.bbox[2] - p.bbox[0] < SAME_LINE_GAP * p.h;
     (same_line(p, s) && (!paragraph || label) && p.barcode == s.barcode).then_some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Run, Seg, TextGlyph, block_accepts_segment, form_blocks, layout, merge_and_attach_segments, union};
+
+    fn glyph(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> TextGlyph {
+        TextGlyph { text: text.into(), rect: [x0, y0, x1, y1], quad: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], direction: [1.0, 0.0] }
+    }
+
+    fn push_word(out: &mut Vec<TextGlyph>, word: &str, x0: f32, y0: f32, char_w: f32, h: f32) {
+        for (i, ch) in word.chars().enumerate() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let x = x0 + i as f32 * char_w;
+            out.push(glyph(s, x, y0, x + char_w, y0 + h));
+        }
+    }
+
+    fn seg_for(glyphs: &mut Vec<TextGlyph>, word: &str, x0: f32, y0: f32, char_w: f32, h: f32) -> Seg {
+        let start = glyphs.len();
+        push_word(glyphs, word, x0, y0, char_w, h);
+        let end = glyphs.len();
+        let x1 = x0 + word.chars().count() as f32 * char_w;
+        let ink = glyphs[start..end].iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.rect[2]).fold(f32::NEG_INFINITY, f32::max);
+        Seg::new(Run { start, end }, [x0, y0, x1, y0 + h], h, ink)
+    }
+
+    fn form_blocks_reference(segs: &[Seg]) -> Vec<(Vec<usize>, [f32; 4])> {
+        let mut by_top: Vec<usize> = (0..segs.len()).collect();
+        by_top.sort_by(|a, b| segs[*a].bbox[1].total_cmp(&segs[*b].bbox[1]));
+        let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
+        for si in by_top {
+            let s = &segs[si];
+            let target = blocks.iter().position(|(members, bb)| block_accepts_segment(segs, members, bb, s));
+            match target {
+                Some(b) => {
+                    blocks[b].0.push(si);
+                    let bb = s.bbox;
+                    union(&mut blocks[b].1, &bb);
+                }
+                None => blocks.push((vec![si], s.bbox)),
+            }
+        }
+        blocks
+    }
+
+    #[test]
+    fn register_table_400_cells_with_scripts_preserves_reading_order() {
+        const ROWS: usize = 50;
+        const COLS: usize = 8;
+        let mut glyphs = Vec::new();
+        // Column-major order forces every cell into its own initial segment (400+ segments).
+        for c in 0..COLS {
+            let col_x = 20.0 + c as f32 * 70.0;
+            for r in 0..ROWS {
+                let y0 = 40.0 + r as f32 * 24.0;
+                match c {
+                    0 => push_word(&mut glyphs, "R", col_x, y0, 5.0, 10.0),
+                    1 => push_word(&mut glyphs, "VAL", col_x, y0, 5.0, 10.0),
+                    2 => push_word(&mut glyphs, "BIT", col_x, y0, 5.0, 10.0),
+                    _ => push_word(&mut glyphs, &format!("C{c}"), col_x, y0, 5.0, 10.0),
+                }
+            }
+        }
+        // Out-of-order second halves for column 0 to exercise `cy`-band baseline merging.
+        for r in (0..ROWS).rev() {
+            let y0 = 40.0 + r as f32 * 24.0;
+            push_word(&mut glyphs, &format!("{r:02}"), 25.5, y0, 5.0, 10.0);
+        }
+        // Out-of-order superscripts (col 1) and subscripts (col 2) drawn at the end of the page.
+        for r in (0..ROWS).step_by(5) {
+            let y0 = 40.0 + r as f32 * 24.0;
+            glyphs.push(glyph("2", 105.5, y0 - 1.0, 109.5, y0 + 5.0));
+            glyphs.push(glyph("n", 175.5, y0 + 6.0, 179.5, y0 + 12.0));
+        }
+
+        let page = layout(glyphs);
+        let text = page.plain_text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), ROWS, "expected {ROWS} register rows, got {}", lines.len());
+        for (r, &line) in lines.iter().enumerate() {
+            let expected = if r % 5 == 0 { format!("R{r:02} VAL2 BITn C3 C4 C5 C6 C7") } else { format!("R{r:02} VAL BIT C3 C4 C5 C6 C7") };
+            assert_eq!(line, expected, "row {r} mismatch");
+        }
+    }
+
+    #[test]
+    fn baseline_merge_handles_shifted_cy_asymmetric_heights_and_padded_cells() {
+        // 1. Shifted `cy` chain: S0 (cy=105) + S1 (cy=107) shifts cy to 106, enabling S2 (cy=108.5).
+        let mut glyphs = Vec::new();
+        let s0 = seg_for(&mut glyphs, "AA", 10.0, 100.0, 5.0, 10.0);
+        let s2 = seg_for(&mut glyphs, "CC", 32.0, 103.5, 5.0, 10.0);
+        let s1 = seg_for(&mut glyphs, "BB", 21.0, 102.0, 5.0, 10.0);
+        let refs: Vec<&TextGlyph> = glyphs.iter().collect();
+        let merged = merge_and_attach_segments(vec![s0, s2, s1], &refs);
+        assert_eq!(merged.len(), 1, "shifted-cy chain must collapse into one segment");
+
+        // 2. Asymmetric height ratio: (10.0/7.4 - 1.0) >= 0.35, while (7.4/10.0 - 1.0).abs() < 0.35.
+        for reversed in [false, true] {
+            let mut g = Vec::new();
+            let big = seg_for(&mut g, "BIG", 10.0, 40.0, 6.0, 10.0);
+            let small = seg_for(&mut g, "sm", 30.0, 41.3, 5.0, 7.4);
+            let r: Vec<&TextGlyph> = g.iter().collect();
+            let segs = if reversed { vec![small, big] } else { vec![big, small] };
+            let out = merge_and_attach_segments(segs, &r);
+            assert_eq!(out.len(), 1, "asymmetric height pair must merge regardless of order (reversed={reversed})");
+        }
+
+        // 3. Space-padded table cell drawn after its right neighbour must still merge symmetrically.
+        let mut g = Vec::new();
+        let right = seg_for(&mut g, "99", 100.0, 40.0, 6.0, 10.0);
+        let left = seg_for(&mut g, "Item    ", 10.0, 40.0, 6.0, 10.0);
+        let r: Vec<&TextGlyph> = g.iter().collect();
+        let out = merge_and_attach_segments(vec![right, left], &r);
+        assert_eq!(out.len(), 1, "reversed padded table cell must merge with its row neighbour");
+    }
+
+    #[test]
+    fn script_attach_triggers_follow_up_baseline_merge_and_picks_closest_host() {
+        // Attaching superscript "2" widens "AA" (10..30 -> 10..36), closing the gap to "BB" (44..64)
+        // from 14.0 (>= 12.0) to 8.0 (< 12.0), which must trigger a follow-up baseline merge.
+        let mut glyphs = Vec::new();
+        let left = seg_for(&mut glyphs, "AA", 10.0, 50.0, 10.0, 10.0);
+        let right = seg_for(&mut glyphs, "BB", 44.0, 50.0, 10.0, 10.0);
+        let sup = seg_for(&mut glyphs, "2", 32.0, 49.0, 4.0, 6.0);
+        let refs: Vec<&TextGlyph> = glyphs.iter().collect();
+        let out = merge_and_attach_segments(vec![left, right, sup], &refs);
+        assert_eq!(out.len(), 1, "script attachment widening host must trigger baseline merge");
+
+        // Closest-cy host selection between two non-merging vertically close hosts.
+        let mut g = Vec::new();
+        let upper = seg_for(&mut g, "TOP", 10.0, 48.0, 7.0, 10.0);
+        let lower = seg_for(&mut g, "BOT", 10.0, 51.5, 7.0, 10.0);
+        let script = seg_for(&mut g, "2", 32.0, 48.5, 4.0, 6.0);
+        let r: Vec<&TextGlyph> = g.iter().collect();
+        let out = merge_and_attach_segments(vec![upper, lower, script], &r);
+        assert_eq!(out.len(), 2, "script must attach to exactly one host");
+        assert!(out[0].bbox[2] > out[1].bbox[2], "closer upper host must receive the superscript");
+    }
+
+    #[test]
+    fn active_block_expiry_matches_reference_across_mixed_heights() {
+        let mut glyphs = Vec::new();
+        let mut segs = Vec::new();
+        // Tall title at top of page.
+        segs.push(seg_for(&mut glyphs, "TITLE", 20.0, 10.0, 12.0, 36.0));
+        // 60 rows x 4 columns with tight spacing inside groups of 5 rows and wider gaps between groups.
+        let mut y = 60.0;
+        for row in 0..60 {
+            for col in 0..4 {
+                let x = 20.0 + col as f32 * 90.0;
+                segs.push(seg_for(&mut glyphs, "CELL", x, y, 6.0, 10.0));
+            }
+            y += if row % 5 == 4 { 28.0 } else { 14.0 };
+        }
+        // Mixed-height jump: 10pt segment followed by 20pt segment with vgap = 16.0 (> 10*1.1, < 20*1.1).
+        segs.push(seg_for(&mut glyphs, "SMALL", 20.0, y + 30.0, 6.0, 10.0));
+        segs.push(seg_for(&mut glyphs, "LARGE", 20.0, y + 56.0, 8.0, 20.0));
+        // Barcode-flagged segment beside normal text to confirm barcode boundary handling.
+        let mut code = seg_for(&mut glyphs, "BARCODE", 380.0, 60.0, 4.0, 10.0);
+        code.barcode = true;
+        segs.push(code);
+
+        let actual = form_blocks(&segs);
+        let expected = form_blocks_reference(&segs);
+        assert_eq!(actual, expected, "active-block expiry must match unpruned block formation exactly");
+    }
 }

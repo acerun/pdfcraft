@@ -47,7 +47,7 @@ fn fixture(n: usize) -> Vec<u8> {
 
 fn pages(app: &PdfCraftApp, view: usize) -> usize {
     let doc = app.session.get(app.views[view].id).unwrap();
-    PageRenderer::new(doc.bytes.clone(), Default::default()).page_count()
+    PageRenderer::new(doc.working_bytes(), Default::default()).page_count()
 }
 
 /// The app on a host whose files are scripted and whose jobs wait for the test, with the sender
@@ -182,7 +182,7 @@ fn file_open_returns_at_once_and_opens_the_pick_when_preparation_finishes() {
     let (_, id) = h.state().active_ids().unwrap();
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.path.as_deref(), Some(file.to_string_lossy().as_ref()));
-    assert_eq!(doc.bytes.as_slice(), fixture(2).as_slice());
+    assert_eq!(doc.working_bytes().as_slice(), fixture(2).as_slice());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -432,7 +432,7 @@ fn extract_pages_saves_under_the_file_name_typed_in_the_dialog() {
 /// The text of each page of document `view`.
 fn texts_of(app: &PdfCraftApp, view: usize) -> Vec<String> {
     let doc = app.session.get(app.views[view].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
@@ -801,7 +801,7 @@ fn a_startup_url_does_not_replace_another_documents_password_prompt() {
         let app = h.state();
         let late: Vec<_> = app.session.docs().iter().filter(|doc| doc.name == "late.pdf").collect();
         assert_eq!(late.len(), 1);
-        assert_eq!(late[0].bytes.as_slice(), late_bytes.as_slice());
+        assert_eq!(late[0].working_bytes().as_slice(), late_bytes.as_slice());
         assert_eq!(late[0].info.pages.len(), 2);
         if cancel {
             assert_eq!(app.active, None);
@@ -811,7 +811,7 @@ fn a_startup_url_does_not_replace_another_documents_password_prompt() {
             let (_, id) = app.active_ids().expect("the authenticated local document is active");
             let local = app.session.get(id).unwrap();
             assert_eq!(local.name, "local-encrypted.pdf");
-            assert_eq!(local.bytes.as_slice(), local_bytes.as_slice());
+            assert_eq!(local.working_bytes().as_slice(), local_bytes.as_slice());
             assert_eq!(local.info.pages.len(), 1);
             assert_eq!(app.session.docs().len(), 2);
         }
@@ -840,9 +840,9 @@ fn unlocking_a_late_startup_url_keeps_it_in_the_background() {
     assert_eq!(h.state().active, Some(0));
     assert_eq!(h.state().views.len(), 2);
     assert_eq!(h.state().active_ids().map(|(_, id)| id), Some(original));
-    assert_eq!(h.state().session.get(original).unwrap().bytes.as_slice(), fixture(3).as_slice());
+    assert_eq!(h.state().session.get(original).unwrap().working_bytes().as_slice(), fixture(3).as_slice());
     let late = h.state().session.docs().iter().find(|doc| doc.name == "late-encrypted.pdf").unwrap();
-    assert_eq!(late.bytes.as_slice(), late_bytes.as_slice());
+    assert_eq!(late.working_bytes().as_slice(), late_bytes.as_slice());
     h.get_by_label("late-encrypted.pdf").click();
     h.steps(2);
     assert_eq!(h.state().active, Some(1));
@@ -1002,7 +1002,7 @@ fn attachment_save_preserves_bytes_metadata_and_selected_destination() {
     assert_eq!(h.files.file(&chosen).as_deref(), Some(b"hello notes".as_slice()));
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.info.attachments[index].name, raw_name);
-    assert_eq!(doc.bytes.as_ref(), &original);
+    assert_eq!(doc.working_bytes().as_ref(), &original);
     assert_eq!(h.files.written(), vec![chosen.clone()], "only the chosen destination was written");
     let ctx_h = h.ctx.clone();
     h.state_mut().attachment_action(&ctx_h, id, index, false);
@@ -1011,7 +1011,7 @@ fn attachment_save_preserves_bytes_metadata_and_selected_destination() {
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0, "the scripted file service must not fall back to native writes");
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.info.attachments[index].name, raw_name);
-    assert_eq!(doc.bytes.as_ref(), &original);
+    assert_eq!(doc.working_bytes().as_ref(), &original);
 }
 
 /// Holds the native picker at the host boundary but writes through the real filesystem, so the

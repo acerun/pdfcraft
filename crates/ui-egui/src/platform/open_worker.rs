@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft::host::queue::{Cancel, JobQueue, QueueOptions, QueueOrder};
 use craft::host::{Host, Wake};
-use pdfcraft_engine::{OpenContext, PreparedDocument, SourceKind};
+use pdfcraft_engine::{OpenContext, OpenMode, PreparedDocument, SourceKind};
 use pdfcraft_render::OpenError;
 
 /// Where an open reads its bytes from.
@@ -92,7 +92,7 @@ fn prepare(job: Job, cancel: &Cancel) -> ResultKind {
         Some(SourceKind::Pdf) | None => {}
     }
     let password = job.password.as_deref().map(String::as_str);
-    let result = job.context.prepare_open(job.name, job.path, bytes.clone(), password);
+    let result = job.context.with_mode(OpenMode::Progressive).prepare_open(job.name, job.path, bytes.clone(), password);
     let named = job
         .named
         .filter(|_| result.is_ok() && !cancel.is_cancelled())

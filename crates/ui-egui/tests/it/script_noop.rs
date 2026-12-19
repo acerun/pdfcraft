@@ -70,14 +70,14 @@ fn unsupported_script_buttons_leave_hidden_text_bytes_history_and_saved_pixels_u
         h.run_steps(1);
         h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
         h.run_steps(1);
-        let before = h.state().session.get(id).unwrap().bytes.clone();
+        let before = h.state().session.get(id).unwrap().working_bytes();
         assert!(h.state().session.get(id).unwrap().can_undo().is_none());
         h.get_by_label(button).click();
         h.run_steps(4);
         let saved = h.state_mut().session.save_bytes(id).unwrap();
         assert_eq!(pixels(saved.clone()), pixels(before.clone()), "{button} must preserve hidden text after saving");
         let doc = h.state().session.get(id).unwrap();
-        assert_eq!(doc.bytes.as_ref(), before.as_ref(), "no conversion must leave source bytes untouched");
+        assert_eq!(doc.working_bytes().as_ref(), before.as_ref(), "no conversion must leave source bytes untouched");
         assert!(doc.can_undo().is_none(), "no conversion must not create an edit");
         let mut reopened = crate::control::new_app();
         reopened.open_bytes(&egui::Context::default(), "reopened.pdf", None, saved.as_ref().clone()).unwrap();

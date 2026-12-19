@@ -38,11 +38,11 @@ fn text_view(text: &str) -> DocView {
         .map(|(i, c)| {
             let (x0, x1) = (20.0 + 10.0 * i as f32, 30.0 + 10.0 * i as f32);
             let quad = [[x0, 112.0], [x1, 112.0], [x1, 100.0], [x0, 100.0]];
-            pdfcraft_render::TextGlyph { text: c.to_string(), rect: [x0, 100.0, x1, 112.0], quad, direction: [1.0, 0.0] }
+            pdfcraft_render::TextGlyph { text: c.into(), rect: [x0, 100.0, x1, 112.0], quad, direction: [1.0, 0.0] }
         })
         .collect();
     let len = glyphs.len();
-    let text = std::sync::Arc::new(PageText { glyphs, line_of: vec![0; len], space_before: vec![false; len], truncated: false });
+    let text = std::sync::Arc::new(PageText::new(glyphs, vec![0; len], vec![false; len], false));
     for page in 0..3 {
         v.session.texts.insert(page, text.clone());
     }
@@ -835,11 +835,13 @@ fn web_text_app(wakes: Option<Arc<std::sync::atomic::AtomicUsize>>) -> PdfCraftA
 }
 
 /// On the web Find reaches every page, a page per pass with no other input: the page in view is read in the pass that
-/// shows it, a page scrolled into view goes before the search's older demand, and each read asks for the next pass.
+/// shows it, a page scrolled into view goes before older background demand, and Find steps its compact search index
+/// across all pages without flooding full `PageText` layers.
 #[test]
 fn inline_text_layers_wake_find_one_page_at_a_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let ctx = egui::Context::default();
     let wakes = Arc::new(AtomicUsize::new(0));
     let mut app = web_text_app(Some(wakes.clone()));
     let view = &mut app.views[0];
@@ -853,15 +855,14 @@ fn inline_text_layers_wake_find_one_page_at_a_time() {
     assert!(!view.has_page_text(1), "a pass reads one page");
     let asked = wakes.load(Ordering::Relaxed);
     assert!(asked > 0, "the read asks for the next pass");
-    // Scrolled to the last page: it goes before the second page, which the search asked for first.
+    // Scrolled to the last page: it is read immediately on demand.
     let (visible, rest) = text_demand(view, pages - 1..pages, false);
     view.want_text(&app.session, &visible, &rest, true);
     assert!(view.has_page_text(pages - 1) || view.session.text_failed.contains(&(pages - 1)), "the page scrolled into view is read next");
-    assert!(!view.has_page_text(1), "the search's older demand waits");
+    assert!(!view.has_page_text(1), "off-screen pages are not forced into resident PageText");
     assert!(wakes.load(Ordering::Relaxed) > asked, "each read asks for the next pass");
-    for _ in 2..pages {
-        let (visible, rest) = text_demand(view, pages - 1..pages, false);
-        view.want_text(&app.session, &visible, &rest, true);
+    for _ in 0..=pages {
+        view.sync_search(&app.session, &ctx, true);
     }
     assert_eq!(view.find.as_ref().unwrap().matches.len(), 2, "Find completes across all pages, including the blank one");
 }
@@ -897,13 +898,15 @@ fn web_text_layers_read_the_edited_document() {
     assert!(view.session.texts.get(&0).is_none_or(|t| t.glyphs.is_empty()), "the read took the edited document");
 }
 
-/// Natively the canvas pass reads no layer itself: the lanes do, and their layers still reach Find.
+/// Natively the canvas pass reads no layer itself: visible layers run on the text queue, and
+/// document-wide Find scans off-thread into the compact search index without flooding resident `PageText`s.
 #[test]
 fn native_text_layers_still_submit_all_find_demand_to_workers() {
     use craft::host::{ManualJobs, Wake};
 
+    let ctx = egui::Context::default();
     let mut app = PdfCraftApp::for_unit_tests();
-    app.open_bytes(&egui::Context::default(), "fox.pdf", None, fox_pages_pdf()).unwrap();
+    app.open_bytes(&ctx, "fox.pdf", None, fox_pages_pdf()).unwrap();
     let view = &mut app.views[0];
     let jobs = Arc::new(ManualJobs::new());
     view.session.text_queue = Some(JobQueue::new(jobs.clone(), Wake::none(), QueueOptions { lanes: 1, ..Default::default() }));
@@ -915,8 +918,17 @@ fn native_text_layers_still_submit_all_find_demand_to_workers() {
     assert!(view.session.texts.is_empty() && view.session.text_failed.is_empty(), "the pass read nothing itself");
     jobs.run_all();
     view.want_text(&app.session, &visible, &rest, false);
-    assert!((0..view.page_count).all(|p| view.has_page_text(p)), "every page Find asked for was read");
-    assert_eq!(view.find.as_ref().unwrap().matches.len(), 2, "the lanes' layers reach Find");
+    assert!(view.has_page_text(0), "visible page text was read by worker");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        view.sync_search(&app.session, &ctx, false);
+        if view.find.as_ref().unwrap().matches.len() == 2 && !view.search_coord.is_active() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "off-thread search did not complete in time");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(view.find.as_ref().unwrap().matches.len(), 2, "off-thread search finds matches on every page");
 }
 
 /// The fox document's app as on the web (text layers and copies run by the app, a page per pass), with what reaches
@@ -993,7 +1005,7 @@ fn replace_all_is_one_undo_step_and_counts_pages_whose_matches_had_no_paragraph(
     });
     h.run_steps(3);
     let id = h.state().views[0].id;
-    let before = h.state().session.get(id).unwrap().bytes.clone();
+    let before = h.state().session.get(id).unwrap().working_bytes();
     let depth = h.state().session.get(id).unwrap().undo_depth();
     // PLAN: assumed `DocView::open_replace` and `Find::{query, case_query, replacement}` keep their names (pdf-canvas-w14)
     {
@@ -1019,10 +1031,10 @@ fn replace_all_is_one_undo_step_and_counts_pages_whose_matches_had_no_paragraph(
     h.run_steps(3);
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.undo_depth(), depth + 1, "both pages are one undo step");
-    assert_ne!(doc.bytes, before, "the text changed");
+    assert_ne!(doc.working_bytes(), before, "the text changed");
     h.state_mut().undo(&egui::Context::default());
     let doc = h.state().session.get(id).unwrap();
-    assert_eq!((doc.undo_depth(), &doc.bytes), (depth, &before), "one undo puts both pages back");
+    assert_eq!((doc.undo_depth(), doc.working_bytes()), (depth, before), "one undo puts both pages back");
 }
 
 /// One page with an empty signature field `Approver`; `flags` is its `/Ff`.

@@ -3,7 +3,7 @@ use super::core::inspect;
 use super::core::{Inspector, load_options};
 use super::model::{Attachment, AttachmentSource, FontInfo, Layer, LayerItem, LayerRow, PageTransition, TransitionStyle};
 use super::navigation::{NameTreeSeen, text_string};
-use super::{AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, Object, ObjectId, catch_unwind};
+use super::{AssertUnwindSafe, Dictionary, Document, HashMap, HashSet, Object, ObjectId, catch_unwind};
 
 /// Decoded bytes read from an XFA form's configuration packet (or a whole-XDP `/XFA` stream) to
 /// find `dynamicRender`. Designer's packets are a few kilobytes; a whole XDP can hold the template.
@@ -37,7 +37,7 @@ impl<'a> Inspector<'a> {
     /// `/Trans` and `/Dur` of every page (ISO 32000-2 §12.4.4), in page order. Lenient: a value
     /// outside the spec's choices takes that entry's default, and a page with neither entry is
     /// not listed. Bounded by the page count.
-    pub(super) fn transitions(&self, info: &mut DocInfo) {
+    pub(super) fn transitions(&self, out: &mut Vec<PageTransition>) {
         for (page, &pid) in self.page_ids.iter().enumerate() {
             let Ok(d) = self.doc.get_dictionary(pid) else { continue };
             let display = d.get(b"Dur").ok().and_then(|o| self.resolve(o).as_float().ok()).filter(|s| s.is_finite() && *s >= 0.0);
@@ -77,7 +77,7 @@ impl<'a> Inspector<'a> {
                 t.scale = num(b"SS").filter(|s| *s > 0.0).unwrap_or(1.0);
                 t.opaque = matches!(tr.get(b"B").map(|o| self.resolve(o)), Ok(Object::Boolean(true)));
             }
-            info.transitions.push(t);
+            out.push(t);
         }
     }
 
@@ -86,7 +86,7 @@ impl<'a> Inspector<'a> {
     /// either one stream holding the whole XDP or an array of packet names and streams (ISO
     /// 32000-1 §12.7.8). Lenient: `None` when the packet is missing, unreadable or over
     /// `MAX_XFA_CONFIG_BYTES` decoded, or has no such element.
-    pub(super) fn xfa_dynamic_render(&self, xfa: &'a Object) -> Option<String> {
+    pub(super) fn xfa_dynamic_render(&self, xfa: &Object) -> Option<String> {
         let stream = match self.resolve(xfa) {
             Object::Array(items) => {
                 let at = items.iter().position(|o| matches!(self.resolve(o), Object::String(name, _) if name.as_slice() == b"config"))?;
@@ -219,7 +219,7 @@ impl<'a> Inspector<'a> {
     /// number of direct arrays, and each decode costs its full length before the cut.
     fn layer_order_rows(
         &self,
-        items: &'a [Object],
+        items: &[Object],
         depth: usize,
         index: &HashMap<ObjectId, usize>,
         seen: &mut HashSet<ObjectId>,
@@ -362,8 +362,9 @@ impl<'a> Inspector<'a> {
             .and_then(|d| d.get(b"EF").ok())
             .and_then(|o| self.dict(o))
             .and_then(|ef| ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok()))
-            .and_then(|f| match self.resolve(f) {
-                Object::Stream(s) => Some(self.embedded_size(s)),
+            .and_then(|f| match f {
+                Object::Reference(id) => self.doc.stream_meta(*id).ok().map(|(dict, raw_len)| self.embedded_size(&dict, raw_len)),
+                Object::Stream(s) => Some(self.embedded_size(&s.dict, s.content.len())),
                 _ => None,
             })
             .unwrap_or_default();
@@ -386,25 +387,23 @@ impl<'a> Inspector<'a> {
     /// unfiltered stream's bytes are the file, so they are counted; a filtered one would have to
     /// be decoded, so its declared size is taken as it stands. A size that is not a
     /// non-negative integer is not one.
-    fn embedded_size(&self, s: &lopdf::Stream) -> (Option<usize>, Option<usize>) {
-        let declared = s
-            .dict
+    fn embedded_size(&self, dict: &Dictionary, raw_len: usize) -> (Option<usize>, Option<usize>) {
+        let declared = dict
             .get(b"Params")
             .ok()
             .and_then(|p| self.dict(p))
             .and_then(|p| p.get(b"Size").ok())
             .and_then(|o| self.resolve(o).as_i64().ok())
             .and_then(|n| usize::try_from(n).ok());
-        let filtered = match s.dict.get(b"Filter").ok().map(|f| self.resolve(f)) {
+        let filtered = match dict.get(b"Filter").ok().map(|f| self.resolve(f)) {
             None | Some(Object::Null) => false,
             Some(Object::Array(filters)) => !filters.is_empty(),
             Some(_) => true,
         };
         if filtered {
-            return (declared.or(Some(s.content.len())), None);
+            return (declared.or(Some(raw_len)), None);
         }
-        let counted = s.content.len();
-        (Some(counted), declared.filter(|&n| n != counted))
+        (Some(raw_len), declared.filter(|&n| n != raw_len))
     }
 }
 

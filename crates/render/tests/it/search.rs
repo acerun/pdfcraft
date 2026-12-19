@@ -7,6 +7,7 @@ fn page(parts: &[&str]) -> PageText {
         line_of: vec![0; parts.len()],
         space_before: vec![false; parts.len()],
         truncated: false,
+        ..Default::default()
     }
 }
 

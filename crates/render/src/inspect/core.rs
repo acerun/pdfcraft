@@ -1,10 +1,11 @@
 use super::annotations::{FieldWalk, MAX_ANNOTATION_NAME_INDEX_BYTES, MAX_LINK_ATTACHMENT_TEXT_BYTES};
-use super::model::{Attachment, AttachmentSource, PageInfo, Portfolio, PortfolioView, Xfa};
+use super::model::{Attachment, AttachmentSource, DestView, FontInfo, PageInfo, PageTransition, Portfolio, PortfolioView, Xfa};
 use super::navigation::text_string;
 use super::{
-    Arc, AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, LazyStructure, LoadOptions, Object, ObjectId, OnceCell, OpenError,
-    Structure, catch_unwind,
+    Arc, AssertUnwindSafe, BTreeSet, Dictionary, DocInfo, Document, HashMap, HashSet, InspectOptions, LazyStructure, LoadOptions, Object, ObjectId,
+    OnceCell, OpenError, Structure, catch_unwind,
 };
+use crate::parsed::{ParsedPdf, RenderCancel};
 use std::cell::Cell;
 
 /// lopdf decodes object and cross-reference streams while it loads, with no limit unless one is
@@ -38,14 +39,13 @@ pub fn page_count(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<usize, 
         .map_err(|p| OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p))))
 }
 
-/// Inspect a document. Fails only if the renderer itself cannot open the file (or needs a
-/// password). Never panics: parser crashes are caught and reported.
-pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, OpenError> {
-    let pdf = crate::backend::open(bytes.clone(), password)?;
-    let mut info = DocInfo { file_size: bytes.len(), pdf_version: version_label(&format!("{:?}", pdf.version())), ..Default::default() };
+fn read_page_geometry(pdf: &craft_pdf::syntax::Pdf, cancel: Option<&RenderCancel>) -> Result<Vec<PageInfo>, OpenError> {
     let pages = catch_unwind(AssertUnwindSafe(|| {
         let mut out = Vec::new();
         for (i, page) in pdf.pages().iter().enumerate() {
+            if i & 255 == 0 && cancel.is_some_and(RenderCancel::is_cancelled) {
+                return Err(OpenError::Cancelled);
+            }
             let (w, h) = page.render_dimensions();
             let c = page.intersected_crop_box();
             let rotation = match page.rotation() {
@@ -59,49 +59,149 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
             let (w, h) = if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 { (w, h) } else { (612.0, 792.0) };
             out.push(PageInfo { width: w, height: h, label: (i + 1).to_string(), crop, rotation });
         }
-        out
+        Ok(out)
     }));
     match pages {
-        Ok(p) => info.pages = p,
-        Err(p) => return Err(OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p)))),
+        Ok(result) => result,
+        Err(p) => Err(OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p)))),
     }
+}
+
+/// Populate `tmp` using the lazy COS reader (reusing `cos` when supplied), falling back to
+/// `lopdf`'s compatibility loader if lazy structure reading fails or sees a different page count.
+fn fill_structure(
+    tmp: &mut DocInfo,
+    bytes: &Arc<Vec<u8>>,
+    cos: Option<&pdfcraft_cos::Document>,
+    password: Option<&str>,
+    options: &InspectOptions,
+) -> Result<(), String> {
+    // The lazy reader first; lopdf's repair/tolerance path when it can't expose the same
+    // page tree or an object a panel needs. No partial result is published.
+    let lazy = catch_unwind(AssertUnwindSafe(|| {
+        let doc = match cos {
+            Some(c) => LazyStructure::from_cos(c.clone()).ok()?,
+            None => LazyStructure::new(bytes.clone(), password).ok()?,
+        };
+        let mut t = DocInfo { file_size: tmp.file_size, pdf_version: tmp.pdf_version.clone(), pages: tmp.pages.clone(), ..Default::default() };
+        let inspector = Inspector::new(&doc);
+        if inspector.page_index.len() != t.pages.len() {
+            return None;
+        }
+        inspector.fill_with(&mut t, options);
+        (!doc.failed()).then_some(t)
+    }))
+    .ok()
+    .flatten();
+    if let Some(t) = lazy {
+        *tmp = t;
+        return Ok(());
+    }
+    let doc = Document::load_mem_with_options(bytes.as_slice(), load_options(password)).map_err(|e| e.to_string())?;
+    Inspector::new(&doc).fill_with(tmp, options);
+    Ok(())
+}
+
+/// Inspect a document using an already-open COS document when available, keeping the parsed
+/// renderer [`ParsedPdf`] so callers share it without reparsing. Honors [`InspectOptions`] for
+/// progressive opening. Fails only if the renderer itself cannot open the file (or needs a
+/// password), or if `cancel` requests cancellation. Never panics: parser crashes are caught and
+/// reported.
+pub fn inspect_with_cos(
+    bytes: Arc<Vec<u8>>,
+    cos: Option<&pdfcraft_cos::Document>,
+    password: Option<&str>,
+    options: &InspectOptions,
+    cancel: Option<&RenderCancel>,
+) -> Result<(DocInfo, Arc<ParsedPdf>), OpenError> {
+    let pdf = crate::backend::open_cancellable(bytes.clone(), password, cancel)?;
+    if cancel.is_some_and(RenderCancel::is_cancelled) {
+        return Err(OpenError::Cancelled);
+    }
+    let mut info = DocInfo { file_size: bytes.len(), pdf_version: version_label(&format!("{:?}", pdf.version())), ..Default::default() };
+    info.pages = read_page_geometry(&pdf, cancel)?;
     // Never silent: the pages of a file whose last update has no `/Prev` were found by rebuilding
     // its cross-reference data (`pdfcraft-cos` rebuilds it under the same conditions and logs it).
     let unlinked = pdf.rebuilt_unlinked_update();
-    let options = load_options(password);
-    // Geometry no longer needs the renderer parser. Do not overlap its allocations with
-    // structural inspection, including the compatibility fallback for damaged files.
-    drop(pdf);
-    inspect_structure(&mut info, |tmp| {
-        // The lazy reader first; lopdf's repair/tolerance path when it can't expose the same
-        // page tree or an object a panel needs. No partial result is published.
-        let lazy = catch_unwind(AssertUnwindSafe(|| {
-            let doc = LazyStructure::new(bytes.clone(), password).ok()?;
-            let mut t = DocInfo { pages: tmp.pages.clone(), ..Default::default() };
-            let inspector = Inspector::new(&doc);
-            if inspector.page_index.len() != t.pages.len() {
-                return None;
-            }
-            inspector.fill(&mut t);
-            (!doc.failed()).then_some(t)
-        }))
-        .ok()
-        .flatten();
-        if let Some(t) = lazy {
-            *tmp = t;
-            return Ok(());
-        }
-        let doc = Document::load_mem_with_options(&bytes, options).map_err(|e| e.to_string())?;
-        Inspector::new(&doc).fill(tmp);
-        Ok(())
-    });
+    let parsed = ParsedPdf::from_pdf(bytes.clone(), pdf);
+    if cancel.is_some_and(RenderCancel::is_cancelled) {
+        return Err(OpenError::Cancelled);
+    }
+    inspect_structure(&mut info, |tmp| fill_structure(tmp, &bytes, cos, password, options));
+    if cancel.is_some_and(RenderCancel::is_cancelled) {
+        return Err(OpenError::Cancelled);
+    }
     if info.pages.is_empty() {
         return Err(OpenError::Invalid("the document has no pages".into()));
     }
     if unlinked {
         info.warnings.push(UNLINKED_UPDATE.into());
     }
-    Ok(info)
+    Ok((info, parsed))
+}
+
+/// Inspect a document and keep the parsed renderer [`ParsedPdf`] so callers can share it without
+/// reparsing. Fails only if the renderer itself cannot open the file (or needs a password), or if
+/// `cancel` requests cancellation. Never panics: parser crashes are caught and reported.
+pub fn inspect_with_parsed(
+    bytes: Arc<Vec<u8>>,
+    password: Option<&str>,
+    cancel: Option<&RenderCancel>,
+) -> Result<(DocInfo, Arc<ParsedPdf>), OpenError> {
+    inspect_with_cos(bytes, None, password, &InspectOptions::full(), cancel)
+}
+
+/// Perform structure inspection without opening the renderer (`hayro`), reusing `cos` when
+/// available (falling back to `lopdf` if lazy structure reading fails). Seeds the returned
+/// [`DocInfo`] with `pages` and populates structure metadata according to `options`.
+pub fn inspect_structure_full(
+    bytes: &Arc<Vec<u8>>,
+    cos: Option<&pdfcraft_cos::Document>,
+    password: Option<&str>,
+    pages: &[PageInfo],
+    options: &InspectOptions,
+) -> Result<DocInfo, String> {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut tmp = DocInfo { file_size: bytes.len(), pages: pages.to_vec(), ..Default::default() };
+        fill_structure(&mut tmp, bytes, cos, password, options)?;
+        Ok::<_, String>(tmp)
+    }));
+    match result {
+        Ok(res) => res,
+        Err(p) => Err(format!("Document structure inspection crashed: {}", crate::raster::panic_message(&p))),
+    }
+}
+
+/// Extract document fonts lazily on demand from an already-open COS document
+/// (used when initial inspection ran with [`InspectOptions::skip_fonts`]).
+pub fn inspect_fonts_from_cos(cos: &pdfcraft_cos::Document) -> Vec<FontInfo> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(doc) = LazyStructure::from_cos(cos.clone()) else { return Vec::new() };
+        let inspector = Inspector::new(&doc);
+        let mut fonts = Vec::new();
+        inspector.fonts(&mut fonts);
+        fonts
+    }))
+    .unwrap_or_default()
+}
+
+/// Extract page transitions (`/Trans` and `/Dur`) lazily on demand from an already-open COS
+/// document (used when initial inspection ran with [`InspectOptions::skip_transitions`]).
+pub fn inspect_transitions_from_cos(cos: &pdfcraft_cos::Document) -> Vec<PageTransition> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(doc) = LazyStructure::from_cos(cos.clone()) else { return Vec::new() };
+        let inspector = Inspector::new(&doc);
+        let mut transitions = Vec::new();
+        inspector.transitions(&mut transitions);
+        transitions
+    }))
+    .unwrap_or_default()
+}
+
+/// Inspect a document. Fails only if the renderer itself cannot open the file (or needs a
+/// password). Never panics: parser crashes are caught and reported.
+pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+    inspect_with_parsed(bytes, password, None).map(|(info, _)| info)
 }
 
 /// The warning for a file whose pages were found by rebuilding its cross-reference data because its
@@ -138,9 +238,15 @@ pub(super) struct Inspector<'a> {
     pub(super) doc: &'a dyn Structure,
     pub(super) page_ids: Vec<ObjectId>,
     pub(super) page_index: HashMap<ObjectId, usize>,
-    /// Named destinations (`/Names /Dests` tree), keyed by raw string bytes, built once.
-    /// Looking each name up by walking the tree was O(links × names): minutes on manuals.
-    pub(super) named: HashMap<Vec<u8>, &'a Object>,
+    /// Root dictionary of the `/Names /Dests` name tree, resolved lazily on demand.
+    pub(super) dests_root: Option<&'a Dictionary>,
+    /// Named destinations (`/Names /Dests` tree), keyed by raw string bytes, populated lazily on
+    /// bulk scans so single lookups use O(log N) `/Limits` binary search without walking the tree.
+    pub(super) named_full: OnceCell<HashMap<Vec<u8>, &'a Object>>,
+    /// Whether destination lookups should materialize `named_full` for O(1) bulk access.
+    pub(super) bulk_named: Cell<bool>,
+    /// Count of non-bulk named-destination lookups performed on this inspector.
+    pub(super) named_lookups: Cell<usize>,
     /// The page of each annotation (the first page that lists it), built when a field's widget
     /// has no `/P`. Searching every page's `/Annots` for each such field was O(fields ×
     /// annotations): a second on a form of 8,000 fields.
@@ -172,7 +278,10 @@ impl<'a> Inspector<'a> {
             doc,
             page_ids,
             page_index,
-            named: HashMap::new(),
+            dests_root: None,
+            named_full: OnceCell::new(),
+            bulk_named: Cell::new(false),
+            named_lookups: Cell::new(0),
             annotation_pages: OnceCell::new(),
             annotation_names: OnceCell::new(),
             annotation_name_budget: Cell::new(MAX_ANNOTATION_NAME_INDEX_BYTES),
@@ -180,14 +289,13 @@ impl<'a> Inspector<'a> {
             field_actions: false.into(),
             parent_widgets: OnceCell::new(),
         };
-        let mut named = HashMap::new();
-        if let Some(tree) =
-            doc.catalog().ok().and_then(|c| c.get(b"Names").ok()).and_then(|o| me.dict(o)).and_then(|n| n.get(b"Dests").ok()).and_then(|o| me.dict(o))
-        {
-            let mut key_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
-            me.name_tree_raw(tree, &mut HashSet::new(), 0, &mut named, &mut key_budget);
-        }
-        me.named = named;
+        me.dests_root = doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"Names").ok())
+            .and_then(|o| me.dict(o))
+            .and_then(|n| n.get(b"Dests").ok())
+            .and_then(|o| me.dict(o));
         me
     }
 
@@ -195,34 +303,17 @@ impl<'a> Inspector<'a> {
     /// page labels, bookmarks, annotations, transitions, form fields, XFA kind (dynamic when it
     /// must be laid out from its template, else static), layers, fonts, attachments (and, for a
     /// PDF portfolio, how it presents them), JavaScript and the opening destination.
+    #[cfg(test)]
     pub(super) fn fill(&self, info: &mut DocInfo) {
+        self.fill_with(info, &InspectOptions::full());
+    }
+
+    /// Reads what `info` holds beyond the page list, honoring [`InspectOptions`] to skip fonts,
+    /// transitions, or off-window page annotations during progressive opening.
+    pub(super) fn fill_with(&self, info: &mut DocInfo, options: &InspectOptions) {
         // lopdf drops /Encrypt from the trailer once it has decrypted the file.
         info.encrypted = self.doc.encrypted();
-        if let Some(d) = self.doc.trailer().get(b"Info").ok().and_then(|o| self.dict(o)) {
-            info.title = self.text(d, b"Title");
-            info.author = self.text(d, b"Author");
-            info.subject = self.text(d, b"Subject");
-            info.keywords = self.text(d, b"Keywords");
-            info.creator = self.text(d, b"Creator");
-            info.producer = self.text(d, b"Producer");
-            const STANDARD: [&[u8]; 9] =
-                [b"Title", b"Author", b"Subject", b"Keywords", b"Creator", b"Producer", b"CreationDate", b"ModDate", b"Trapped"];
-            // The same rule as the engine's list after an edit (`pdfcraft_organize::custom_info`,
-            // trimmed and without empty values): text strings only, so a name value is not a
-            // custom property, and the cap counts listed entries.
-            info.custom = d
-                .iter()
-                .filter(|(k, _)| !STANDARD.contains(&k.as_slice()))
-                .filter_map(|(k, v)| match self.resolve(v) {
-                    Object::String(bytes, _) => {
-                        let v = text_string(bytes).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
-                        (!v.is_empty()).then(|| (String::from_utf8_lossy(k).into_owned(), v))
-                    }
-                    _ => None,
-                })
-                .take(256)
-                .collect();
-        }
+        self.fill_info_dict(info);
         let Ok(catalog) = self.doc.catalog() else { return };
         info.tagged = catalog
             .get(b"MarkInfo")
@@ -242,69 +333,34 @@ impl<'a> Inspector<'a> {
             Ok(Object::String(bytes, _)) if bytes.len() <= crate::MAX_URI_BASE_BYTES => std::str::from_utf8(bytes).ok().map(str::to_owned),
             _ => None,
         });
+        // Resolve `/OpenAction` before scanning annotations so a progressive page window can
+        // automatically include `open_dest` ± 2 pages.
+        if let Ok(action) = catalog.get(b"OpenAction") {
+            if let Some(dict) = self.dict(action)
+                && dict.get(b"S").ok().and_then(|o| self.resolve(o).as_name().ok()) == Some(&b"JavaScript"[..])
+            {
+                info.has_javascript = true;
+            }
+            info.open_dest = self.open_dest(action);
+        }
+        let page_window = self.effective_page_window(options, info.open_dest);
+        self.bulk_named.set(page_window.is_none());
         let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
         if let Some(first) = catalog.get(b"Outlines").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(b"First").ok()) {
             (info.outline, info.outline_more) = self.outline_window(first, &mut text_budget);
         }
-        self.annotations(info, &mut text_budget);
-        self.transitions(info);
-        let mut walk = FieldWalk::default();
-        if let Some(form) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o))
-            && let Ok(fields) = form.get(b"Fields").and_then(|o| self.resolve(o).as_array())
-        {
-            walk.roots = fields.iter().filter_map(|f| if let Object::Reference(id) = f { Some(*id) } else { None }).collect();
-            for f in fields {
-                self.field(f, None, &mut info.fields, &mut walk, 0);
-            }
+        let widget_annots = self.annotations(info, &mut text_budget, page_window.as_ref());
+        if !options.skip_transitions {
+            self.transitions(&mut info.transitions);
         }
-        // Widgets no `/Fields` entry reaches are fields too (Acrobat and the browsers fill them);
-        // each is adopted through its topmost unlisted `/Parent`, so a split field stays one.
-        for &pid in &self.page_ids {
-            let Ok(page_dict) = self.doc.get_dictionary(pid) else { continue };
-            let Ok(Object::Array(annots)) = page_dict.get(b"Annots").map(|o| self.resolve(o)) else { continue };
-            for a in annots {
-                let Some(d) = self.dict(a) else { continue };
-                if self.name(d, b"Subtype").as_deref() != Some("Widget")
-                    || (d.get(b"FT").is_err() && d.get(b"T").is_err() && d.get(b"Parent").is_err())
-                {
-                    continue;
-                }
-                if let Object::Reference(id) = a
-                    && let Some(root) = self.unlisted_field(*id, &walk.seen)
-                {
-                    self.field(&Object::Reference(root), None, &mut info.fields, &mut walk, 0);
-                }
-            }
-        }
-        info.has_javascript |= info.fields.iter().any(|f| f.has_actions) || self.field_actions.get();
-        let needs_rendering = catalog.get(b"NeedsRendering").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false);
-        if let Some(xfa) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o)).and_then(|form| form.get(b"XFA").ok()) {
-            // A form with no fields is taken to be laid out from its template, unless its
-            // configuration says it is a static form (#3180): Designer writes
-            // `<dynamicRender>forbidden</dynamicRender>` for one, whose pages are the form.
-            let render = self.xfa_dynamic_render(xfa);
-            let static_form = render.as_deref() == Some("forbidden");
-            // A form a viewer saved with its pages drawn, whose configuration says it must be
-            // rendered dynamically, is laid out from its template too: its fields live there.
-            // Not once it is signed: the signature covers the pages as saved (the xfa crate's
-            // `is_dynamic` keeps the same rule).
-            let signed = self.signed_form(catalog);
-            let required = render.as_deref() == Some("required") && !signed;
-            // Whether the AcroForm lists any field, as the xfa crate's `has_fields` reads it, so
-            // both call the same forms dynamic: fields nested too deep to read through count.
-            let listed = catalog
-                .get(b"AcroForm")
-                .ok()
-                .and_then(|o| self.dict(o))
-                .and_then(|f| f.get(b"Fields").ok())
-                .and_then(|f| self.resolve(f).as_array().ok())
-                .is_some_and(|a| !a.is_empty());
-            info.xfa = Some(if needs_rendering || required || (!listed && !static_form) { Xfa::Dynamic } else { Xfa::Static });
-        }
+        self.collect_fields(catalog, &widget_annots, info);
+        info.xfa = self.detect_xfa(catalog);
         self.layers(catalog, &mut info.layers);
         info.layer_groups = self.layer_groups(catalog);
         info.layer_order = self.layer_order(catalog, &info.layers);
-        self.fonts(&mut info.fonts);
+        if !options.skip_fonts {
+            self.fonts(&mut info.fonts);
+        }
         if let Some(names) = catalog.get(b"Names").ok().and_then(|o| self.dict(o)) {
             if let Some(ef) = names.get(b"EmbeddedFiles").ok().and_then(|o| self.dict(o)) {
                 let mut seen = HashSet::new();
@@ -317,13 +373,92 @@ impl<'a> Inspector<'a> {
             info.has_javascript |= names.get(b"JavaScript").is_ok();
         }
         info.portfolio = catalog.get(b"Collection").ok().and_then(|o| self.dict(o)).map(|c| self.portfolio(c, &info.attachments));
-        if let Ok(action) = catalog.get(b"OpenAction")
-            && let Some(dict) = self.dict(action)
-            && dict.get(b"S").ok().and_then(|o| self.resolve(o).as_name().ok()) == Some(&b"JavaScript"[..])
+    }
+
+    fn fill_info_dict(&self, info: &mut DocInfo) {
+        let Some(d) = self.doc.trailer().get(b"Info").ok().and_then(|o| self.dict(o)) else { return };
+        info.title = self.text(d, b"Title");
+        info.author = self.text(d, b"Author");
+        info.subject = self.text(d, b"Subject");
+        info.keywords = self.text(d, b"Keywords");
+        info.creator = self.text(d, b"Creator");
+        info.producer = self.text(d, b"Producer");
+        const STANDARD: [&[u8]; 9] = [b"Title", b"Author", b"Subject", b"Keywords", b"Creator", b"Producer", b"CreationDate", b"ModDate", b"Trapped"];
+        // The same rule as the engine's list after an edit (`pdfcraft_organize::custom_info`,
+        // trimmed and without empty values): text strings only, so a name value is not a
+        // custom property, and the cap counts listed entries.
+        info.custom = d
+            .iter()
+            .filter(|(k, _)| !STANDARD.contains(&k.as_slice()))
+            .filter_map(|(k, v)| match self.resolve(v) {
+                Object::String(bytes, _) => {
+                    let v = text_string(bytes).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+                    (!v.is_empty()).then(|| (String::from_utf8_lossy(k).into_owned(), v))
+                }
+                _ => None,
+            })
+            .take(256)
+            .collect();
+    }
+
+    fn effective_page_window(&self, options: &InspectOptions, open_dest: Option<(usize, DestView)>) -> Option<BTreeSet<usize>> {
+        let mut window = options.page_window.clone()?;
+        if let Some((page, _)) = open_dest
+            && let Some(last) = self.page_ids.len().checked_sub(1)
         {
-            info.has_javascript = true;
+            let start = page.saturating_sub(2);
+            let end = page.saturating_add(2).min(last);
+            for p in start..=end {
+                window.insert(p);
+            }
         }
-        info.open_dest = catalog.get(b"OpenAction").ok().and_then(|o| self.open_dest(o));
+        Some(window)
+    }
+
+    fn collect_fields(&self, catalog: &Dictionary, widget_annots: &[ObjectId], info: &mut DocInfo) {
+        let mut walk = FieldWalk::default();
+        if let Some(form) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o))
+            && let Ok(fields) = form.get(b"Fields").and_then(|o| self.resolve(o).as_array())
+        {
+            walk.roots = fields.iter().filter_map(|f| if let Object::Reference(id) = f { Some(*id) } else { None }).collect();
+            for f in fields {
+                self.field(f, None, &mut info.fields, &mut walk, 0);
+            }
+        }
+        // Widgets no `/Fields` entry reaches are fields too (Acrobat and the browsers fill them);
+        // each is adopted through its topmost unlisted `/Parent`, so a split field stays one.
+        for &id in widget_annots {
+            if let Some(root) = self.unlisted_field(id, &walk.seen) {
+                self.field(&Object::Reference(root), None, &mut info.fields, &mut walk, 0);
+            }
+        }
+        info.has_javascript |= info.fields.iter().any(|f| f.has_actions) || self.field_actions.get();
+    }
+
+    fn detect_xfa(&self, catalog: &Dictionary) -> Option<Xfa> {
+        let needs_rendering = catalog.get(b"NeedsRendering").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false);
+        let xfa = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o)).and_then(|form| form.get(b"XFA").ok())?;
+        // A form with no fields is taken to be laid out from its template, unless its
+        // configuration says it is a static form (#3180): Designer writes
+        // `<dynamicRender>forbidden</dynamicRender>` for one, whose pages are the form.
+        let render = self.xfa_dynamic_render(xfa);
+        let static_form = render.as_deref() == Some("forbidden");
+        // A form a viewer saved with its pages drawn, whose configuration says it must be
+        // rendered dynamically, is laid out from its template too: its fields live there.
+        // Not once it is signed: the signature covers the pages as saved (the xfa crate's
+        // `is_dynamic` keeps the same rule).
+        let signed = self.signed_form(catalog);
+        let required = render.as_deref() == Some("required") && !signed;
+        // Whether the AcroForm lists any field, as the xfa crate's `has_fields` reads it, so
+        // both call the same forms dynamic: fields nested too deep to read through count.
+        let listed = catalog
+            .get(b"AcroForm")
+            .ok()
+            .and_then(|o| self.dict(o))
+            .and_then(|f| f.get(b"Fields").ok())
+            .and_then(|f| self.resolve(f).as_array().ok())
+            .is_some_and(|a| !a.is_empty());
+        Some(if needs_rendering || required || (!listed && !static_form) { Xfa::Dynamic } else { Xfa::Static })
     }
 
     /// Whether the form holds a signature field with a value, read as the xfa crate's
@@ -331,7 +466,7 @@ impl<'a> Inspector<'a> {
     /// AcroForm's `/Fields`, the field type inherited from the parent, and a tree deeper than 32
     /// fields or larger than 10,000 taken as signed. A form too big to read through is then left
     /// as saved rather than laid out again over a signature.
-    pub(super) fn signed_form(&self, catalog: &'a Dictionary) -> bool {
+    pub(super) fn signed_form(&self, catalog: &Dictionary) -> bool {
         let Some(acro) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o)) else { return false };
         let Some(fields) = acro.get(b"Fields").ok().and_then(|f| self.resolve(f).as_array().ok()) else { return false };
         // (field, signature type inherited, depth)
@@ -380,7 +515,10 @@ impl<'a> Inspector<'a> {
     }
 
     /// The object a reference points at, or `o` itself for a direct object or a broken reference.
-    pub(super) fn resolve(&self, o: &'a Object) -> &'a Object {
+    pub(super) fn resolve<'b>(&self, o: &'b Object) -> &'b Object
+    where
+        'a: 'b,
+    {
         self.doc.dereference(o).map(|(_, o)| o).unwrap_or(o)
     }
 
@@ -390,7 +528,10 @@ impl<'a> Inspector<'a> {
         self.doc.dereference(o).ok().and_then(|(id, _)| id)
     }
 
-    pub(super) fn dict(&self, o: &'a Object) -> Option<&'a Dictionary> {
+    pub(super) fn dict<'b>(&self, o: &'b Object) -> Option<&'b Dictionary>
+    where
+        'a: 'b,
+    {
         match self.resolve(o) {
             Object::Dictionary(d) => Some(d),
             Object::Stream(s) => Some(&s.dict),
@@ -614,5 +755,327 @@ mod unlinked_update_tests {
         assert_eq!(linked.pages.len(), 3);
         assert!(linked.warnings.is_empty(), "{:?}", linked.warnings);
         assert!(!pdfcraft_cos::Document::open(bytes).expect("cos opens it").rebuilt_unlinked_update());
+    }
+}
+
+#[cfg(test)]
+mod progressive_and_named_dest_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    use super::{
+        DestView, InspectOptions, Inspector, LazyStructure, inspect, inspect_fonts_from_cos, inspect_structure_full, inspect_transitions_from_cos,
+        inspect_with_cos,
+    };
+
+    #[test]
+    fn progressive_inspect_skips_fonts_transitions_and_off_window_pages_while_full_matches_legacy() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let rect = || vec![10.into(), 10.into(), 80.into(), 30.into()];
+
+        let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let ef_stream = doc.add_object(Stream::new(dictionary! { "Type" => "EmbeddedFile" }, b"hello attachment".to_vec()));
+        let ef_spec = doc.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal("readme.txt"),
+            "EF" => dictionary! { "F" => ef_stream },
+        });
+
+        let mut page_ids = Vec::new();
+        for _ in 0..8 {
+            page_ids.push(doc.new_object_id());
+        }
+
+        let listed_field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("listed"),
+            "Rect" => rect(),
+            "P" => page_ids[0],
+        });
+        let unlisted_p0 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("unlisted_p0"),
+            "Rect" => rect(),
+            "P" => page_ids[0],
+        });
+        let unlisted_p1 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("unlisted_p1"),
+            "Rect" => rect(),
+            "P" => page_ids[1],
+        });
+        let comment_p0 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => rect(),
+            "Contents" => Object::string_literal("note on page 0"),
+        });
+        let comment_p1 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => rect(),
+            "Contents" => Object::string_literal("note on page 1"),
+        });
+        let comment_p3 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => rect(),
+            "Contents" => Object::string_literal("note on page 3"),
+        });
+        let comment_p5 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => rect(),
+            "Contents" => Object::string_literal("note on page 5"),
+        });
+        let link_p0 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => rect(),
+            "Dest" => vec![page_ids[2].into(), Object::Name(b"Fit".to_vec())],
+        });
+        let link_p1 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => rect(),
+            "Dest" => vec![page_ids[4].into(), Object::Name(b"Fit".to_vec())],
+        });
+
+        for (i, &pid) in page_ids.iter().enumerate() {
+            let mut page = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            };
+            match i {
+                0 => {
+                    page.set("Resources", dictionary! { "Font" => dictionary! { "F1" => font } });
+                    page.set("Trans", dictionary! { "S" => "Fade" });
+                    page.set("Annots", vec![comment_p0.into(), link_p0.into(), unlisted_p0.into(), listed_field.into()]);
+                }
+                1 => {
+                    page.set("Trans", dictionary! { "S" => "Dissolve" });
+                    page.set("Annots", vec![comment_p1.into(), link_p1.into(), unlisted_p1.into()]);
+                }
+                3 => {
+                    page.set("Annots", vec![comment_p3.into()]);
+                }
+                5 => {
+                    page.set("Annots", vec![comment_p5.into()]);
+                }
+                _ => {}
+            }
+            doc.objects.insert(pid, page.into());
+        }
+        doc.objects.insert(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => page_ids.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+                "Count" => page_ids.len() as i64,
+            }
+            .into(),
+        );
+        let outline_item = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Chapter 1"),
+            "Dest" => vec![page_ids[2].into(), Object::Name(b"Fit".to_vec())],
+        });
+        let outlines = doc.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => outline_item,
+            "Last" => outline_item,
+            "Count" => 1,
+        });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OpenAction" => vec![page_ids[5].into(), Object::Name(b"Fit".to_vec())],
+            "Outlines" => outlines,
+            "AcroForm" => dictionary! { "Fields" => vec![listed_field.into()] },
+            "Names" => dictionary! {
+                "EmbeddedFiles" => dictionary! {
+                    "Names" => vec![Object::string_literal("readme.txt"), ef_spec.into()],
+                },
+            },
+        });
+        doc.trailer.set("Root", catalog);
+
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let bytes = Arc::new(raw);
+        let cos = pdfcraft_cos::Document::open(bytes.clone()).unwrap();
+
+        let (prog, _) = inspect_with_cos(bytes.clone(), Some(&cos), None, &InspectOptions::progressive(BTreeSet::from([0])), None).unwrap();
+        assert!(prog.fonts.is_empty(), "progressive scan must skip fonts");
+        assert!(prog.transitions.is_empty(), "progressive scan must skip transitions");
+        assert_eq!(prog.open_dest, Some((5, DestView::Fit)));
+        let prog_comment_pages: BTreeSet<usize> = prog.annotations.iter().map(|a| a.page).collect();
+        assert_eq!(prog_comment_pages, BTreeSet::from([0, 3, 5]), "initial page 0 plus open_dest 5 +/- 2 excludes page 1");
+        assert_eq!(prog.links.len(), 1);
+        assert_eq!(prog.links[0].page, 0);
+        let prog_field_names: BTreeSet<&str> = prog.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(prog_field_names, BTreeSet::from(["listed", "unlisted_p0"]));
+        assert_eq!(prog.outline.len(), 1);
+        assert_eq!(prog.attachments.len(), 1);
+
+        let (full_cos, _) = inspect_with_cos(bytes.clone(), Some(&cos), None, &InspectOptions::full(), None).unwrap();
+        let legacy = inspect(bytes.clone(), None).unwrap();
+        assert_eq!(format!("{full_cos:?}"), format!("{legacy:?}"));
+
+        let stage2 = inspect_structure_full(&bytes, Some(&cos), None, &prog.pages, &InspectOptions::full()).unwrap();
+        assert_eq!(stage2.file_size, bytes.len());
+        assert_eq!(stage2.annotations.len(), legacy.annotations.len());
+        assert_eq!(stage2.links.len(), legacy.links.len());
+        assert_eq!(stage2.fields.len(), legacy.fields.len());
+        assert_eq!(stage2.fonts, legacy.fonts);
+        assert_eq!(stage2.transitions, legacy.transitions);
+        assert_eq!(stage2.open_dest, legacy.open_dest);
+        assert_eq!(stage2.outline.len(), legacy.outline.len());
+        assert_eq!(stage2.attachments.len(), legacy.attachments.len());
+
+        let lazy_fonts = inspect_fonts_from_cos(&cos);
+        let lazy_transitions = inspect_transitions_from_cos(&cos);
+        assert!(!lazy_fonts.is_empty());
+        assert_eq!(lazy_fonts, legacy.fonts);
+        assert_eq!(lazy_transitions.len(), 2);
+        assert_eq!(lazy_transitions, legacy.transitions);
+    }
+
+    #[test]
+    fn lazy_named_dest_binary_search_matches_full_tree() {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let mut page_ids = Vec::new();
+        for _ in 0..4 {
+            let pid = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            });
+            page_ids.push(pid);
+        }
+        doc.objects.insert(
+            pages_id,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => page_ids.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+                "Count" => page_ids.len() as i64,
+            }
+            .into(),
+        );
+
+        // 4 intermediate nodes × 4 leaves × 8 keys = 128 named destinations with valid /Limits.
+        let mut intermediate_ids = Vec::new();
+        for group in 0..4usize {
+            let mut leaf_ids = Vec::new();
+            for leaf in 0..4usize {
+                let start = (group * 4 + leaf) * 8;
+                let end = start + 7;
+                let mut names = Vec::new();
+                for idx in start..=end {
+                    let key = format!("d{idx:03}");
+                    let dest = Object::Array(vec![
+                        page_ids[idx % 4].into(),
+                        Object::Name(b"XYZ".to_vec()),
+                        Object::Integer(idx as i64),
+                        Object::Integer(500),
+                        Object::Integer(0),
+                    ]);
+                    names.push(Object::string_literal(key));
+                    names.push(dest);
+                }
+                let leaf_id = doc.add_object(dictionary! {
+                    "Limits" => vec![Object::string_literal(format!("d{start:03}")), Object::string_literal(format!("d{end:03}"))],
+                    "Names" => names,
+                });
+                leaf_ids.push(leaf_id);
+            }
+            let group_start = group * 32;
+            let group_end = group_start + 31;
+            let mid_id = doc.add_object(dictionary! {
+                "Limits" => vec![Object::string_literal(format!("d{group_start:03}")), Object::string_literal(format!("d{group_end:03}"))],
+                "Kids" => leaf_ids.into_iter().map(Object::Reference).collect::<Vec<_>>(),
+            });
+            intermediate_ids.push(mid_id);
+        }
+        let dests_root = doc.add_object(dictionary! {
+            "Kids" => intermediate_ids.into_iter().map(Object::Reference).collect::<Vec<_>>(),
+        });
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Names" => dictionary! { "Dests" => dests_root },
+        });
+        doc.trailer.set("Root", catalog);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let bytes = Arc::new(raw);
+
+        // Single lookup must stay O(log N): never materialize `named_full` or load all 20 tree nodes.
+        let lazy_single = LazyStructure::new(bytes.clone(), None).unwrap();
+        let insp_single = Inspector::new(&lazy_single);
+        assert!(insp_single.named_full.get().is_none(), "Inspector::new must not eagerly walk /Names /Dests");
+        let loaded_before = lazy_single.loaded_object_count();
+        let hit = insp_single.lookup_named_dest(b"d057", false).expect("d057 found");
+        assert_eq!(insp_single.dest(hit, 0), Some((57 % 4, DestView::Xyz { left: Some(57.0), top: Some(500.0), zoom: None })));
+        assert!(insp_single.named_full.get().is_none(), "non-bulk binary search must not populate named_full");
+        assert!(
+            lazy_single.loaded_object_count() - loaded_before < 12,
+            "binary search loaded too many tree nodes: {}",
+            lazy_single.loaded_object_count() - loaded_before
+        );
+        for missing in [b"a000".as_slice(), b"d057x", b"z999"] {
+            assert!(insp_single.lookup_named_dest(missing, false).is_none());
+        }
+
+        // Every key must match between binary search (bulk_mode=false) and full tree (bulk_mode=true).
+        let lazy_bulk = LazyStructure::new(bytes, None).unwrap();
+        let insp_bulk = Inspector::new(&lazy_bulk);
+        for idx in 0..128usize {
+            let key = format!("d{idx:03}");
+            let via_search = insp_single.lookup_named_dest(key.as_bytes(), false).and_then(|o| insp_single.dest(o, 0));
+            let via_bulk = insp_bulk.lookup_named_dest(key.as_bytes(), true).and_then(|o| insp_bulk.dest(o, 0));
+            let expected = Some((idx % 4, DestView::Xyz { left: Some(idx as f32), top: Some(500.0), zoom: None }));
+            assert_eq!(via_search, expected, "binary search mismatch for {key}");
+            assert_eq!(via_bulk, expected, "bulk lookup mismatch for {key}");
+        }
+        assert!(insp_bulk.named_full.get().is_some());
+
+        // Fallback when /Limits are missing or unsorted still resolves every key.
+        for unsorted in [false, true] {
+            let mut d = Document::with_version("1.7");
+            let p_root = d.new_object_id();
+            let p0 =
+                d.add_object(dictionary! { "Type" => "Page", "Parent" => p_root, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
+            let p1 =
+                d.add_object(dictionary! { "Type" => "Page", "Parent" => p_root, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
+            d.objects.insert(p_root, dictionary! { "Type" => "Pages", "Kids" => vec![p0.into(), p1.into()], "Count" => 2 }.into());
+            let mut k0 = dictionary! { "Names" => vec![Object::string_literal("z"), vec![p0.into(), Object::Name(b"Fit".to_vec())].into()] };
+            let mut k1 = dictionary! { "Names" => vec![Object::string_literal("a"), vec![p1.into(), Object::Name(b"Fit".to_vec())].into()] };
+            if unsorted {
+                k0.set("Limits", vec![Object::string_literal("m"), Object::string_literal("z")]);
+                k1.set("Limits", vec![Object::string_literal("a"), Object::string_literal("l")]);
+            }
+            let kid0 = d.add_object(k0);
+            let kid1 = d.add_object(k1);
+            let root = d.add_object(dictionary! { "Kids" => vec![kid0.into(), kid1.into()] });
+            let cat = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => p_root, "Names" => dictionary! { "Dests" => root } });
+            d.trailer.set("Root", cat);
+            let mut out = Vec::new();
+            d.save_to(&mut out).unwrap();
+            let lazy = LazyStructure::new(Arc::new(out), None).unwrap();
+            let insp = Inspector::new(&lazy);
+            assert_eq!(insp.lookup_named_dest(b"z", false).and_then(|o| insp.dest(o, 0)), Some((0, DestView::Fit)));
+            assert_eq!(insp.lookup_named_dest(b"a", false).and_then(|o| insp.dest(o, 0)), Some((1, DestView::Fit)));
+        }
     }
 }

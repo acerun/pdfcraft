@@ -249,7 +249,7 @@ impl PdfCraftApp {
         }
         let up = self.session.print_text_up(id, &pages);
         let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), config);
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), config);
         self.print_draft.crops = doc
             .info
             .pages
@@ -267,6 +267,7 @@ impl PdfCraftApp {
                     scale: (1000.0 / w.max(h) as f32).clamp(0.1, 4.0),
                     tag: 0,
                     preview: false,
+                    ..Default::default()
                 });
                 let [u0, v0, u1, v1] = crate::zoom_snap::ink_bounds(out.width as usize, out.height as usize, &out.rgba)?;
                 // Image rows run down from the top; display space runs up. Half a millimetre of slack.

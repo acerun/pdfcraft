@@ -477,27 +477,70 @@ pub(super) fn listing_path(doc: &Document, field: ObjRef) -> Vec<ObjRef> {
     path
 }
 
-fn enumerate_tracking(doc: &Document, track: Option<(ObjRef, &mut Vec<ObjRef>)>) -> (Vec<Field>, usize) {
-    let _ = FORM_READS.try_with(|n| n.set(n.get().saturating_add(1)));
-    let af = acroform(doc);
+/// Page-level annotation index collected in a single pass over all pages.
+struct PageAnnots {
+    pages: Vec<ObjRef>,
+    page_of: std::collections::HashMap<ObjRef, usize>,
+    annot_index: std::collections::HashMap<ObjRef, usize>,
+    by_parent: std::collections::HashMap<ObjRef, Vec<ObjRef>>,
+    widget_candidates: Vec<ObjRef>,
+}
+
+fn collect_page_annots(doc: &Document) -> PageAnnots {
     let mut page_of = std::collections::HashMap::new();
     let mut annot_index = std::collections::HashMap::new();
     let mut by_parent: std::collections::HashMap<ObjRef, Vec<ObjRef>> = std::collections::HashMap::new();
+    let mut widget_candidates = Vec::new();
     let pages = page_refs(doc);
     for (i, p) in pages.iter().enumerate() {
-        if let Some(a) = doc.get(*p).as_dict().and_then(|d| d.get(b"Annots").cloned()) {
-            for (k, e) in doc.resolve(&a).as_array().into_iter().flatten().enumerate() {
-                if let Some(r) = e.as_ref()
-                    && let std::collections::hash_map::Entry::Vacant(slot) = page_of.entry(r)
-                {
-                    slot.insert(i);
-                    annot_index.insert(r, k);
-                    if let Some(parent) = widget_parent(doc, r) {
-                        by_parent.entry(parent).or_default().push(r);
-                    }
-                }
+        let page_obj = doc.get(*p);
+        let Some(annots_entry) = page_obj.as_dict().and_then(|d| d.get(b"Annots")) else { continue };
+        let resolved;
+        let annots = match annots_entry {
+            Object::Array(a) => a.as_slice(),
+            other => {
+                resolved = doc.resolve(other);
+                let Some(a) = resolved.as_array() else { continue };
+                a.as_slice()
+            }
+        };
+        for (k, e) in annots.iter().enumerate() {
+            let Some(r) = e.as_ref() else { continue };
+            let std::collections::hash_map::Entry::Vacant(slot) = page_of.entry(r) else { continue };
+            slot.insert(i);
+            annot_index.insert(r, k);
+            let obj = doc.get(r);
+            let Some(d) = obj.as_dict() else { continue };
+            if d.name(b"Subtype") != Some(b"Widget") {
+                continue;
+            }
+            if !d.contains(b"T")
+                && let Some(parent) = d.reference(b"Parent")
+            {
+                by_parent.entry(parent).or_default().push(r);
+            }
+            if d.contains(b"FT") || d.contains(b"T") || d.contains(b"Parent") {
+                widget_candidates.push(r);
             }
         }
+    }
+    PageAnnots { pages, page_of, annot_index, by_parent, widget_candidates }
+}
+
+fn enumerate_tracking(doc: &Document, track: Option<(ObjRef, &mut Vec<ObjRef>)>) -> (Vec<Field>, usize) {
+    let _ = FORM_READS.try_with(|n| n.set(n.get().saturating_add(1)));
+    let af = acroform(doc);
+    let listed_roots: Vec<ObjRef> = af
+        .as_ref()
+        .and_then(|af| af.get(b"Fields"))
+        .map(|o| doc.resolve(o))
+        .as_deref()
+        .and_then(Object::as_array)
+        .map(|fields| fields.iter().filter_map(Object::as_ref).collect())
+        .unwrap_or_default();
+    let PageAnnots { pages, page_of, annot_index, by_parent, widget_candidates } = collect_page_annots(doc);
+    if listed_roots.is_empty() && widget_candidates.is_empty() {
+        return (Vec::new(), 0);
     }
     let base = match &af {
         Some(af) => Inherited {
@@ -508,13 +551,6 @@ fn enumerate_tracking(doc: &Document, track: Option<(ObjRef, &mut Vec<ObjRef>)>)
         None => Inherited::default(),
     };
     let mut out = Vec::new();
-    let listed_roots: Vec<ObjRef> = af
-        .as_ref()
-        .and_then(|af| af.get(b"Fields").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned()))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Object::as_ref)
-        .collect();
     let mut seen = Seen {
         fields: std::collections::HashSet::new(),
         widgets: std::collections::HashSet::new(),
@@ -542,9 +578,11 @@ fn enumerate_tracking(doc: &Document, track: Option<(ObjRef, &mut Vec<ObjRef>)>)
         walk(doc, r, &base, &page_of, &mut seen, &mut out, 0);
     }
     let listed = out.len();
-    adopt_page_fields(doc, &pages, &base, &page_of, &mut seen, &mut out);
+    adopt_page_fields(doc, &widget_candidates, &base, &page_of, &mut seen, &mut out);
     let adopted = out.len() - listed;
-    rank_tabs(doc, &pages, &annot_index, &mut out);
+    if !out.is_empty() {
+        rank_tabs(doc, &pages, &annot_index, &mut out);
+    }
     (out, adopted)
 }
 
@@ -554,32 +592,18 @@ fn enumerate_tracking(doc: &Document, track: Option<(ObjRef, &mut Vec<ObjRef>)>)
 /// field. Tree-listed fields keep their order first; the rest follow in page-annotation order.
 fn adopt_page_fields(
     doc: &Document,
-    pages: &[ObjRef],
+    widget_candidates: &[ObjRef],
     base: &Inherited,
     page_of: &std::collections::HashMap<ObjRef, usize>,
     seen: &mut Seen,
     out: &mut Vec<Field>,
 ) {
-    for p in pages {
-        let Some(a) = doc.get(*p).as_dict().and_then(|d| d.get(b"Annots").cloned()) else { continue };
-        let annots = doc.resolve(&a);
-        let Some(annots) = annots.as_array() else { continue };
-        for e in annots {
-            let Some(r) = e.as_ref() else { continue };
-            if seen.fields.contains(&r) || seen.widgets.contains(&r) {
-                continue;
-            }
-            let obj = doc.get(r);
-            let Some(d) = obj.as_dict() else { continue };
-            if d.name(b"Subtype") != Some(b"Widget") {
-                continue;
-            }
-            if !d.contains(b"FT") && !d.contains(b"T") && !d.contains(b"Parent") {
-                continue;
-            }
-            if let Some(root) = unlisted_root(doc, r, &seen.fields) {
-                walk(doc, root, base, page_of, seen, out, 0);
-            }
+    for &r in widget_candidates {
+        if seen.fields.contains(&r) || seen.widgets.contains(&r) {
+            continue;
+        }
+        if let Some(root) = unlisted_root(doc, r, &seen.fields) {
+            walk(doc, root, base, page_of, seen, out, 0);
         }
     }
 }
@@ -620,17 +644,6 @@ struct Seen<'a> {
     by_parent: std::collections::HashMap<ObjRef, Vec<ObjRef>>,
     scripts: DecodeBudget,
     values: DecodeBudget,
-}
-
-/// The field a page widget `r` names as its `/Parent`, when `r` is a widget and not a field of its
-/// own (no `/T`).
-fn widget_parent(doc: &Document, r: ObjRef) -> Option<ObjRef> {
-    let obj = doc.get(r);
-    let d = obj.as_dict()?;
-    if d.name(b"Subtype") != Some(b"Widget") || d.contains(b"T") {
-        return None;
-    }
-    d.reference(b"Parent")
 }
 
 /// Whether `k`, listed in the `/Kids` of field `r`, is not a child of `r` after all: `r` itself or
@@ -850,4 +863,142 @@ fn walk(
 
 pub(crate) fn field_flags(doc: &Document, dict: &Dict) -> Option<u32> {
     dict.get(b"Ff").and_then(|value| doc.resolve(value).as_int()).and_then(|value| u32::try_from(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldKind, collect_page_annots, fields_with_adopted, form_reads_on_this_thread};
+    use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+
+    fn dict(entries: &[(&str, Object)]) -> Dict {
+        let mut d = Dict::new();
+        for (k, v) in entries {
+            d.set(k.as_bytes().to_vec(), v.clone());
+        }
+        d
+    }
+
+    fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Object {
+        Object::Array(vec![Object::Int(x0), Object::Int(y0), Object::Int(x1), Object::Int(y1)])
+    }
+
+    fn doc_with_page_annots(page_annots: Vec<Vec<ObjRef>>, doc: &mut Document) -> Vec<ObjRef> {
+        let pages_ref = doc.add(Object::Null);
+        let mut pages = Vec::with_capacity(page_annots.len());
+        for annots in page_annots {
+            let p = doc.add(Object::Dict(dict(&[
+                ("Type", Object::name("Page")),
+                ("Parent", Object::Ref(pages_ref)),
+                ("Annots", Object::Array(annots.into_iter().map(Object::Ref).collect())),
+            ])));
+            pages.push(p);
+        }
+        doc.set(
+            pages_ref,
+            Object::Dict(dict(&[
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(pages.iter().copied().map(Object::Ref).collect())),
+                ("Count", Object::Int(pages.len() as i64)),
+            ])),
+        );
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"Pages".to_vec(), Object::Ref(pages_ref))).expect("pages");
+        pages
+    }
+
+    #[test]
+    fn single_pass_fast_exit_on_link_only_document_tracks_reads() {
+        let mut doc = Document::new_empty();
+        let link1 = doc.add(Object::Dict(dict(&[("Subtype", Object::name("Link")), ("Rect", rect(0, 0, 50, 20))])));
+        let link2 = doc.add(Object::Dict(dict(&[("Subtype", Object::name("Text")), ("Rect", rect(0, 0, 20, 20))])));
+        let bare_widget = doc.add(Object::Dict(dict(&[("Subtype", Object::name("Widget")), ("Rect", rect(0, 0, 20, 20))])));
+        doc_with_page_annots(vec![vec![link1, bare_widget], vec![link2]], &mut doc);
+
+        let annots = collect_page_annots(&doc);
+        assert!(annots.widget_candidates.is_empty(), "links and bare widgets without FT/T/Parent are ignored");
+        assert!(annots.by_parent.is_empty());
+
+        let before = form_reads_on_this_thread();
+        let res = fields_with_adopted(&doc);
+        assert!(res.items.is_empty());
+        assert_eq!(res.adopted_page_fields, 0);
+        assert_eq!(form_reads_on_this_thread(), before + 1);
+        // Second call hits the thread-local cache without incrementing FORM_READS.
+        let cached = fields_with_adopted(&doc);
+        assert_eq!(cached, res);
+        assert_eq!(form_reads_on_this_thread(), before + 1);
+    }
+
+    #[test]
+    fn single_pass_preserves_listed_by_parent_and_adopted_page_field_order() {
+        let mut doc = Document::new_empty();
+        // Listed field whose /Kids omits its page widget (linked only through /Parent).
+        let listed_parent = doc.add(Object::Dict(dict(&[("FT", Object::name("Tx")), ("T", Object::String(PdfString::text("listed")))])));
+        let listed_widget = doc.add(Object::Dict(dict(&[
+            ("Subtype", Object::name("Widget")),
+            ("Parent", Object::Ref(listed_parent)),
+            ("Rect", rect(10, 700, 110, 720)),
+        ])));
+
+        // Page-only standalone widget on page 0 (also repeated on page 1 to verify deduplication).
+        let adopted_single = doc.add(Object::Dict(dict(&[
+            ("Subtype", Object::name("Widget")),
+            ("FT", Object::name("Tx")),
+            ("T", Object::String(PdfString::text("adopted_single"))),
+            ("Rect", rect(10, 600, 110, 620)),
+        ])));
+
+        // Page-only multi-widget field adopted through its topmost unlisted /Parent.
+        let adopted_parent = doc.add(Object::Dict(dict(&[("FT", Object::name("Tx")), ("T", Object::String(PdfString::text("adopted_group")))])));
+        let adopted_w1 = doc.add(Object::Dict(dict(&[
+            ("Subtype", Object::name("Widget")),
+            ("Parent", Object::Ref(adopted_parent)),
+            ("Rect", rect(10, 500, 110, 520)),
+        ])));
+        let adopted_w2 = doc.add(Object::Dict(dict(&[
+            ("Subtype", Object::name("Widget")),
+            ("Parent", Object::Ref(adopted_parent)),
+            ("Rect", rect(10, 400, 110, 420)),
+        ])));
+        let link = doc.add(Object::Dict(dict(&[("Subtype", Object::name("Link")), ("Rect", rect(0, 0, 50, 20))])));
+        let decorative = doc.add(Object::Dict(dict(&[("Subtype", Object::name("Widget")), ("Rect", rect(0, 0, 10, 10))])));
+
+        doc_with_page_annots(vec![vec![link, adopted_single, listed_widget, decorative], vec![adopted_single, adopted_w1, adopted_w2]], &mut doc);
+        let af = doc.add(Object::Dict(dict(&[("Fields", Object::Array(vec![Object::Ref(listed_parent)]))])));
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(af))).expect("acroform");
+
+        let annots = collect_page_annots(&doc);
+        assert_eq!(annots.widget_candidates, vec![adopted_single, listed_widget, adopted_w1, adopted_w2]);
+        assert_eq!(annots.by_parent.get(&listed_parent), Some(&vec![listed_widget]));
+        assert_eq!(annots.by_parent.get(&adopted_parent), Some(&vec![adopted_w1, adopted_w2]));
+
+        let res = fields_with_adopted(&doc);
+        let names: Vec<&str> = res.items.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["listed", "adopted_single", "adopted_group"]);
+        assert_eq!(res.adopted_page_fields, 2);
+        assert_eq!(res.items[0].kind, FieldKind::Text);
+        assert_eq!(res.items[0].widgets.len(), 1);
+        assert_eq!(res.items[0].widgets[0].page, Some(0));
+        assert_eq!(res.items[1].widgets.len(), 1);
+        assert_eq!(res.items[1].widgets[0].page, Some(0));
+        assert_eq!(res.items[2].widgets.len(), 2);
+        assert_eq!(res.items[2].widgets[0].page, Some(1));
+        assert_eq!(res.items[2].widgets[1].page, Some(1));
+        assert!(res.items.iter().flat_map(|f| &f.widgets).all(|w| w.tab < usize::MAX));
+    }
+
+    #[test]
+    fn non_empty_listed_roots_with_no_valid_fields_skips_tab_ranking_cleanly() {
+        let mut doc = Document::new_empty();
+        doc_with_page_annots(vec![vec![], vec![]], &mut doc);
+        let bogus = doc.add(Object::Dict(dict(&[("T", Object::String(PdfString::text("untyped")))])));
+        let af = doc.add(Object::Dict(dict(&[("Fields", Object::Array(vec![Object::Ref(bogus)]))])));
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(af))).expect("acroform");
+
+        let res = fields_with_adopted(&doc);
+        assert!(res.items.is_empty());
+        assert_eq!(res.adopted_page_fields, 0);
+    }
 }

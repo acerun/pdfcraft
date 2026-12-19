@@ -32,7 +32,6 @@ fn controls(app: &mut PdfCraftApp, ui: &mut Ui, top: bool) {
     let Some((index, id)) = app.active_ids() else { return };
     let Some(doc) = app.session.get(id) else { return };
     let page_count = doc.info.pages.len();
-    let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
     let rail_on_right = app.rail_side == DockSide::End;
     let Some(view) = app.views.get_mut(index) else { return };
     let current = view.current();
@@ -66,6 +65,7 @@ fn controls(app: &mut PdfCraftApp, ui: &mut Ui, top: bool) {
     }
     if edit.submitted {
         let typed = view.page_input.clone();
+        let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
         view.go_to_typed(&typed, &labels);
         view.page_input_draft = false;
     }
@@ -76,20 +76,20 @@ fn controls(app: &mut PdfCraftApp, ui: &mut Ui, top: bool) {
     // focus is on its text part, which counts as the field.
     if !(view.page_input_draft && focus::is_focused(ui.ctx(), edit.response.id)) {
         view.page_input_draft = false;
-        view.page_input = view.current_page_label(labels.get(view.current()).map(String::as_str));
+        view.page_input = view.current_page_label(doc.info.pages.get(view.current()).map(|p| p.label.as_str()));
     }
 
-    let label = labels.get(current).map_or("", String::as_str);
+    let label = doc.info.pages.get(current).map_or("", |p| p.label.as_str());
     // Out of range (an empty document) reads "Page 0 of 0", never past the end.
     let shown = if current < page_count { current + 1 } else { page_count };
     let of = crate::i18n::fmt(crate::i18n::t("Page {p} of {n}"), &[("p", &shown.to_string()), ("n", &page_count.to_string())]);
     let position = super::page_position(current, page_count, label);
-    // "1488/1500" has no space to wrap at and is wider than the rail: it breaks after the slash instead.
-    let one_line =
-        ui.fonts_mut(|fonts| fonts.layout_no_wrap(position.clone(), egui::FontId::proportional(caption_size), egui::Color32::PLACEHOLDER).size().x);
     if top {
         Text::new(position).role(TypeRole::Caption).tooltip(of).show(ui);
     } else {
+        // "1488/1500" has no space to wrap at and is wider than the rail: it breaks after the slash instead.
+        let font = egui::FontId::proportional(caption_size);
+        let one_line = ui.fonts_mut(|fonts| fonts.layout_no_wrap(position.clone(), font, egui::Color32::PLACEHOLDER).size().x);
         let position = if one_line > ui.available_width() { position.replacen('/', "/\n", 1) } else { position };
         ui.vertical_centered(|ui| Text::new(position).role(TypeRole::Caption).tooltip(of).show(ui));
     }

@@ -709,8 +709,9 @@ impl PdfCraftApp {
         // instead of erroring.
         let ends = doc.revision_ends();
         if let Some(&end) = n.checked_sub(1).and_then(|k| ends.get(k)) {
-            let end = end.min(doc.bytes.len());
-            if let Some(index) = self.find_snapshot(SnapshotKind::Revision, &doc.name, &doc.bytes[..end]) {
+            let bytes = doc.working_bytes();
+            let end = end.min(bytes.len());
+            if let Some(index) = self.find_snapshot(SnapshotKind::Revision, &doc.name, &bytes[..end]) {
                 self.active = Some(index);
                 return;
             }
@@ -744,7 +745,7 @@ impl PdfCraftApp {
         let mut fallback = None;
         for (i, v) in self.views.iter().enumerate() {
             let same_kind = v.snapshot.as_ref().is_some_and(|s| s.kind == kind);
-            let same_bytes = same_kind && self.session.get(v.id).is_some_and(|d| d.bytes.as_slice() == bytes);
+            let same_bytes = same_kind && self.session.get(v.id).is_some_and(|d| d.working_bytes().as_slice() == bytes);
             if !same_bytes {
                 continue;
             }
@@ -761,13 +762,14 @@ impl PdfCraftApp {
     pub fn view_signed_version(&mut self, len: usize, revision: usize) {
         let Some((_, id)) = self.active_ids() else { return };
         let Some(doc) = self.session.get(id) else { return };
-        let end = len.min(doc.bytes.len());
-        if let Some(index) = self.find_snapshot(SnapshotKind::SignedVersion, &doc.name, &doc.bytes[..end]) {
+        let doc_bytes = doc.working_bytes();
+        let end = len.min(doc_bytes.len());
+        if let Some(index) = self.find_snapshot(SnapshotKind::SignedVersion, &doc.name, &doc_bytes[..end]) {
             self.active = Some(index);
             return;
         }
         let from = doc.name.clone();
-        let bytes = doc.bytes[..end].to_vec();
+        let bytes = doc_bytes[..end].to_vec();
         let name = format!("{} (signed version)", Self::file_stem(&from));
         match self.session.open(format!("{name}.pdf"), None, std::sync::Arc::new(bytes), doc.password.clone().as_deref()) {
             Ok(new) => {

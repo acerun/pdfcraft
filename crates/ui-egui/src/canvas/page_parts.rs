@@ -3,6 +3,8 @@
 //! hit priority ranks them against each other and the press machine holds each press to its release. The tool host
 //! shown after it takes every press no part took.
 
+use std::collections::HashSet;
+
 use craft::behavior::{CursorIcon, HitLevel, HitPriority, HitShape, Input, Intent, Metrics, MoveMods, NavMove, PartKey, PartRef, PressPhase, Sense};
 use craft::keymap::{Chord, Key, Mods};
 use craft::ui::contract::{
@@ -441,14 +443,13 @@ impl Component for PageParts<'_> {
     /// shape per owner and page; a second shape of the same owner on the same page is not registered, so one press
     /// never names two parts.
     fn parts(&mut self, _: Rect, cx: &mut PartsCx<'_, Self>) {
-        let mut declared: Vec<PartRef> = Vec::with_capacity(self.parts.len());
+        let mut declared: HashSet<PartRef> = HashSet::with_capacity(self.parts.len());
         for (order, part) in self.parts.iter().enumerate() {
             let Some(at) = part.owner.part_ref(part.page) else { continue };
             let Ok(order) = u32::try_from(order) else { break };
-            if declared.contains(&at) {
+            if !declared.insert(at) {
                 continue;
             }
-            declared.push(at);
             let mut builder =
                 cx.part(at, part.shape.clone()).sense(part.sense()).priority(part.layer.priority()).stacking(part.stacking.unwrap_or(order));
             if part.layer == PageLayer::MovableComment && part.passes_drag {

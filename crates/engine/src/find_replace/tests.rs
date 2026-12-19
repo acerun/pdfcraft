@@ -64,7 +64,7 @@ fn found(text: &pdfcraft_render::PageText, q: &Replace) -> Found {
 /// The page text as the find bar reads it (the text layer's glyphs).
 fn page_text(s: &Session, id: DocId, page: usize) -> pdfcraft_render::PageText {
     let doc = s.get(id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), pdfcraft_render::RenderConfig::default());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), pdfcraft_render::RenderConfig::default());
     let out = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
     out.text.map(|t| t.as_ref().clone()).unwrap_or_default()
 }
@@ -108,7 +108,7 @@ BT /F1 12 Tf 72 686 Td 0 g (as agreed with ) Tj /F2 12 Tf (Ada Lovelace) Tj /F1 
 #[test]
 fn replace_all_across_pages_is_one_undo_step() {
     let (mut s, id) = open(crate::tests::fixture(3));
-    let before = s.get(id).unwrap().bytes.clone();
+    let before = s.get(id).unwrap().working_bytes();
     let plan = replace_all(&mut s, id, &query("page", "Sheet"));
     assert_eq!((plan.replaced, plan.pages.clone()), (3, vec![0, 1, 2]));
     assert!(matches!(&plan.edit, Some(Edit::Batch { edits, .. }) if edits.len() == 3));
@@ -120,7 +120,7 @@ fn replace_all_across_pages_is_one_undo_step() {
         assert_eq!(texts(&s, id, p), [format!("Page {}", p + 1)]);
     }
     assert_eq!(s.get(id).unwrap().can_undo(), None, "one step undid all three pages");
-    assert_eq!(s.get(id).unwrap().bytes, before, "the original bytes are back");
+    assert_eq!(s.get(id).unwrap().working_bytes(), before, "the original bytes are back");
 }
 
 #[test]

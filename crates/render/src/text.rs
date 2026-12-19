@@ -15,7 +15,18 @@ use craft_pdf::interpret::{
 };
 use craft_pdf::syntax::Pdf;
 use kurbo::{Affine, BezPath, Rect, Shape};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::OnceLock;
+
+/// Why extracting a page's text failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtractError {
+    MissingPage,
+    Cancelled,
+    Failed(String),
+}
 
 /// Semantic exclusions for statistics. Untagged text is retained; no layout guess is made.
 #[derive(Clone, Debug, Default)]
@@ -41,6 +52,7 @@ impl TextFilter {
 }
 
 mod search;
+pub use search::{HyphenBreak, OwnerRun, SearchPage};
 
 /// Whether `(x, y)` lies in or on the convex quadrilateral `quad`, whichever way it winds. A
 /// quad with a NaN corner, or no area, holds nothing.
@@ -58,11 +70,243 @@ fn quad_contains(quad: &[[f32; 2]; 4], x: f32, y: f32) -> bool {
     positive != negative
 }
 
+/// Maximum UTF-8 bytes stored inline inside [`GlyphText`] without a heap allocation.
+const INLINE_GLYPH_MAX: usize = 14;
+
+/// Compact UTF-8 text of one PDF glyph.
+///
+/// Stores up to 14 UTF-8 bytes inline with zero heap allocation (covering virtually every Latin,
+/// CJK, symbol, and ligature glyph), spilling to `Box<str>` only for longer `/ActualText` spans.
+#[derive(Clone)]
+pub enum GlyphText {
+    /// Inline UTF-8 bytes (`bytes[..usize::from(len)]` is valid UTF-8).
+    Inline { len: u8, bytes: [u8; INLINE_GLYPH_MAX] },
+    /// Heap-allocated UTF-8 text for spans longer than 14 bytes.
+    Heap(Box<str>),
+}
+
+impl GlyphText {
+    /// An empty glyph text (inline, zero heap allocation).
+    pub const EMPTY: Self = Self::Inline { len: 0, bytes: [0; INLINE_GLYPH_MAX] };
+
+    /// Creates a `GlyphText` from a string slice, storing up to 14 UTF-8 bytes inline.
+    pub fn from_str_inline(s: &str) -> Self {
+        let raw = s.as_bytes();
+        if raw.len() <= INLINE_GLYPH_MAX {
+            let mut bytes = [0u8; INLINE_GLYPH_MAX];
+            bytes[..raw.len()].copy_from_slice(raw);
+            Self::Inline { len: raw.len() as u8, bytes }
+        } else {
+            Self::Heap(Box::from(s))
+        }
+    }
+
+    /// Creates a `GlyphText` from a single Unicode scalar value (always inline, zero allocation).
+    pub fn from_char(c: char) -> Self {
+        let mut bytes = [0u8; INLINE_GLYPH_MAX];
+        let len = c.encode_utf8(&mut bytes).len() as u8;
+        Self::Inline { len, bytes }
+    }
+
+    /// Views the glyph's text as a string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_GLYPH_MAX);
+                std::str::from_utf8(&bytes[..n]).unwrap_or("")
+            }
+            Self::Heap(s) => s,
+        }
+    }
+
+    /// Consumes `self` and returns an owned `String`.
+    pub fn into_string(self) -> String {
+        match self {
+            Self::Inline { .. } => self.as_str().to_owned(),
+            Self::Heap(s) => s.into_string(),
+        }
+    }
+
+    /// Heap-allocated byte capacity owned by this glyph (`0` when stored inline).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(s) => s.len(),
+        }
+    }
+
+    /// Appends `extra` to this glyph's text, spilling to the heap if it exceeds inline storage.
+    pub fn push_str(&mut self, extra: &str) {
+        if extra.is_empty() {
+            return;
+        }
+        match self {
+            Self::Inline { len, bytes } => {
+                let cur = usize::from(*len).min(INLINE_GLYPH_MAX);
+                let add = extra.as_bytes();
+                if let Some(total) = cur.checked_add(add.len())
+                    && total <= INLINE_GLYPH_MAX
+                {
+                    bytes[cur..total].copy_from_slice(add);
+                    *len = total as u8;
+                } else {
+                    let mut out = String::with_capacity(cur.saturating_add(add.len()));
+                    out.push_str(std::str::from_utf8(&bytes[..cur]).unwrap_or(""));
+                    out.push_str(extra);
+                    *self = Self::Heap(out.into_boxed_str());
+                }
+            }
+            Self::Heap(s) => {
+                let mut out = String::with_capacity(s.len().saturating_add(extra.len()));
+                out.push_str(s);
+                out.push_str(extra);
+                *s = out.into_boxed_str();
+            }
+        }
+    }
+}
+
+impl Default for GlyphText {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Deref for GlyphText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for GlyphText {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for GlyphText {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Debug for GlyphText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for GlyphText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for GlyphText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for GlyphText {}
+
+impl std::hash::Hash for GlyphText {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq<str> for GlyphText {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for GlyphText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for GlyphText {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<GlyphText> for str {
+    #[inline]
+    fn eq(&self, other: &GlyphText) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<GlyphText> for &str {
+    #[inline]
+    fn eq(&self, other: &GlyphText) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<GlyphText> for String {
+    #[inline]
+    fn eq(&self, other: &GlyphText) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<&str> for GlyphText {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_inline(s)
+    }
+}
+
+impl From<String> for GlyphText {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.len() <= INLINE_GLYPH_MAX { Self::from_str_inline(&s) } else { Self::Heap(s.into_boxed_str()) }
+    }
+}
+
+impl From<Box<str>> for GlyphText {
+    #[inline]
+    fn from(s: Box<str>) -> Self {
+        if s.len() <= INLINE_GLYPH_MAX { Self::from_str_inline(&s) } else { Self::Heap(s) }
+    }
+}
+
+impl From<char> for GlyphText {
+    #[inline]
+    fn from(c: char) -> Self {
+        Self::from_char(c)
+    }
+}
+
+impl From<GlyphText> for String {
+    #[inline]
+    fn from(g: GlyphText) -> Self {
+        g.into_string()
+    }
+}
+
 /// One glyph on the page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextGlyph {
     /// The glyph's Unicode text: one character, or several for a ligature.
-    pub text: String,
+    pub text: GlyphText,
     /// Box in page view space (points, y down): [x0, y0, x1, y1]. The bounding box of `quad`.
     pub rect: [f32; 4],
     /// The glyph's em box in page view space, as it is drawn (rotated, skewed or mirrored): the
@@ -117,6 +361,314 @@ pub fn query_of_lines(text: &str) -> String {
     search::query_of_lines(text)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageFingerprint {
+    glyphs_ptr: usize,
+    glyphs_len: usize,
+    line_of_ptr: usize,
+    line_of_len: usize,
+    space_before_ptr: usize,
+    space_before_len: usize,
+    truncated: bool,
+}
+
+impl PageFingerprint {
+    #[inline]
+    fn of(page: &PageText) -> Self {
+        Self {
+            glyphs_ptr: page.glyphs.as_ptr().addr(),
+            glyphs_len: page.glyphs.len(),
+            line_of_ptr: page.line_of.as_ptr().addr(),
+            line_of_len: page.line_of.len(),
+            space_before_ptr: page.space_before.as_ptr().addr(),
+            space_before_len: page.space_before.len(),
+            truncated: page.truncated,
+        }
+    }
+}
+
+struct CachedIndex<T>(OnceLock<Box<(PageFingerprint, T)>>);
+
+impl<T> CachedIndex<T> {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    #[inline]
+    fn get_or_init(&self, fp: PageFingerprint, init: impl FnOnce() -> T) -> &T {
+        &self.0.get_or_init(|| Box::new((fp, init()))).1
+    }
+
+    #[inline]
+    fn get_or_init_matching(&self, fp: PageFingerprint, init: impl FnOnce() -> T) -> Option<&T> {
+        let entry = self.0.get_or_init(|| Box::new((fp, init())));
+        (entry.0 == fp).then_some(&entry.1)
+    }
+}
+
+/// Opaque lazy caches for [`PageText`] (compact search index and O(log L) line spatial index).
+///
+/// Kept public with private internals so struct-update syntax (`PageText { glyphs, ..Default::default() }`)
+/// remains usable from outside `pdfcraft-render`.
+pub struct PageTextCaches {
+    search: CachedIndex<SearchPage>,
+    lines: CachedIndex<LineIndex>,
+}
+
+impl PageTextCaches {
+    /// Creates empty lazy caches.
+    pub const fn new() -> Self {
+        Self { search: CachedIndex::new(), lines: CachedIndex::new() }
+    }
+}
+
+impl Default for PageTextCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for PageTextCaches {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for PageTextCaches {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for PageTextCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageTextCaches").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LineRun {
+    line_id: u32,
+    has_line_id: bool,
+    glyph_start: u32,
+    glyph_end: u32,
+    ink_span: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PageLine {
+    line_id: u32,
+    has_line_id: bool,
+    glyph_start: u32,
+    glyph_end: u32,
+    /// Encloses every `g.rect` and every finite corner of every `g.quad` in `glyph_start..glyph_end`.
+    bbox: [f32; 4],
+    /// Prefix max of `bbox[3]` across `0..=idx` in `by_y0` order (enables O(log L) interval search).
+    prefix_max_y1: f32,
+}
+
+#[derive(Clone, Debug)]
+struct LineIndex {
+    /// Contiguous runs partitioning `0..glyphs.len()` in reading order.
+    runs: Box<[LineRun]>,
+    /// Regular finite lines sorted by `(bbox[1], glyph_start)`, augmented with `prefix_max_y1`.
+    by_y0: Box<[PageLine]>,
+    /// Runs containing any non-finite or inverted glyph box (empty on well-formed pages).
+    irregular: Box<[LineRun]>,
+    /// Precomputed barcode line IDs (from `barcode_rows`).
+    barcode_lines: HashSet<u32>,
+}
+
+struct RunSummary {
+    run: LineRun,
+    rect_bbox: [f32; 4],
+    spatial_bbox: [f32; 4],
+    regular: bool,
+}
+
+fn summarize_run(page: &PageText, start: usize, end: usize, line_id: u32, has_line_id: bool) -> Option<RunSummary> {
+    let slice = page.glyphs.get(start..end)?;
+    let first = slice.first()?;
+    let (glyph_start, glyph_end) = (u32::try_from(start).ok()?, u32::try_from(end).ok()?);
+    let mut rect_bbox = first.rect;
+    let mut spatial_bbox = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let (mut ink_x0, mut ink_x1) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut all_x0, mut all_x1) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut regular = true;
+
+    for (offset, g) in slice.iter().enumerate() {
+        if offset > 0 {
+            union(&mut rect_bbox, &g.rect);
+        }
+        let rect_ok = g.rect.iter().all(|v| v.is_finite()) && g.rect[0] <= g.rect[2] && g.rect[1] <= g.rect[3];
+        let quad_ok = g.quad.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+        regular &= rect_ok && quad_ok;
+        if rect_ok {
+            union(&mut spatial_bbox, &g.rect);
+        }
+        if quad_ok {
+            for p in &g.quad {
+                spatial_bbox[0] = spatial_bbox[0].min(p[0]);
+                spatial_bbox[1] = spatial_bbox[1].min(p[1]);
+                spatial_bbox[2] = spatial_bbox[2].max(p[0]);
+                spatial_bbox[3] = spatial_bbox[3].max(p[1]);
+            }
+        }
+        all_x0 = all_x0.min(g.rect[0]);
+        all_x1 = all_x1.max(g.rect[2]);
+        if !g.text.trim().is_empty() {
+            ink_x0 = ink_x0.min(g.rect[0]);
+            ink_x1 = ink_x1.max(g.rect[2]);
+        }
+    }
+    let ink_span = if ink_x0 <= ink_x1 { (ink_x0, ink_x1) } else { (all_x0, all_x1) };
+    regular &= spatial_bbox.iter().all(|v| v.is_finite()) && spatial_bbox[0] <= spatial_bbox[2] && spatial_bbox[1] <= spatial_bbox[3];
+    Some(RunSummary { run: LineRun { line_id, has_line_id, glyph_start, glyph_end, ink_span }, rect_bbox, spatial_bbox, regular })
+}
+
+impl LineIndex {
+    fn build(page: &PageText) -> Self {
+        let n = page.glyphs.len();
+        let lined = n.min(page.line_of.len());
+        let mut runs: Vec<LineRun> = Vec::new();
+        let mut by_y0: Vec<PageLine> = Vec::new();
+        let mut irregular: Vec<LineRun> = Vec::new();
+        let mut barcode_meta: Vec<(u32, usize, [f32; 4])> = Vec::new();
+
+        let mut push_run = |start: usize, end: usize, line_id: u32, has_line_id: bool| {
+            let Some(summary) = summarize_run(page, start, end, line_id, has_line_id) else { return };
+            runs.push(summary.run);
+            if has_line_id {
+                barcode_meta.push((line_id, end.saturating_sub(start), summary.rect_bbox));
+            }
+            if summary.regular {
+                by_y0.push(PageLine {
+                    line_id,
+                    has_line_id,
+                    glyph_start: summary.run.glyph_start,
+                    glyph_end: summary.run.glyph_end,
+                    bbox: summary.spatial_bbox,
+                    prefix_max_y1: summary.spatial_bbox[3],
+                });
+            } else {
+                irregular.push(summary.run);
+            }
+        };
+
+        let mut i = 0usize;
+        while i < lined {
+            let line_id = page.line_of[i];
+            let start = i;
+            i += 1;
+            while i < lined && page.line_of[i] == line_id {
+                i += 1;
+            }
+            push_run(start, i, line_id, true);
+        }
+        if lined < n {
+            push_run(lined, n, 0, false);
+        }
+
+        by_y0.sort_by(|a, b| a.bbox[1].total_cmp(&b.bbox[1]).then_with(|| a.glyph_start.cmp(&b.glyph_start)));
+        let mut max_y1 = f32::NEG_INFINITY;
+        for line in &mut by_y0 {
+            max_y1 = max_y1.max(line.bbox[3]);
+            line.prefix_max_y1 = max_y1;
+        }
+
+        let barcode_lines = if barcode_meta.is_empty() {
+            HashSet::new()
+        } else {
+            let rows: Vec<(usize, [f32; 4])> = barcode_meta.iter().map(|&(_, count, bb)| (count, bb)).collect();
+            barcode_meta.iter().zip(barcode_rows(&rows)).filter(|(_, barcode)| *barcode).map(|((id, _, _), _)| *id).collect()
+        };
+
+        Self { runs: runs.into_boxed_slice(), by_y0: by_y0.into_boxed_slice(), irregular: irregular.into_boxed_slice(), barcode_lines }
+    }
+
+    fn run_for(&self, i: usize) -> Option<LineRun> {
+        let target = u32::try_from(i).ok()?;
+        let idx = self.runs.partition_point(|r| r.glyph_start <= target).checked_sub(1)?;
+        let run = *self.runs.get(idx)?;
+        (target < run.glyph_end).then_some(run)
+    }
+
+    fn line_span(&self, i: usize) -> Option<(f32, f32)> {
+        let run = self.run_for(i)?;
+        run.has_line_id.then_some(run.ink_span)
+    }
+
+    /// Returns `(lo, hi)` such that every line in `by_y0` whose y-interval overlaps `[y0, y1]`
+    /// lies within `lo..hi`.
+    fn y_range(&self, y0: f32, y1: f32) -> (usize, usize) {
+        if y0.is_nan() || y1.is_nan() || y0 > y1 {
+            return (0, 0);
+        }
+        let hi = self.by_y0.partition_point(|l| l.bbox[1] <= y1);
+        let lo = self.by_y0.get(..hi).map_or(0, |s| s.partition_point(|l| l.prefix_max_y1 < y0));
+        (lo, hi)
+    }
+}
+
+struct NearestState {
+    x: f32,
+    y: f32,
+    bottom: f32,
+    on_row: Option<(usize, f32, f32)>,
+    any: Option<(usize, f32, f32)>,
+}
+
+impl NearestState {
+    fn new(x: f32, y: f32, bottom: f32) -> Self {
+        Self { x, y, bottom, on_row: None, any: None }
+    }
+
+    #[inline]
+    fn centre_distance(&self, g: &TextGlyph) -> f32 {
+        let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
+        (cx - self.x).powi(2) + (cy - self.y).powi(2)
+    }
+
+    #[inline]
+    fn best_d(&self) -> f32 {
+        self.any.map_or(f32::INFINITY, |(_, d, _)| if d.is_nan() { f32::INFINITY } else { d })
+    }
+
+    fn scan_range(&mut self, glyphs: &[TextGlyph], start: usize, end: usize, update_row: bool) {
+        let closer = |best: Option<(usize, f32, f32)>, i: usize, d: f32, c: f32| {
+            best.is_none_or(|(bi, b, bc)| d.total_cmp(&b).then(c.total_cmp(&bc)).then(i.cmp(&bi)).is_lt())
+        };
+        for (offset, g) in glyphs.get(start..end).unwrap_or_default().iter().enumerate() {
+            if !g.above(self.bottom) {
+                continue;
+            }
+            let i = start + offset;
+            let dx = if self.x < g.rect[0] {
+                g.rect[0] - self.x
+            } else if self.x > g.rect[2] {
+                self.x - g.rect[2]
+            } else {
+                0.0
+            };
+            let dy = if self.y < g.rect[1] {
+                g.rect[1] - self.y
+            } else if self.y > g.rect[3] {
+                self.y - g.rect[3]
+            } else {
+                0.0
+            };
+            let c = self.centre_distance(g);
+            if update_row && dy == 0.0 && closer(self.on_row, i, dx, c) {
+                self.on_row = Some((i, dx, c));
+            }
+            let d = dx + dy * 3.0;
+            if closer(self.any, i, d, c) {
+                self.any = Some((i, d, c));
+            }
+        }
+    }
+}
+
 /// The text of one page, in content order, with line structure.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageText {
@@ -128,9 +680,36 @@ pub struct PageText {
     /// The page's content was cut at the renderer's limits (#623), so this text is incomplete:
     /// whatever the cut part drew is missing, and a search over it can miss.
     pub truncated: bool,
+    /// Lazy search and line-index caches (opaque; ignored by `Clone` and `PartialEq`).
+    #[doc(hidden)]
+    pub caches: PageTextCaches,
 }
 
 impl PageText {
+    /// An empty page text layer.
+    pub const fn empty() -> Self {
+        Self::new(Vec::new(), Vec::new(), Vec::new(), false)
+    }
+
+    /// Constructs a `PageText` with empty lazy caches.
+    pub const fn new(glyphs: Vec<TextGlyph>, line_of: Vec<u32>, space_before: Vec<bool>, truncated: bool) -> Self {
+        Self { glyphs, line_of, space_before, truncated, caches: PageTextCaches::new() }
+    }
+
+    /// Returns the lazily constructed compact [`SearchPage`] for this page.
+    pub fn search_page(&self) -> &SearchPage {
+        self.caches.search.get_or_init(PageFingerprint::of(self), || SearchPage::from_page_text(self))
+    }
+
+    fn with_line_index<R>(&self, f: impl FnOnce(&LineIndex) -> R) -> R {
+        let fp = PageFingerprint::of(self);
+        if let Some(idx) = self.caches.lines.get_or_init_matching(fp, || LineIndex::build(self)) {
+            f(idx)
+        } else {
+            let fresh = LineIndex::build(self);
+            f(&fresh)
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.glyphs.is_empty()
     }
@@ -183,7 +762,12 @@ impl PageText {
 
     /// Search with Acrobat's find options, returning at most `limit` glyph ranges.
     pub fn find_opts_limited(&self, needle: &str, case_sensitive: bool, whole_words: bool, limit: usize) -> Vec<std::ops::Range<usize>> {
-        search::find(self, needle, case_sensitive, whole_words, limit)
+        let fp = PageFingerprint::of(self);
+        if let Some(sp) = self.caches.search.get_or_init_matching(fp, || SearchPage::from_page_text(self)) {
+            sp.find_opts(needle, case_sensitive, whole_words, limit)
+        } else {
+            SearchPage::from_page_text(self).find_opts(needle, case_sensitive, whole_words, limit)
+        }
     }
 
     /// Glyph ranges of the matches a character matcher finds in the page text (words and lines
@@ -220,7 +804,40 @@ impl PageText {
 
     /// Index of the first glyph whose box holds a view-space point: the text under the pointer.
     pub fn glyph_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.glyphs.iter().position(|g| x >= g.rect[0] && x <= g.rect[2] && y >= g.rect[1] && y <= g.rect[3])
+        self.glyph_at_above(x, y, f32::INFINITY)
+    }
+
+    /// Index of the first glyph above `bottom` whose box holds a view-space point.
+    pub fn glyph_at_above(&self, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        if x.is_nan() || y.is_nan() || self.glyphs.is_empty() {
+            return None;
+        }
+        self.with_line_index(|idx| self.glyph_at_indexed(idx, x, y, bottom))
+    }
+
+    fn glyph_at_indexed(&self, idx: &LineIndex, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut scan = |start: usize, end: usize| {
+            if best.is_some_and(|b| start >= b) {
+                return;
+            }
+            let stop = end.min(best.unwrap_or(end));
+            if let Some(slice) = self.glyphs.get(start..stop)
+                && let Some(rel) = slice.iter().position(|g| g.above(bottom) && x >= g.rect[0] && x <= g.rect[2] && y >= g.rect[1] && y <= g.rect[3])
+            {
+                best = Some(start + rel);
+            }
+        };
+        let (lo, hi) = idx.y_range(y, y);
+        for line in idx.by_y0.get(lo..hi).unwrap_or_default() {
+            if line.bbox[3] >= y && x >= line.bbox[0] && x <= line.bbox[2] {
+                scan(line.glyph_start as usize, line.glyph_end as usize);
+            }
+        }
+        for run in &idx.irregular {
+            scan(run.glyph_start as usize, run.glyph_end as usize);
+        }
+        best
     }
 
     /// Index of the glyph nearest to a view-space point (for selection anchors).
@@ -241,50 +858,124 @@ impl PageText {
 
     /// The nearest selectable glyph, using the same hit testing as [`Self::nearest`].
     pub fn nearest_above(&self, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        if self.glyphs.is_empty() {
+            return None;
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return self.nearest_above_linear(x, y, bottom);
+        }
+        self.with_line_index(|idx| self.nearest_above_indexed(idx, x, y, bottom))
+    }
+
+    fn nearest_inside_indexed(&self, idx: &LineIndex, x: f32, y: f32, bottom: f32) -> Option<usize> {
         let centre_distance = |g: &TextGlyph| {
             let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
             (cx - x).powi(2) + (cy - y).powi(2)
         };
+        let mut inside: Option<(usize, f32)> = None;
+        let mut scan = |start: usize, end: usize| {
+            for (offset, g) in self.glyphs.get(start..end).unwrap_or_default().iter().enumerate() {
+                if g.above(bottom) && quad_contains(&g.quad, x, y) {
+                    let i = start + offset;
+                    let cd = centre_distance(g);
+                    if inside.is_none_or(|(bi, bcd)| cd.total_cmp(&bcd).then_with(|| i.cmp(&bi)).is_lt()) {
+                        inside = Some((i, cd));
+                    }
+                }
+            }
+        };
+        let (lo, hi) = idx.y_range(y, y);
+        for line in idx.by_y0.get(lo..hi).unwrap_or_default() {
+            if line.bbox[3] >= y && x >= line.bbox[0] && x <= line.bbox[2] {
+                scan(line.glyph_start as usize, line.glyph_end as usize);
+            }
+        }
+        for run in &idx.irregular {
+            scan(run.glyph_start as usize, run.glyph_end as usize);
+        }
+        inside.map(|(i, _)| i)
+    }
+
+    fn nearest_above_indexed(&self, idx: &LineIndex, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        if let Some(inside) = self.nearest_inside_indexed(idx, x, y, bottom) {
+            return Some(inside);
+        }
+        let mut state = NearestState::new(x, y, bottom);
+        let (lo, hi) = idx.y_range(y, y);
+        for line in idx.by_y0.get(lo..hi).unwrap_or_default() {
+            if line.bbox[3] >= y {
+                state.scan_range(&self.glyphs, line.glyph_start as usize, line.glyph_end as usize, true);
+            }
+        }
+        for run in &idx.irregular {
+            state.scan_range(&self.glyphs, run.glyph_start as usize, run.glyph_end as usize, true);
+        }
+        // Scan downward (`bbox[1] > y` is monotonically non-decreasing).
+        for line in idx.by_y0.get(hi..).unwrap_or_default() {
+            let best_d = state.best_d();
+            let dy = line.bbox[1] - y;
+            if dy * 3.0 > best_d {
+                break;
+            }
+            let dx = if x < line.bbox[0] {
+                line.bbox[0] - x
+            } else if x > line.bbox[2] {
+                x - line.bbox[2]
+            } else {
+                0.0
+            };
+            if dx + dy * 3.0 <= best_d {
+                state.scan_range(&self.glyphs, line.glyph_start as usize, line.glyph_end as usize, false);
+            }
+        }
+        // Scan upward over `0..hi` (skipping lines already visited because `bbox[3] >= y`).
+        for line in idx.by_y0.get(..hi).unwrap_or_default().iter().rev() {
+            if line.bbox[3] >= y {
+                continue;
+            }
+            let best_d = state.best_d();
+            if line.prefix_max_y1 < y && (y - line.prefix_max_y1) * 3.0 > best_d {
+                break;
+            }
+            let dy = y - line.bbox[3];
+            let dx = if x < line.bbox[0] {
+                line.bbox[0] - x
+            } else if x > line.bbox[2] {
+                x - line.bbox[2]
+            } else {
+                0.0
+            };
+            if dx + dy * 3.0 <= best_d {
+                state.scan_range(&self.glyphs, line.glyph_start as usize, line.glyph_end as usize, false);
+            }
+        }
+        self.resolve_nearest_row(idx, x, y, state.on_row, state.any)
+    }
+
+    fn nearest_above_linear(&self, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        let mut state = NearestState::new(x, y, bottom);
         let inside = self
             .glyphs
             .iter()
             .enumerate()
             .filter(|(_, g)| g.above(bottom) && quad_contains(&g.quad, x, y))
-            .min_by(|a, b| centre_distance(a.1).total_cmp(&centre_distance(b.1)))
+            .min_by(|a, b| state.centre_distance(a.1).total_cmp(&state.centre_distance(b.1)))
             .map(|(i, _)| i);
         if inside.is_some() {
             return inside;
         }
-        // (glyph, distance, centre distance). `total_cmp` ranks NaN last, so a glyph with a broken
-        // box never wins over a real one.
-        let mut on_row: Option<(usize, f32, f32)> = None;
-        let mut any: Option<(usize, f32, f32)> = None;
-        let closer = |best: Option<(usize, f32, f32)>, d: f32, c: f32| best.is_none_or(|(_, b, bc)| d.total_cmp(&b).then(c.total_cmp(&bc)).is_lt());
-        for (i, g) in self.glyphs.iter().enumerate().filter(|(_, g)| g.above(bottom)) {
-            let dx = if x < g.rect[0] {
-                g.rect[0] - x
-            } else if x > g.rect[2] {
-                x - g.rect[2]
-            } else {
-                0.0
-            };
-            let dy = if y < g.rect[1] {
-                g.rect[1] - y
-            } else if y > g.rect[3] {
-                y - g.rect[3]
-            } else {
-                0.0
-            };
-            let c = centre_distance(g);
-            if dy == 0.0 && closer(on_row, dx, c) {
-                on_row = Some((i, dx, c));
-            }
-            // Prefer the same line: vertical distance weighs more.
-            let d = dx + dy * 3.0;
-            if closer(any, d, c) {
-                any = Some((i, d, c));
-            }
-        }
+        state.scan_range(&self.glyphs, 0, self.glyphs.len(), true);
+        self.with_line_index(|idx| self.resolve_nearest_row(idx, x, y, state.on_row, state.any))
+    }
+
+    fn resolve_nearest_row(
+        &self,
+        idx: &LineIndex,
+        x: f32,
+        y: f32,
+        on_row: Option<(usize, f32, f32)>,
+        any: Option<(usize, f32, f32)>,
+    ) -> Option<usize> {
         match (on_row, any) {
             // The point sits in the leading right beside another line (within half its height), and
             // a gutter parts it from the row level with it: that row is another column's.
@@ -294,13 +985,14 @@ impl PageText {
                 let h = g.rect[3] - g.rect[1];
                 // From the far end of the row's line, so its column's shorter lines count too.
                 let toward_right = x > g.rect[2];
-                let from = self.line_span(r).map_or(if toward_right { g.rect[2] } else { g.rect[0] }, |(l0, l1)| if toward_right { l0 } else { l1 });
+                let span = idx.line_span(r);
+                let from = span.map_or(if toward_right { g.rect[2] } else { g.rect[0] }, |(l0, l1)| if toward_right { l0 } else { l1 });
                 let reach = h * GUTTER_ROWS;
                 // A barcode drawn with a font has a row at every height beside it; the point is only
                 // on one of them when it is over the code.
-                let off_barcode = self.line_span(r).is_some_and(|(r0, r1)| !(r0..=r1).contains(&x))
-                    && self.line_of.get(r).is_some_and(|l| self.barcode_lines().contains(l));
-                Some(if off_barcode || (beside && self.gutter_between(from, x, y - reach, y + reach, h)) { i } else { r })
+                let off_barcode =
+                    span.is_some_and(|(r0, r1)| !(r0..=r1).contains(&x)) && self.line_of.get(r).is_some_and(|l| idx.barcode_lines.contains(l));
+                Some(if off_barcode || (beside && self.gutter_strip_indexed(idx, (from, x), (y - reach, y + reach), h).is_some()) { i } else { r })
             }
             (on_row, any) => on_row.or(any).map(|(i, _, _)| i),
         }
@@ -328,17 +1020,13 @@ impl PageText {
     /// consecutive.
     pub fn line_at(&self, i: usize) -> Option<(usize, usize)> {
         self.glyphs.get(i)?;
-        let line = self.line_of.get(i)?;
-        let same = |k: usize| self.line_of.get(k) == Some(line);
-        let mut first = i;
-        while first > 0 && same(first - 1) {
-            first -= 1;
-        }
-        let mut last = i;
-        while same(last + 1) {
-            last += 1;
-        }
-        Some((first, last))
+        self.with_line_index(|idx| {
+            let run = idx.run_for(i)?;
+            if !run.has_line_id {
+                return None;
+            }
+            Some((run.glyph_start as usize, (run.glyph_end as usize).checked_sub(1)?))
+        })
     }
 
     /// Merge the boxes of `range` into one rectangle per line (for highlighting).
@@ -577,20 +1265,40 @@ impl PageText {
     /// glyph of those rows crosses, with at least two lines of text on each side of it between
     /// `x0` and `x1`, or beyond either when the strip reaches it (columns' baselines need not
     /// line up). The gap a justified line leaves between two words has only that line beyond it.
+    #[cfg(test)]
     fn gutter_between(&self, x0: f32, x1: f32, top: f32, bottom: f32, width: f32) -> bool {
         self.gutter_strip(x0, x1, top, bottom, width).is_some()
     }
 
     /// [`Self::gutter_between`]'s gutter, as its left and right edges.
     fn gutter_strip(&self, x0: f32, x1: f32, top: f32, bottom: f32, width: f32) -> Option<(f32, f32)> {
+        self.with_line_index(|idx| self.gutter_strip_indexed(idx, (x0, x1), (top, bottom), width))
+    }
+
+    fn gutter_strip_indexed(&self, idx: &LineIndex, (x0, x1): (f32, f32), (top, bottom): (f32, f32), width: f32) -> Option<(f32, f32)> {
         let (lo, hi) = (x0.min(x1), x0.max(x1));
         if !(hi - lo >= width && width > 0.0) {
             return None;
         }
-        let centre = |g: &TextGlyph| (g.rect[1] + g.rect[3]) / 2.0;
+        let (ylo, yhi) = idx.y_range(top, bottom);
         // The rows' glyphs as (centre, left, right), top to bottom.
-        let mut rows: Vec<(f32, f32, f32)> =
-            self.glyphs.iter().filter(|g| (top..=bottom).contains(&centre(g))).map(|g| (centre(g), g.rect[0], g.rect[2])).collect();
+        let mut rows: Vec<(f32, f32, f32)> = Vec::new();
+        let mut collect_rows = |start: usize, end: usize| {
+            for g in self.glyphs.get(start..end).unwrap_or_default() {
+                let cy = (g.rect[1] + g.rect[3]) / 2.0;
+                if (top..=bottom).contains(&cy) {
+                    rows.push((cy, g.rect[0], g.rect[2]));
+                }
+            }
+        };
+        for line in idx.by_y0.get(ylo..yhi).unwrap_or_default() {
+            if line.bbox[3] >= top {
+                collect_rows(line.glyph_start as usize, line.glyph_end as usize);
+            }
+        }
+        for run in &idx.irregular {
+            collect_rows(run.glyph_start as usize, run.glyph_end as usize);
+        }
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Two lines of text on each side of the strip g0..g1: glyphs whose centres lie within half
         // a width of the previous one's (rows is sorted by centre) are on its line.
@@ -633,11 +1341,27 @@ impl PageText {
     /// (or right after the gutter) on the right, count.
     fn running_text_beside(&self, (g0, g1): (f32, f32), lo: f32, hi: f32, top: f32, bottom: f32) -> bool {
         let mut lines: BTreeMap<u32, [f32; 4]> = BTreeMap::new();
-        for (g, &l) in self.glyphs.iter().zip(&self.line_of) {
-            if (top..=bottom).contains(&((g.rect[1] + g.rect[3]) / 2.0)) && !g.text.trim().is_empty() {
-                lines.entry(l).and_modify(|r| union(r, &g.rect)).or_insert(g.rect);
+        self.with_line_index(|idx| {
+            let (ylo, yhi) = idx.y_range(top, bottom);
+            let mut scan = |start: usize, end: usize, line_id: u32, has_line_id: bool| {
+                if !has_line_id {
+                    return;
+                }
+                for g in self.glyphs.get(start..end).unwrap_or_default() {
+                    if (top..=bottom).contains(&((g.rect[1] + g.rect[3]) / 2.0)) && !g.text.trim().is_empty() {
+                        lines.entry(line_id).and_modify(|r| union(r, &g.rect)).or_insert(g.rect);
+                    }
+                }
+            };
+            for line in idx.by_y0.get(ylo..yhi).unwrap_or_default() {
+                if line.bbox[3] >= top {
+                    scan(line.glyph_start as usize, line.glyph_end as usize, line.line_id, line.has_line_id);
+                }
             }
-        }
+            for run in &idx.irregular {
+                scan(run.glyph_start as usize, run.glyph_end as usize, run.line_id, run.has_line_id);
+            }
+        });
         let gutter = g1 - g0;
         let column = |side: Vec<[f32; 4]>| {
             let n = side.len();
@@ -665,33 +1389,17 @@ impl PageText {
 
     /// The lines that are rows of a barcode drawn with a font (a QR or Aztec code), as the layout
     /// finds them: such rows read after all other text.
+    #[cfg(test)]
     fn barcode_lines(&self) -> HashSet<u32> {
-        let mut lines: Vec<(u32, usize, [f32; 4])> = Vec::new();
-        for (g, &l) in self.glyphs.iter().zip(&self.line_of) {
-            match lines.last_mut() {
-                Some((id, n, bb)) if *id == l => {
-                    *n += 1;
-                    union(bb, &g.rect);
-                }
-                _ => lines.push((l, 1, g.rect)),
-            }
-        }
-        let rows: Vec<(usize, [f32; 4])> = lines.iter().map(|&(_, n, bb)| (n, bb)).collect();
-        lines.iter().zip(barcode_rows(&rows)).filter(|(_, barcode)| *barcode).map(|((l, _, _), _)| *l).collect()
+        self.with_line_index(|idx| idx.barcode_lines.clone())
     }
 
     /// The left and right edges of the ink of the line glyph `i` is on: spaces padding it out (a
     /// heading indented with spaces past a barcode beside it) are not where its text is. A line of
     /// spaces only spans its spaces.
     fn line_span(&self, i: usize) -> Option<(f32, f32)> {
-        let (first, last) = self.line_at(i)?;
-        let line = self.glyphs.get(first..=last)?;
-        let span = |inked: bool| {
-            line.iter()
-                .filter(|g| !inked || !g.text.trim().is_empty())
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), g| (x0.min(g.rect[0]), x1.max(g.rect[2])))
-        };
-        Some(Some(span(true)).filter(|(x0, x1)| x0 <= x1).unwrap_or_else(|| span(false)))
+        self.glyphs.get(i)?;
+        self.with_line_index(|idx| idx.line_span(i))
     }
 
     /// The glyphs whose centre lies inside `rect` (view space, corners in either order), in
@@ -701,11 +1409,32 @@ impl PageText {
     pub fn glyphs_in(&self, rect: [f32; 4]) -> Vec<usize> {
         let (x0, x1) = (rect[0].min(rect[2]), rect[0].max(rect[2]));
         let (y0, y1) = (rect[1].min(rect[3]), rect[1].max(rect[3]));
-        let inside = |g: &TextGlyph| {
-            let (cx, cy) = ((g.rect[0] + g.rect[2]) / 2.0, (g.rect[1] + g.rect[3]) / 2.0);
-            (x0..=x1).contains(&cx) && (y0..=y1).contains(&cy)
-        };
-        self.glyphs.iter().enumerate().filter(|(_, g)| inside(g)).map(|(i, _)| i).collect()
+        if x0.is_nan() || x1.is_nan() || y0.is_nan() || y1.is_nan() || self.glyphs.is_empty() {
+            return Vec::new();
+        }
+        self.with_line_index(|idx| {
+            let (lo, hi) = idx.y_range(y0, y1);
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for line in idx.by_y0.get(lo..hi).unwrap_or_default() {
+                if line.bbox[3] >= y0 && line.bbox[0] <= x1 && line.bbox[2] >= x0 {
+                    ranges.push((line.glyph_start as usize, line.glyph_end as usize));
+                }
+            }
+            for run in &idx.irregular {
+                ranges.push((run.glyph_start as usize, run.glyph_end as usize));
+            }
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            let mut out = Vec::new();
+            for (start, end) in ranges {
+                for (offset, g) in self.glyphs.get(start..end).unwrap_or_default().iter().enumerate() {
+                    let (cx, cy) = ((g.rect[0] + g.rect[2]) / 2.0, (g.rect[1] + g.rect[3]) / 2.0);
+                    if (x0..=x1).contains(&cx) && (y0..=y1).contains(&cy) {
+                        out.push(start + offset);
+                    }
+                }
+            }
+            out
+        })
     }
 
     /// The text of a column selection ([`Self::glyphs_in`]) as it looks on the page: one row per
@@ -810,10 +1539,12 @@ mod device;
 mod layout;
 mod order;
 
+#[cfg(test)]
+pub(crate) use device::extract_page;
 use device::{CELL_GAP, WORD_GAP};
 #[cfg(test)]
 use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_letters};
-pub(crate) use device::{extract_page, extract_page_filtered};
+pub(crate) use device::{extract_page_filtered, extract_page_with_cache};
 pub use layout::layout;
 #[cfg(test)]
 use layout::{from_upright, to_upright};
@@ -824,3 +1555,159 @@ use order::{Run, Scratch, Seg, collide, restarts_run};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compact_index_tests {
+    use super::{GlyphText, PageText, TextGlyph, quad_contains};
+
+    fn rect_glyph(s: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> TextGlyph {
+        TextGlyph { text: s.into(), rect: [x0, y0, x1, y1], quad: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], direction: [1.0, 0.0] }
+    }
+
+    fn brute_nearest_above(page: &PageText, x: f32, y: f32, bottom: f32) -> Option<usize> {
+        let centre_distance = |g: &TextGlyph| {
+            let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
+            (cx - x).powi(2) + (cy - y).powi(2)
+        };
+        let inside = page
+            .glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.above(bottom) && quad_contains(&g.quad, x, y))
+            .min_by(|a, b| centre_distance(a.1).total_cmp(&centre_distance(b.1)))
+            .map(|(i, _)| i);
+        if inside.is_some() {
+            return inside;
+        }
+        let mut on_row: Option<(usize, f32, f32)> = None;
+        let mut any: Option<(usize, f32, f32)> = None;
+        let closer = |best: Option<(usize, f32, f32)>, d: f32, c: f32| best.is_none_or(|(_, b, bc)| d.total_cmp(&b).then(c.total_cmp(&bc)).is_lt());
+        for (i, g) in page.glyphs.iter().enumerate().filter(|(_, g)| g.above(bottom)) {
+            let dx = if x < g.rect[0] {
+                g.rect[0] - x
+            } else if x > g.rect[2] {
+                x - g.rect[2]
+            } else {
+                0.0
+            };
+            let dy = if y < g.rect[1] {
+                g.rect[1] - y
+            } else if y > g.rect[3] {
+                y - g.rect[3]
+            } else {
+                0.0
+            };
+            let c = centre_distance(g);
+            if dy == 0.0 && closer(on_row, dx, c) {
+                on_row = Some((i, dx, c));
+            }
+            let d = dx + dy * 3.0;
+            if closer(any, d, c) {
+                any = Some((i, d, c));
+            }
+        }
+        page.with_line_index(|idx| page.resolve_nearest_row(idx, x, y, on_row, any))
+    }
+
+    #[test]
+    fn glyph_text_inlines_short_utf8_and_spills_long_spans() {
+        assert!(std::mem::size_of::<GlyphText>() <= 24);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<GlyphText>(), std::mem::size_of::<String>());
+        let ascii = GlyphText::from_char('A');
+        assert_eq!(ascii, "A");
+        assert_eq!(ascii.capacity(), 0);
+        let cjk = GlyphText::from("検知機構");
+        assert_eq!(cjk.as_str(), "検知機構");
+        assert_eq!(cjk.capacity(), 0, "12 UTF-8 bytes stay inline");
+        let long = GlyphText::from("0123456789abcde");
+        assert_eq!(long.as_str(), "0123456789abcde");
+        assert_eq!(long.capacity(), 15);
+        let mut grown = GlyphText::from("hello");
+        grown.push_str(" world");
+        assert_eq!(grown, "hello world");
+        assert_eq!(grown.capacity(), 0);
+        grown.push_str("!!!!");
+        assert_eq!(grown, "hello world!!!!");
+        assert_eq!(grown.capacity(), 15);
+        assert_eq!(grown.clone().into_string(), "hello world!!!!");
+    }
+
+    fn build_column_and_stamp_page() -> PageText {
+        let mut glyphs = Vec::new();
+        let mut line_of = Vec::new();
+        let mut space_before = Vec::new();
+        let mut line_id = 0u32;
+        // Tall vertical margin stamp spanning the entire page height (exercises prefix_max_y1).
+        for k in 0..20 {
+            let y = 10.0 + k as f32 * 12.0;
+            glyphs.push(TextGlyph {
+                text: "V".into(),
+                rect: [2.0, y, 8.0, y + 10.0],
+                quad: [[2.0, y], [8.0, y], [8.0, y + 10.0], [2.0, y + 10.0]],
+                direction: [0.0, 1.0],
+            });
+            line_of.push(line_id);
+            space_before.push(false);
+        }
+        line_id += 1;
+        // Two columns of horizontal lines with overlapping and staggered y intervals.
+        for row in 0..12 {
+            let y_left = 15.0 + row as f32 * 18.0;
+            for c in 0..8 {
+                let x = 20.0 + c as f32 * 7.0;
+                glyphs.push(rect_glyph("a", x, y_left, x + 6.0, y_left + 10.0));
+                line_of.push(line_id);
+                space_before.push(false);
+            }
+            line_id += 1;
+            let y_right = 21.0 + row as f32 * 18.0;
+            for c in 0..6 {
+                let x = 140.0 + c as f32 * 7.0;
+                glyphs.push(rect_glyph("b", x, y_right, x + 6.0, y_right + 10.0));
+                line_of.push(line_id);
+                space_before.push(false);
+            }
+            line_id += 1;
+        }
+        PageText::new(glyphs, line_of, space_before, false)
+    }
+
+    #[test]
+    fn line_index_matches_brute_force_with_columns_and_tall_vertical_stamps() {
+        let page = build_column_and_stamp_page();
+        for bottom in [f32::INFINITY, 150.0] {
+            for ix in 0..20 {
+                let x = ix as f32 * 11.0 - 5.0;
+                for iy in 0..25 {
+                    let y = iy as f32 * 11.0 - 5.0;
+                    let brute_box =
+                        page.glyphs.iter().position(|g| g.above(bottom) && x >= g.rect[0] && x <= g.rect[2] && y >= g.rect[1] && y <= g.rect[3]);
+                    assert_eq!(page.glyph_at_above(x, y, bottom), brute_box, "glyph_at_above({x}, {y}, {bottom})");
+                    assert_eq!(page.nearest_above(x, y, bottom), brute_nearest_above(&page, x, y, bottom), "nearest_above({x}, {y}, {bottom})");
+                }
+            }
+        }
+        // Check glyphs_in matches brute force in reading order.
+        let rect = [15.0, 40.0, 175.0, 140.0];
+        let brute_in: Vec<usize> = page
+            .glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                let (cx, cy) = ((g.rect[0] + g.rect[2]) / 2.0, (g.rect[1] + g.rect[3]) / 2.0);
+                (rect[0]..=rect[2]).contains(&cx) && (rect[1]..=rect[3]).contains(&cy)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(page.glyphs_in(rect), brute_in);
+        // Check cache invalidates safely if public fields are mutated after caching.
+        let mut mutable =
+            PageText::new(vec![rect_glyph("a", 0.0, 0.0, 10.0, 10.0), rect_glyph("b", 12.0, 0.0, 22.0, 10.0)], vec![0, 0], vec![false, false], false);
+        assert_eq!(mutable.find("ab"), vec![0..2]);
+        mutable.space_before = vec![false, true];
+        assert_eq!(mutable.find("a b"), vec![0..2]);
+        assert!(mutable.find("ab").is_empty());
+        assert!(mutable.barcode_lines().is_empty());
+    }
+}

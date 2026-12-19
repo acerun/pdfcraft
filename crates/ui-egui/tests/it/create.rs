@@ -129,7 +129,7 @@ fn reduce_file_size_writes_a_compact_copy() {
     let (h, files, out) = reduce("photo.png", photo);
     let bytes = files.file(&out).expect("the copy is written");
     assert!(bytes.starts_with(b"%PDF-"));
-    assert!(bytes.len() < h.state().session.docs()[0].bytes.len(), "the copy is smaller");
+    assert!(bytes.len() < h.state().session.docs()[0].working_bytes().len(), "the copy is smaller");
     assert!(h.state().session.docs()[0].dirty, "the open document is unchanged");
     h.get_by_label_contains("% smaller");
 }

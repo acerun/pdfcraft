@@ -69,8 +69,78 @@ impl Iterator for PageWalk<'_> {
     }
 }
 
-pub(crate) fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
-    page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
+/// One child step during `/Count`-guided descent through a `/Pages` tree.
+enum KidStep {
+    Found(ObjRef),
+    Descend(ObjRef),
+    Skip(usize),
+}
+
+/// Classify one `/Kids` entry during `/Count`-guided descent; returns `None` when a `/Pages` node
+/// has a missing, non-positive or non-integer `/Count`, or an unexpected node type, so the caller
+/// falls back to [`PageWalk`].
+fn classify_kid(doc: &Document, kid: ObjRef, remaining: usize) -> Option<KidStep> {
+    let ko = doc.get(kid);
+    let kd = ko.as_dict()?;
+    if kd.name(b"Type") == Some(b"Page") {
+        return Some(if remaining == 0 { KidStep::Found(kid) } else { KidStep::Skip(1) });
+    }
+    if kd.name(b"Type") == Some(b"Pages") && kd.contains(b"Kids") {
+        let count = kd.get(b"Count").and_then(|c| doc.resolve(c).as_int()).and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)?;
+        return Some(if remaining >= count { KidStep::Skip(count) } else { KidStep::Descend(kid) });
+    }
+    None
+}
+
+/// `/Count`-guided `O(log N)` descent to 0-based leaf page `page`, bounded to depth 256 and
+/// guarded against cycles. Returns `None` on any missing/non-positive/inconsistent `/Count`,
+/// cycle or malformed node so [`page_ref`] falls back to [`PageWalk`].
+fn page_ref_by_count(doc: &Document, pages: ObjRef, page: usize) -> Option<ObjRef> {
+    let mut current = pages;
+    let mut remaining = page;
+    let mut seen = std::collections::HashSet::from([pages]);
+    for _ in 0..=256 {
+        let obj = doc.get(current);
+        let dict = obj.as_dict()?;
+        if dict.name(b"Type") == Some(b"Page") {
+            return (remaining == 0).then_some(current);
+        }
+        if dict.name(b"Type") != Some(b"Pages") {
+            return None;
+        }
+        let kids_obj = doc.resolve(dict.get(b"Kids")?);
+        let kids = kids_obj.as_array()?;
+        let mut next = None;
+        for kid_obj in kids {
+            let kid = kid_obj.as_ref()?;
+            if !seen.insert(kid) {
+                return None;
+            }
+            match classify_kid(doc, kid, remaining)? {
+                KidStep::Found(found) => return Some(found),
+                KidStep::Descend(child) => {
+                    next = Some(child);
+                    break;
+                }
+                KidStep::Skip(n) => remaining -= n,
+            }
+        }
+        current = next?;
+    }
+    None
+}
+
+/// The page object of 0-based leaf page `page`.
+///
+/// Uses `/Count`-guided `O(log N)` descent through balanced `/Pages` trees and falls back
+/// transparently to [`PageWalk`] when `/Count` is missing, non-positive, corrupt or cyclic.
+pub fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
+    let root = doc.root().ok_or(AnnotError::NoPageTree)?;
+    let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).ok_or(AnnotError::NoPageTree)?;
+    if let Some(found) = page_ref_by_count(doc, pages, page) {
+        return Ok(found);
+    }
+    PageWalk::new(doc, pages).nth(page).ok_or(AnnotError::NoSuchPage(page))
 }
 
 /// The entries of a page's `/Annots` (references or inline dictionaries).
@@ -314,4 +384,101 @@ pub fn isolate_annotations(doc: &mut Document, page: usize, indices: &[usize]) -
         d.remove(b"Contents");
     })?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+
+    use super::{AnnotError, page_ref, page_ref_by_count, page_refs};
+
+    fn make_page(doc: &mut Document, parent: ObjRef) -> ObjRef {
+        let mut page = Dict::new();
+        page.set(b"Type".to_vec(), Object::name("Page"));
+        page.set(b"Parent".to_vec(), Object::Ref(parent));
+        page.set(b"MediaBox".to_vec(), Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(612.0), Object::Real(792.0)]));
+        doc.add(Object::Dict(page))
+    }
+
+    fn make_balanced_tree(branches: usize, leaves_per_branch: usize) -> (Document, ObjRef, Vec<ObjRef>, Vec<ObjRef>) {
+        let mut doc = Document::new_empty();
+        let root = doc.root().expect("catalog");
+        let pages_root = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).expect("pages root");
+        let mut intermediates = Vec::with_capacity(branches);
+        let mut all_leaves = Vec::with_capacity(branches * leaves_per_branch);
+        for _ in 0..branches {
+            let mut mid = Dict::new();
+            mid.set(b"Type".to_vec(), Object::name("Pages"));
+            mid.set(b"Parent".to_vec(), Object::Ref(pages_root));
+            let mid_ref = doc.add(Object::Dict(mid));
+            let mut kids = Vec::with_capacity(leaves_per_branch);
+            for _ in 0..leaves_per_branch {
+                let leaf = make_page(&mut doc, mid_ref);
+                kids.push(Object::Ref(leaf));
+                all_leaves.push(leaf);
+            }
+            doc.update_dict(mid_ref, |d| {
+                d.set(b"Kids".to_vec(), Object::Array(kids));
+                d.set(b"Count".to_vec(), Object::Int(leaves_per_branch as i64));
+            })
+            .expect("update mid");
+            intermediates.push(mid_ref);
+        }
+        doc.update_dict(pages_root, |d| {
+            d.set(b"Kids".to_vec(), Object::Array(intermediates.iter().copied().map(Object::Ref).collect()));
+            d.set(b"Count".to_vec(), Object::Int(all_leaves.len() as i64));
+        })
+        .expect("update root");
+        (doc, pages_root, intermediates, all_leaves)
+    }
+
+    #[test]
+    fn page_ref_descends_balanced_tree_by_count() {
+        let (doc, pages_root, _, expected) = make_balanced_tree(5, 4);
+        let walked = page_refs(&doc).expect("page_refs");
+        assert_eq!(walked, expected);
+        for (idx, &want) in expected.iter().enumerate() {
+            assert_eq!(page_ref_by_count(&doc, pages_root, idx), Some(want), "fast path page {idx}");
+            assert_eq!(page_ref(&doc, idx), Ok(want), "page_ref {idx}");
+        }
+        assert_eq!(page_ref(&doc, expected.len()), Err(AnnotError::NoSuchPage(expected.len())));
+    }
+
+    #[test]
+    fn page_ref_falls_back_on_corrupt_counts_and_cycles() {
+        // Missing, zero, negative and non-integer `/Count` values on intermediate nodes.
+        for bad_count in [None, Some(Object::Int(0)), Some(Object::Int(-3)), Some(Object::String(PdfString::literal(b"four".to_vec())))] {
+            let (mut doc, pages_root, mids, expected) = make_balanced_tree(3, 3);
+            doc.update_dict(mids[0], |d| match bad_count {
+                Some(v) => d.set(b"Count".to_vec(), v),
+                None => {
+                    d.remove(b"Count");
+                }
+            })
+            .expect("corrupt count");
+            assert_eq!(page_ref_by_count(&doc, pages_root, 4), None, "corrupt count must trigger fallback");
+            for (idx, &want) in expected.iter().enumerate() {
+                assert_eq!(page_ref(&doc, idx), Ok(want), "fallback finds page {idx}");
+            }
+        }
+
+        // Overstated `/Count` on the first branch (claims 10, actually holds 3): asking for page 5
+        // descends into branch 0, runs out of kids, and falls back to `PageWalk`.
+        let (mut doc, pages_root, mids, expected) = make_balanced_tree(3, 3);
+        doc.update_dict(mids[0], |d| d.set(b"Count".to_vec(), Object::Int(10))).expect("overstate");
+        assert_eq!(page_ref_by_count(&doc, pages_root, 5), None);
+        assert_eq!(page_ref(&doc, 5), Ok(expected[5]));
+
+        // Cycle in `/Kids`: child points back to `pages_root`.
+        let (mut doc, pages_root, mids, expected) = make_balanced_tree(2, 2);
+        doc.update_dict(mids[0], |d| {
+            let mut kids = d.get(b"Kids").and_then(Object::as_array).cloned().expect("kids");
+            kids.insert(0, Object::Ref(pages_root));
+            d.set(b"Kids".to_vec(), Object::Array(kids));
+        })
+        .expect("inject cycle");
+        assert_eq!(page_ref_by_count(&doc, pages_root, 0), None);
+        assert_eq!(page_ref(&doc, 0), Ok(expected[0]));
+        assert_eq!(page_ref(&doc, 3), Ok(expected[3]));
+    }
 }

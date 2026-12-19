@@ -5,10 +5,13 @@
 //! back to engine edits, and draws the header's filter and "…" buttons for the chrome.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use craft::behavior::IconId;
-use craft::review::ui::comments::{CommentEdit, CommentsHeader, CommentsPanel, comments_filter_menu, comments_more_menu};
+use craft::review::ui::comments::{
+    CommentEdit, CommentsHeader, CommentsPanel, CommentsPanelOutput, CommentsPanelState, comments_filter_menu, comments_more_menu,
+};
 use craft::review::{CommentAnchor, CommentThread, PageOrder, ReviewStatus, ReviewerStatus, ThreadId};
 use craft::theme::{ControlSize, TypeRole};
 use craft::ui::buttons::IconButton;
@@ -16,12 +19,11 @@ use craft::ui::contract::{Entry, Props as _, SelectMode, Show as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::primitives::{IconSpec, SubmitKey};
 use craft::ui::runtime::env::Env;
-use pdfcraft_engine::{Edit, NoteIcon, ReviewState, Shape};
+use pdfcraft_engine::{Document, Edit, NoteIcon, ReviewState, Shape};
 use pdfcraft_render::{Annotation, AttachmentSource, DocInfo, ReviewStates};
 
-use crate::canvas::DocView;
 // PLAN: assumed `crate::comments::{kind_of, pdf_date_seconds, thread_id, rgb8}` re-exported (`rgb8` is private in w7's bridge) and `CommentView::{panel, select_keys, copy_text_request}` (pdf-comments-w7)
-use crate::comments::{CommentPrefs, CommentTool, kind_of, pdf_date_seconds, rgb8, thread_id};
+use crate::comments::{CommentPrefs, CommentTool, CommentView, kind_of, pdf_date_seconds, rgb8, thread_id};
 use crate::panels::Nav;
 
 /// Where a new note goes: this far from the page's right edge and down from its top, in page units.
@@ -83,11 +85,14 @@ enum CardRow {
 
 /// Which annotation each thread and message is, for turning the panel's edits back into the
 /// engine's `(page, index)` keys.
+#[derive(Debug)]
 struct ThreadMap {
     /// Per thread, the annotation of each message: the comment first, then its replies.
     keys: HashMap<ThreadId, Vec<(usize, usize)>>,
     /// The thread every annotation of a thread belongs to, group members and replies included.
     owner: HashMap<(usize, usize), ThreadId>,
+    /// Position of each `(page, index)` annotation in `DocInfo::annotations`, for O(1) lookup.
+    annot_index: HashMap<(usize, usize), usize>,
 }
 
 impl ThreadMap {
@@ -95,6 +100,114 @@ impl ThreadMap {
     fn key(&self, thread: ThreadId, index: usize) -> Option<(usize, usize)> {
         self.keys.get(&thread)?.get(index).copied()
     }
+
+    /// The annotation at `(page, index)` in `info`.
+    fn annotation<'a>(&self, info: &'a DocInfo, key: (usize, usize)) -> Option<&'a Annotation> {
+        let &idx = self.annot_index.get(&key)?;
+        info.annotations.get(idx)
+    }
+}
+
+/// Monotonic global revision counter for [`CachedComments`] so `CommentsPanel::revision` never
+/// collides across rebuilds or document tabs.
+static NEXT_COMMENTS_CACHE_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Cached comment threads, annotation lookup map, and reply count for the Comments panel.
+/// Rebuilt only when the document content generation, identity preferences, shared-review state,
+/// or interface locale changes.
+#[derive(Debug)]
+pub(crate) struct CachedComments {
+    doc_id: pdfcraft_engine::DocId,
+    revision: u64,
+    generation: u64,
+    reload_generation: u64,
+    shared_review: bool,
+    author: String,
+    email: String,
+    locale: String,
+    threads: Vec<CommentThread>,
+    map: ThreadMap,
+    thread_index: HashMap<ThreadId, usize>,
+    reply_count: usize,
+    /// Lead thread whose message `deletable` flags have been populated for `generation`.
+    deletable_lead: Option<ThreadId>,
+}
+
+impl CachedComments {
+    fn matches_inputs(&self, doc: &Document, prefs: &CommentPrefs, locale: &str) -> bool {
+        self.doc_id == doc.id
+            && self.generation == doc.content_generation()
+            && self.reload_generation == doc.reload_generation()
+            && self.shared_review == doc.shared_review().is_some()
+            && self.author == prefs.author
+            && self.email == prefs.email
+            && self.locale == locale
+    }
+
+    fn build(doc: &Document, prefs: &CommentPrefs, locale: &str) -> Self {
+        let (threads, map) = threads(doc, prefs);
+        let thread_index = threads.iter().enumerate().map(|(i, thread)| (thread.id, i)).collect();
+        let reply_count = reply_count(&doc.info);
+        Self {
+            doc_id: doc.id,
+            revision: NEXT_COMMENTS_CACHE_REV.fetch_add(1, Ordering::Relaxed),
+            generation: doc.content_generation(),
+            reload_generation: doc.reload_generation(),
+            shared_review: doc.shared_review().is_some(),
+            author: prefs.author.clone(),
+            email: prefs.email.clone(),
+            locale: locale.to_owned(),
+            threads,
+            map,
+            thread_index,
+            reply_count,
+            deletable_lead: None,
+        }
+    }
+
+    fn thread(&self, id: ThreadId) -> Option<&CommentThread> {
+        let &idx = self.thread_index.get(&id)?;
+        self.threads.get(idx)
+    }
+
+    /// Populates `message.deletable` on the single `lead` thread in place, clearing the previous
+    /// lead when selection moves. Only the lead card exposes message menus, so checking every
+    /// thread would repeatedly scan the PDF's annotation list for every row.
+    fn sync_deletable_for_lead(&mut self, doc: &Document, lead: Option<ThreadId>) {
+        if self.deletable_lead == lead {
+            return;
+        }
+        if let Some(prev) = self.deletable_lead
+            && let Some(&idx) = self.thread_index.get(&prev)
+            && let Some(thread) = self.threads.get_mut(idx)
+        {
+            for message in &mut thread.messages {
+                message.deletable = false;
+            }
+        }
+        if let Some(next) = lead
+            && let Some(&idx) = self.thread_index.get(&next)
+            && let Some(thread) = self.threads.get_mut(idx)
+        {
+            for (index, message) in thread.messages.iter_mut().enumerate() {
+                message.deletable = self.map.key(next, index).is_some_and(|(page, at)| doc.annotation_deletable(page, at));
+            }
+        }
+        self.deletable_lead = lead;
+    }
+}
+
+fn ensure_cached_mut<'a>(cache: &'a mut Option<CachedComments>, doc: &Document, prefs: &CommentPrefs) -> &'a mut CachedComments {
+    let locale = crate::i18n::current().code();
+    if cache.as_ref().is_some_and(|cached| !cached.matches_inputs(doc, prefs, locale)) {
+        *cache = None;
+    }
+    cache.get_or_insert_with(|| CachedComments::build(doc, prefs, locale))
+}
+
+/// Ensures `cache` matches `doc`, `prefs`, and the current locale, rebuilding only on change.
+pub(crate) fn ensure_cached<'a>(cache: &'a mut Option<CachedComments>, doc: &Document, prefs: &CommentPrefs) -> &'a CachedComments {
+    ensure_cached_mut(cache, doc, prefs)
 }
 
 fn review_status(state: &str) -> Option<ReviewStatus> {
@@ -198,6 +311,10 @@ fn threads(doc: &pdfcraft_engine::Document, prefs: &CommentPrefs) -> (Vec<Commen
         });
         keys.insert(id, members);
     }
+    let mut annot_index = HashMap::with_capacity(info.annotations.len());
+    for (i, a) in info.annotations.iter().enumerate() {
+        annot_index.entry((a.page, a.index)).or_insert(i);
+    }
     let owner = info
         .annotations
         .iter()
@@ -208,18 +325,14 @@ fn threads(doc: &pdfcraft_engine::Document, prefs: &CommentPrefs) -> (Vec<Commen
             keys.contains_key(&id).then_some((key, id))
         })
         .collect();
-    (list, ThreadMap { keys, owner })
-}
-
-fn annotation_at(info: &DocInfo, key: (usize, usize)) -> Option<&Annotation> {
-    info.annotations.iter().find(|a| (a.page, a.index) == key)
+    (list, ThreadMap { keys, owner, annot_index })
 }
 
 /// The rows a comment's card menu adds: its attachment, checkmark, copy and properties. Replies
 /// add none.
-fn card_rows(doc: &pdfcraft_engine::Document, map: &ThreadMap, thread: &CommentThread, index: usize) -> Vec<Entry<CardRow>> {
+fn card_rows(doc: &Document, map: &ThreadMap, thread: &CommentThread, index: usize) -> Vec<Entry<CardRow>> {
     let info = &doc.info;
-    let Some(a) = (index == 0).then(|| map.key(thread.id, 0)).flatten().and_then(|key| annotation_at(info, key)) else {
+    let Some(a) = (index == 0).then(|| map.key(thread.id, 0)).flatten().and_then(|key| map.annotation(info, key)) else {
         return Vec::new();
     };
     let mut rows = Vec::new();
@@ -249,21 +362,12 @@ fn now_seconds() -> i64 {
     crate::platform::wall_time().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
 }
 
-/// Draw the panel. Returns an edit to apply (posting, replying, deleting…).
-pub(crate) fn show(
-    ui: &mut egui::Ui,
-    doc: &pdfcraft_engine::Document,
-    view: &mut DocView,
-    prefs: &CommentPrefs,
-    allowed: bool,
-    nav: &mut Option<Nav>,
-) -> Option<Edit> {
-    let info = &doc.info;
-    let (mut list, map) = threads(doc, prefs);
+/// Keeps the panel's selection and reveal state in step with the page's annotation selection.
+fn sync_selection_and_reveal(comments: &mut CommentView, map: &ThreadMap) {
     // Keep the panel's selection in step with the page's (clicks on the page, or newly added comments),
     // without disturbing an open inline editor.
     let mut selected_threads = Vec::new();
-    for key in view.session.comments.selection() {
+    for key in comments.selection() {
         if let Some(&id) = map.owner.get(&key)
             && !selected_threads.contains(&id)
         {
@@ -272,70 +376,83 @@ pub(crate) fn show(
     }
     let lead = selected_threads.first().copied();
     let synced = craft::behavior::Selection::new(selected_threads, lead, lead);
-    if view.session.comments.panel.selected.items != synced.items || view.session.comments.panel.selected.lead != synced.lead {
-        view.session.comments.panel.selected = synced;
+    if comments.panel.selected.items != synced.items || comments.panel.selected.lead != synced.lead {
+        comments.panel.selected = synced;
     }
     // A comment selected elsewhere (on the page, or just added) is revealed in this same pass: the
     // panel unfolds its page and scrolls its card in. A reply or group member reveals its comment.
     // `reveal` drops an inline edit when the lead changes, so preserve a newly opened editor on the
     // revealed comment or an unsaved note being typed in another card.
-    if std::mem::take(&mut view.session.comments.reveal)
-        && let Some(id) = view.session.comments.selection().first().and_then(|key| map.owner.get(key).copied())
+    if std::mem::take(&mut comments.reveal)
+        && let Some(id) = comments.selection().first().and_then(|key| map.owner.get(key).copied())
     {
-        let saved_edit = view.session.comments.panel.editing.clone();
-        view.session.comments.panel.reveal(id);
+        let saved_edit = comments.panel.editing.clone();
+        comments.panel.reveal(id);
         match saved_edit {
-            Some((thread, index, text)) if thread == id => view.session.comments.panel.edit(thread, index, text),
+            Some((thread, index, text)) if thread == id => comments.panel.edit(thread, index, text),
             Some((thread, index, text)) if !text.is_empty() => {
-                view.session.comments.panel.editing = Some((thread, index, text));
+                comments.panel.editing = Some((thread, index, text));
             }
             _ => {}
         }
     }
-    // Only the lead card exposes message menus. Checking every annotation would repeatedly scan the PDF's
-    // annotation list for every row, making a large comments panel quadratic even when its pages are folded.
-    if let Some(lead) = view.session.comments.panel.selected.lead
-        && let Some(thread) = list.iter_mut().find(|thread| thread.id == lead)
-    {
-        for (index, message) in thread.messages.iter_mut().enumerate() {
-            message.deletable = map.key(lead, index).is_some_and(|(page, at)| doc.annotation_deletable(page, at));
+}
+
+struct EditCx<'a> {
+    doc: &'a Document,
+    cached: &'a CachedComments,
+    prefs: &'a CommentPrefs,
+    current_page: usize,
+}
+
+fn apply_host_row(cx: &EditCx<'_>, comments: &mut CommentView, host: (ThreadId, usize, CardRow), author: &str, applied: &mut Vec<Edit>) {
+    let (id, index, row) = host;
+    let Some(key) = cx.cached.map.key(id, index) else { return };
+    match row {
+        CardRow::SaveAttachment => comments.attachment_request = Some((key.0, key.1, false)),
+        CardRow::OpenAttachment => comments.attachment_request = Some((key.0, key.1, true)),
+        CardRow::ToggleCheck => {
+            let marked = cx.cached.thread(id).is_some_and(|t| t.marked);
+            applied.push(Edit::MarkAnnotation { page: key.0, index: key.1, marked: !marked, author: author.to_owned() });
+        }
+        CardRow::CopyText => {
+            let text = cx.cached.map.annotation(&cx.doc.info, key).and_then(|a| a.contents.clone()).unwrap_or_default();
+            comments.copy_text_request = Some(text);
+        }
+        CardRow::Properties => comments.props_request = Some(key),
+        CardRow::MakeDefault => comments.default_request = Some(key),
+        CardRow::CopyComment => {
+            // The card's comment alone (the page's menu copies the whole selection).
+            comments.select_only(key);
+            comments.copy_request = true;
         }
     }
-    // The dock title has one line. Lay out its subtitle before the composer so both get their own space.
-    let replies = reply_count(info);
-    if replies > 0 {
-        let caption = crate::i18n::trn(crate::i18n::current(), replies as u64, "{n} reply", "{n} replies");
-        Text::new(caption).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+}
+
+fn apply_panel_output(
+    cx: &EditCx<'_>,
+    comments: &mut CommentView,
+    output: CommentsPanelOutput<CardRow>,
+    edited_before: Option<(ThreadId, usize, String)>,
+    nav: &mut Option<Nav>,
+) -> Option<Edit> {
+    if output.edits.is_empty() && output.host.is_none() {
+        return None;
     }
-    // The panel ends an edit at or after a deleted reply. Below, the editor of a later reply follows that reply up.
-    let edited_before = view.session.comments.panel.editing.clone();
-    let output = CommentsPanel::new(tl!("Comments"), &list, &mut view.session.comments.panel)
-        .header(CommentsHeader::Hosted)
-        .page_order(PageOrder::Document)
-        .select_mode(SelectMode::Multi)
-        .reply_submit(SubmitKey::Enter)
-        .read_only(!allowed)
-        .now(now_seconds())
-        .page_label(|page| info.pages.get(page).map_or("?", |p| p.label.as_str()).to_owned())
-        .card_rows(|thread, index| card_rows(doc, &map, thread, index))
-        .show(ui);
-    // Picking a card in the panel (even one already selected on the page) acts on the card's
-    // comment, forgetting any group subordinate a page click remembered (#4358).
-    if output.response.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
-        view.session.comments.member = None;
-    }
+    let info = &cx.doc.info;
+    let map = &cx.cached.map;
     let mut applied = Vec::new();
-    let author = prefs.author_for(Some(doc));
+    let author = cx.prefs.author_for(Some(cx.doc));
     for e in output.edits {
         match e {
             CommentEdit::Add { text, .. } => {
-                let page = view.current().min(info.pages.len().saturating_sub(1));
+                let page = cx.current_page.min(info.pages.len().saturating_sub(1));
                 if let Some(p) = info.pages.get(page) {
                     let at = p.view_to_user(p.width - NOTE_FROM_RIGHT, NOTE_FROM_TOP);
                     applied.push(Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
                         page,
                         shape: Shape::Note { at: [at[0] as f64, at[1] as f64], icon: NoteIcon::Comment },
-                        style: prefs.style(CommentTool::Note),
+                        style: cx.prefs.style(CommentTool::Note),
                         contents: text.trim().to_string(),
                         author: author.clone(),
                     }));
@@ -353,15 +470,15 @@ pub(crate) fn show(
             }
             CommentEdit::Delete { thread, index, .. } => {
                 if let Some((page, at)) = map.key(thread, index)
-                    && doc.annotation_deletable(page, at)
+                    && cx.doc.annotation_deletable(page, at)
                 {
                     if index == 0 {
-                        view.session.comments.clear_selection();
+                        comments.clear_selection();
                     } else if let Some((et, ei, text)) = edited_before.clone()
                         && et == thread
                     {
                         // The reply the editor was on moved up one place; an edit of the deleted reply ends.
-                        view.session.comments.panel.editing = (ei > index).then(|| (et, ei - 1, text));
+                        comments.panel.editing = (ei > index).then(|| (et, ei - 1, text));
                     }
                     applied.push(Edit::DeleteAnnotation { page, index: at });
                 }
@@ -378,47 +495,27 @@ pub(crate) fn show(
             }
             CommentEdit::Select(ids) => {
                 // The lead goes first: `select_keys` makes its first key the one with the handles.
-                let lead = view.session.comments.panel.selected.lead;
+                let lead = comments.panel.selected.lead;
                 let ordered = lead.into_iter().chain(ids.iter().copied().filter(|id| Some(*id) != lead));
                 let keys: Vec<(usize, usize)> = ordered.filter_map(|id| map.key(id, 0)).collect();
-                view.session.comments.select_keys(&keys);
+                comments.select_keys(&keys);
                 if let Some(&key) = keys.first()
-                    && let Some(a) = annotation_at(info, key)
+                    && let Some(a) = map.annotation(info, key)
                 {
                     let rotation = info.pages.get(a.page).map_or(0, |p| p.rotation);
                     *nav = Some(Nav::Flash(a.page, a.shown_rect(rotation)));
                 }
             }
             CommentEdit::CopyText { thread, index, .. } => {
-                if let Some(a) = map.key(thread, index).and_then(|key| annotation_at(info, key)) {
-                    view.session.comments.copy_text_request = Some(a.contents.clone().unwrap_or_default());
+                if let Some(a) = map.key(thread, index).and_then(|key| map.annotation(info, key)) {
+                    comments.copy_text_request = Some(a.contents.clone().unwrap_or_default());
                 }
             }
             _ => {}
         }
     }
-    if let Some((id, index, row)) = output.host
-        && let Some(key) = map.key(id, index)
-    {
-        match row {
-            CardRow::SaveAttachment => view.session.comments.attachment_request = Some((key.0, key.1, false)),
-            CardRow::OpenAttachment => view.session.comments.attachment_request = Some((key.0, key.1, true)),
-            CardRow::ToggleCheck => {
-                let marked = list.iter().find(|t| t.id == id).is_some_and(|t| t.marked);
-                applied.push(Edit::MarkAnnotation { page: key.0, index: key.1, marked: !marked, author: author.clone() });
-            }
-            CardRow::CopyText => {
-                let text = annotation_at(info, key).and_then(|a| a.contents.clone()).unwrap_or_default();
-                view.session.comments.copy_text_request = Some(text);
-            }
-            CardRow::Properties => view.session.comments.props_request = Some(key),
-            CardRow::MakeDefault => view.session.comments.default_request = Some(key),
-            CardRow::CopyComment => {
-                // The card's comment alone (the page's menu copies the whole selection).
-                view.session.comments.select_only(key);
-                view.session.comments.copy_request = true;
-            }
-        }
+    if let Some(host) = output.host {
+        apply_host_row(cx, comments, host, &author, &mut applied);
     }
     match applied.len() {
         0 | 1 => applied.pop(),
@@ -426,16 +523,62 @@ pub(crate) fn show(
     }
 }
 
+/// Draw the panel. Returns an edit to apply (posting, replying, deleting…).
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    doc: &Document,
+    comments: &mut CommentView,
+    current_page: usize,
+    cache: &mut Option<CachedComments>,
+    prefs: &CommentPrefs,
+    nav: &mut Option<Nav>,
+) -> Option<Edit> {
+    let info = &doc.info;
+    let allowed = doc.allows_annotation();
+    let cached = ensure_cached_mut(cache, doc, prefs);
+    sync_selection_and_reveal(comments, &cached.map);
+    cached.sync_deletable_for_lead(doc, comments.panel.selected.lead);
+    let cached: &CachedComments = cached;
+    // The dock title has one line. Lay out its subtitle before the composer so both get their own space.
+    let replies = cached.reply_count;
+    if replies > 0 {
+        let caption = crate::i18n::trn(crate::i18n::current(), replies as u64, "{n} reply", "{n} replies");
+        Text::new(caption).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+    }
+    // The panel ends an edit at or after a deleted reply. Below, the editor of a later reply follows that reply up.
+    let edited_before = comments.panel.editing.clone();
+    let output = CommentsPanel::new(tl!("Comments"), &cached.threads, &mut comments.panel)
+        .header(CommentsHeader::Hosted)
+        .page_order(PageOrder::Document)
+        .select_mode(SelectMode::Multi)
+        .reply_submit(SubmitKey::Enter)
+        .read_only(!allowed)
+        .now(now_seconds())
+        .revision(cached.revision)
+        .page_label(|page| info.pages.get(page).map_or("?", |p| p.label.as_str()).to_owned())
+        .card_rows(|thread, index| card_rows(doc, &cached.map, thread, index))
+        .show(ui);
+    // Picking a card in the panel (even one already selected on the page) acts on the card's
+    // comment, forgetting any group subordinate a page click remembered (#4358).
+    if output.response.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
+        comments.member = None;
+    }
+    let cx = EditCx { doc, cached, prefs, current_page };
+    apply_panel_output(&cx, comments, output, edited_before, nav)
+}
+
 /// The Comments panel header's search toggle and its filter and options menus. Returns the command of
 /// the "…" menu row picked, for the caller to run.
 pub(crate) fn header(
     ui: &mut egui::Ui,
-    doc: &pdfcraft_engine::Document,
-    view: &mut DocView,
+    doc: &Document,
+    state: &mut CommentsPanelState,
+    cache: &mut Option<CachedComments>,
     prefs: &CommentPrefs,
     enabled: impl Fn(&str) -> bool,
 ) -> Option<&'static str> {
-    let (list, _) = threads(doc, prefs);
+    let cached = ensure_cached(cache, doc, prefs);
+    let list = &cached.threads;
     let env = Env::of(ui);
     // The dock supplies the small Close button immediately after these three actions.
     let action_width = 4.0 * env.tokens.size.control.sm + 3.0 * env.tokens.space.gap.item;
@@ -443,7 +586,6 @@ pub(crate) fn header(
     if room.is_finite() && !ui.is_sizing_pass() && room > action_width {
         ui.add_space(room - action_width);
     }
-    let state = &mut view.session.comments.panel;
     let search = IconButton::new(IconSpec::svg(IconId::new("search")))
         .label(tl!("Search comments").to_string())
         .size(ControlSize::Sm)
@@ -460,7 +602,7 @@ pub(crate) fn header(
         .label(tl!("Filter comments").to_string())
         .selected(state.filter.is_active())
         .show(ui);
-    comments_filter_menu(ui, &filter, &list, state);
+    comments_filter_menu(ui, &filter, list, state);
     let more = IconButton::new(IconSpec::svg(IconId::new("more"))).size(ControlSize::Sm).label(tl!("More options").to_string()).show(ui);
     let hide_all = if doc.comments_hidden() { tl!("Show all comments") } else { tl!("Hide all comments") };
     let mut rows = vec![
@@ -477,7 +619,7 @@ pub(crate) fn header(
     // Into the pages, for good once saved: apart from the list's other commands.
     rows.push(Entry::separator());
     rows.push(Entry::new("comment.flatten", tl!("Flatten comments").to_string()).enabled(enabled("comment.flatten")));
-    comments_more_menu(ui, &more, &list, state, &rows)
+    comments_more_menu(ui, &more, list, state, &rows)
 }
 
 #[cfg(test)]
@@ -536,5 +678,80 @@ mod tests {
 
         let non_ink = mock_annotation("Square", Some("FreehandHighlight"));
         assert_eq!(kind_label(&non_ink), "Rectangle");
+    }
+
+    #[test]
+    fn cached_comments_reuses_threads_and_patches_lead_deletable_in_place() {
+        let mut session = pdfcraft_engine::Session::new();
+        let blank = session.create_blank(200.0, 300.0, 1).unwrap();
+        let id = session.open_new("review.pdf", blank).unwrap();
+        let mut prefs = CommentPrefs::default();
+        prefs.author = "Alice".into();
+        session
+            .apply(
+                id,
+                Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+                    page: 0,
+                    shape: Shape::Note { at: [40.0, 40.0], icon: NoteIcon::Comment },
+                    style: prefs.style(CommentTool::Note),
+                    contents: "Check timing".into(),
+                    author: "Alice".into(),
+                }),
+            )
+            .unwrap();
+        session.apply(id, Edit::ReplyToAnnotation { page: 0, index: 0, text: "Confirmed".into(), author: "Bob".into() }).unwrap();
+
+        let mut cache = None;
+        let doc = session.get(id).unwrap();
+        let (tid, initial_rev) = {
+            let cached = ensure_cached_mut(&mut cache, doc, &prefs);
+            assert_eq!(cached.threads.len(), 1);
+            assert_eq!(cached.reply_count, 1);
+            assert!(!cached.threads[0].messages[0].deletable);
+            let tid = cached.threads[0].id;
+            let rev = cached.revision;
+            cached.sync_deletable_for_lead(doc, Some(tid));
+            assert!(cached.threads[0].messages[0].deletable);
+            assert_eq!(cached.deletable_lead, Some(tid));
+            (tid, rev)
+        };
+
+        // Re-reading with unchanged inputs reuses the cached entry and preserves lead state and revision.
+        let again = ensure_cached(&mut cache, doc, &prefs);
+        assert_eq!(again.deletable_lead, Some(tid));
+        assert_eq!(again.revision, initial_rev);
+        assert!(again.threads[0].messages[0].deletable);
+
+        // Moving selection off the lead clears its deletable flag in place without bumping revision.
+        let cached = ensure_cached_mut(&mut cache, doc, &prefs);
+        cached.sync_deletable_for_lead(doc, None);
+        assert!(!cached.threads[0].messages[0].deletable);
+        assert_eq!(cached.deletable_lead, None);
+        assert_eq!(cached.revision, initial_rev);
+
+        // Changing identity prefs invalidates and rebuilds the cache with a fresh revision.
+        prefs.author = "Carol".into();
+        let rebuilt = ensure_cached(&mut cache, doc, &prefs);
+        assert_eq!(rebuilt.author, "Carol");
+        let rebuilt_rev = rebuilt.revision;
+        assert_ne!(rebuilt_rev, initial_rev);
+
+        // Adding another comment bumps content_generation and rebuilds threads with a fresh revision.
+        session
+            .apply(
+                id,
+                Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+                    page: 0,
+                    shape: Shape::Note { at: [80.0, 80.0], icon: NoteIcon::Comment },
+                    style: prefs.style(CommentTool::Note),
+                    contents: "Second note".into(),
+                    author: "Carol".into(),
+                }),
+            )
+            .unwrap();
+        let updated = ensure_cached(&mut cache, session.get(id).unwrap(), &prefs);
+        assert_eq!(updated.threads.len(), 2);
+        assert_eq!(updated.reply_count, 1);
+        assert_ne!(updated.revision, rebuilt_rev);
     }
 }

@@ -5,15 +5,15 @@
 //! explain cleanly that shared-folder sync is available in the desktop app.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use pdfcraft_engine::DocId;
 #[cfg(not(target_arch = "wasm32"))]
 use pdfcraft_engine::shared_review::{
-    PublishPlan, PublishRequest, ReviewFileInput, ReviewerIdentity, SharedReviewMetadata, SyncPullReport, SyncTracker, datetime_from_unix,
-    plan_publish_xml,
+    PreparedPull, PublishPlan, PublishRequest, ReviewFileInput, ReviewerIdentity, SharedReviewMetadata, SyncPullReport, SyncTracker,
+    datetime_from_unix, plan_publish_xml, prepare_shared_review_pull,
 };
 
 use crate::PdfCraftApp;
@@ -21,6 +21,38 @@ use crate::PdfCraftApp;
 /// Maximum single reviewer XML size read from a shared review folder (16 MiB).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_REVIEW_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum merge-only retries when local edits race with an off-thread shared-review pull.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PULL_RETRIES: u8 = 3;
+
+/// Cached reviewer XML file keyed by filename, reused when `(modified, len)` is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct CachedReviewXml {
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) len: u64,
+    pub(crate) input: ReviewFileInput,
+}
+
+/// Per-folder XML metadata cache ignored by `PartialEq` so [`SharedReviewViewState`] keeps its
+/// value-equality semantics.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReviewXmlCache {
+    pub(crate) folder: String,
+    pub(crate) files: HashMap<String, CachedReviewXml>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PartialEq for ReviewXmlCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Eq for ReviewXmlCache {}
 
 /// Background shared-review operation currently in flight for a document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,13 +76,52 @@ pub struct SharedReviewViewState {
     pub blocked_deletes: usize,
     /// Whether the user dismissed the Shared Review notice bar for this tab.
     pub bar_dismissed: bool,
+    /// Cached reviewer XML files for the current shared review folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) xml_cache: ReviewXmlCache,
 }
 
 /// Result delivered by [`PdfCraftApp::review_jobs`] back to the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ReviewJobResult {
-    Check { auto: bool, result: Result<Vec<ReviewFileInput>, String> },
+    Check { auto: bool, retries_left: u8, result: Result<Box<CheckOutcome>, String> },
     Publish { force_delete: bool, result: Result<Box<PublishOutcome>, String> },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CheckOutcome {
+    prepared: PreparedPull,
+    files: Vec<ReviewFileInput>,
+    cache: ReviewXmlCache,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CheckJob {
+    cos: pdfcraft_cos::Document,
+    tracker: SyncTracker,
+    base_content_generation: u64,
+    folder: String,
+    my_filename: Option<String>,
+    prev_cache: ReviewXmlCache,
+    lang: crate::i18n::Lang,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct MergeOnlyJob {
+    cos: pdfcraft_cos::Document,
+    tracker: SyncTracker,
+    base_content_generation: u64,
+    files: Vec<ReviewFileInput>,
+    cache: ReviewXmlCache,
+    lang: crate::i18n::Lang,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RetryMerge {
+    auto: bool,
+    retries_left: u8,
+    files: Vec<ReviewFileInput>,
+    cache: ReviewXmlCache,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,12 +181,50 @@ fn decode_xml_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn read_cached_review_file(
+    entry: &std::fs::DirEntry,
+    my_filename: Option<&str>,
+    prev_cache: &HashMap<String, CachedReviewXml>,
+) -> Option<(String, CachedReviewXml)> {
+    if !entry.file_type().ok()?.is_file() {
+        return None;
+    }
+    let filename = entry.file_name().to_string_lossy().into_owned();
+    if !is_review_xml_filename(&filename) {
+        return None;
+    }
+    let path = entry.path();
+    let meta = entry.metadata().or_else(|_| std::fs::metadata(&path)).ok()?;
+    let len = meta.len();
+    if len > MAX_REVIEW_XML_BYTES {
+        log::warn!("skipping oversized shared-review XML file: {}", path.display());
+        return None;
+    }
+    let modified = meta.modified().ok();
+    let is_mine = my_filename.is_some_and(|mine| filename.eq_ignore_ascii_case(mine));
+    let input = if let Some(cached) = prev_cache.get(&filename)
+        && modified.is_some()
+        && cached.modified == modified
+        && cached.len == len
+    {
+        let mut reused = cached.input.clone();
+        reused.is_mine = is_mine;
+        reused
+    } else {
+        let bytes = std::fs::read(&path).ok()?;
+        ReviewFileInput { filename: filename.clone(), xml: decode_xml_bytes(&bytes), is_mine }
+    };
+    Some((filename, CachedReviewXml { modified, len, input }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn read_review_dir(
     dir: &Path,
     my_filename: Option<&str>,
+    prev_cache: &HashMap<String, CachedReviewXml>,
     cancel: &craft::host::queue::Cancel,
     lang: crate::i18n::Lang,
-) -> Result<Vec<ReviewFileInput>, String> {
+) -> Result<(Vec<ReviewFileInput>, HashMap<String, CachedReviewXml>), String> {
     crate::i18n::set_current(lang);
     let entries = std::fs::read_dir(dir).map_err(|e| {
         crate::i18n::fmt(
@@ -124,32 +233,41 @@ fn read_review_dir(
         )
     })?;
     let mut files = Vec::new();
+    let mut next_cache = HashMap::with_capacity(prev_cache.len());
     for entry in entries {
         if cancel.is_cancelled() {
             return Err(tl!("Shared review check was cancelled.").to_string());
         }
         let Ok(entry) = entry else { continue };
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
-            continue;
-        }
-        let filename = entry.file_name().to_string_lossy().into_owned();
-        if !is_review_xml_filename(&filename) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        if meta.len() > MAX_REVIEW_XML_BYTES {
-            log::warn!("skipping oversized shared-review XML file: {}", path.display());
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let xml = decode_xml_bytes(&bytes);
-        let is_mine = my_filename.is_some_and(|mine| filename.eq_ignore_ascii_case(mine));
-        files.push(ReviewFileInput { filename, xml, is_mine });
+        let Some((filename, cached)) = read_cached_review_file(&entry, my_filename, prev_cache) else { continue };
+        files.push(cached.input.clone());
+        next_cache.insert(filename, cached);
     }
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
-    Ok(files)
+    Ok((files, next_cache))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_check_job(job: CheckJob, cancel: &craft::host::queue::Cancel) -> Result<CheckOutcome, String> {
+    crate::i18n::set_current(job.lang);
+    let empty = HashMap::new();
+    let prev_files = if job.prev_cache.folder == job.folder { &job.prev_cache.files } else { &empty };
+    let (files, next_files) = read_review_dir(Path::new(&job.folder), job.my_filename.as_deref(), prev_files, cancel, job.lang)?;
+    if cancel.is_cancelled() {
+        return Err(tl!("Shared review check was cancelled.").to_string());
+    }
+    let prepared = prepare_shared_review_pull(job.cos, job.tracker, &files, job.base_content_generation).map_err(|e| e.to_string())?;
+    Ok(CheckOutcome { prepared, files, cache: ReviewXmlCache { folder: job.folder, files: next_files } })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_merge_only_job(job: MergeOnlyJob, cancel: &craft::host::queue::Cancel) -> Result<CheckOutcome, String> {
+    crate::i18n::set_current(job.lang);
+    if cancel.is_cancelled() {
+        return Err(tl!("Shared review check was cancelled.").to_string());
+    }
+    let prepared = prepare_shared_review_pull(job.cos, job.tracker, &job.files, job.base_content_generation).map_err(|e| e.to_string())?;
+    Ok(CheckOutcome { prepared, files: job.files, cache: job.cache })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -356,13 +474,13 @@ impl PdfCraftApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn start_shared_review_check_inner(&mut self, ctx: &egui::Context, id: DocId, auto: bool) {
-        let Some(meta) = self.session.get(id).and_then(|d| d.shared_review()).cloned() else { return };
+    fn prepare_check_job(&mut self, id: DocId, auto: bool) -> Option<CheckJob> {
+        let meta = self.session.get(id).and_then(|d| d.shared_review()).cloned()?;
         if self.views.iter().any(|v| v.id == id && v.shared_review.busy.is_some()) {
             if !auto {
                 self.notify_tr("Shared review sync is already running");
             }
-            return;
+            return None;
         }
         let folder = self.views.iter().find(|v| v.id == id).and_then(|v| effective_folder(&meta, &v.shared_review).map(str::to_owned));
         let Some(folder) = folder else {
@@ -371,27 +489,55 @@ impl PdfCraftApp {
                 self.set_review_error(id, err);
                 self.notify_tr("Choose the shared review folder first");
             }
-            return;
+            return None;
         };
         if let Err(why) = crate::agent_scope::check(Path::new(&folder), crate::agent_scope::FileUse::Read) {
             if !auto {
                 self.set_review_error(id, why.clone());
                 self.notify(why);
             }
-            return;
+            return None;
         }
+        self.session.ensure_scan_complete(id);
+        let (snapshot, permitted, read_only_reason) = {
+            let doc = self.session.get(id)?;
+            (doc.shared_review_pull_snapshot(), doc.allows_annotation() || doc.allows_modification(), doc.read_only_reason.clone())
+        };
+        let Some((cos, tracker, base_content_generation)) = snapshot else {
+            if !auto {
+                let err = read_only_reason.unwrap_or_else(|| tl!("This document is read-only.").to_string());
+                self.set_review_error(id, err.clone());
+                self.notify(err);
+            }
+            return None;
+        };
+        if !permitted {
+            if !auto {
+                let err = pdfcraft_engine::EditError::NotPermitted("commenting").to_string();
+                self.set_review_error(id, err.clone());
+                self.notify(err);
+            }
+            return None;
+        }
+        let prev_cache = self.views.iter().find(|v| v.id == id).map(|v| v.shared_review.xml_cache.clone()).unwrap_or_default();
         let my_filename = self.comment_prefs.review_identity().and_then(|ident| ident.xml_filename().ok());
+        Some(CheckJob { cos, tracker, base_content_generation, folder, my_filename, prev_cache, lang: crate::i18n::current() })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_shared_review_check_inner(&mut self, ctx: &egui::Context, id: DocId, auto: bool) {
+        let Some(job) = self.prepare_check_job(id, auto) else { return };
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.shared_review.busy = Some(ReviewBusy::Checking);
             v.shared_review.last_error = None;
         }
-        let lang = crate::i18n::current();
+        let lang = job.lang;
         self.review_jobs.submit(id, Default::default(), move |cancel| {
-            let result = pdfcraft_engine::guard(|| read_review_dir(Path::new(&folder), my_filename.as_deref(), cancel, lang)).unwrap_or_else(|m| {
+            let result = pdfcraft_engine::guard(|| run_check_job(job, cancel).map(Box::new)).unwrap_or_else(|m| {
                 crate::i18n::set_current(lang);
                 Err(crate::i18n::fmt(tl!("That didn't work: an internal error stopped it ({m})."), &[("m", m.as_str())]))
             });
-            ReviewJobResult::Check { auto, result }
+            ReviewJobResult::Check { auto, retries_left: MAX_PULL_RETRIES, result }
         });
         ctx.request_repaint();
     }
@@ -513,6 +659,7 @@ impl PdfCraftApp {
                 v.shared_review.folder_override = Some(folder.clone());
                 v.shared_review.last_error = None;
                 v.shared_review.bar_dismissed = false;
+                v.shared_review.xml_cache = ReviewXmlCache::default();
             }
             app.start_shared_review_check(ctx, id);
         });
@@ -525,7 +672,9 @@ impl PdfCraftApp {
         while let Some(finished) = self.review_jobs.try_recv() {
             any = true;
             match finished.result {
-                ReviewJobResult::Check { auto, result } => self.apply_shared_review_check(ctx, finished.key, auto, result),
+                ReviewJobResult::Check { auto, retries_left, result } => {
+                    self.apply_shared_review_check(ctx, finished.key, auto, retries_left, result);
+                }
                 ReviewJobResult::Publish { force_delete, result } => self.apply_shared_review_publish(finished.key, force_delete, result),
             }
         }
@@ -535,43 +684,81 @@ impl PdfCraftApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn apply_shared_review_check(&mut self, ctx: &egui::Context, id: DocId, auto: bool, result: Result<Vec<ReviewFileInput>, String>) {
+    fn fail_shared_review_check(&mut self, id: DocId, auto: bool, err: String) {
+        for v in self.views.iter_mut().filter(|v| v.id == id) {
+            v.shared_review.last_error = Some(err.clone());
+            if !auto {
+                v.shared_review.bar_dismissed = false;
+            }
+        }
+        if !auto {
+            self.notify(err);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retry_shared_review_merge(&mut self, ctx: &egui::Context, id: DocId, retry: RetryMerge) {
+        if retry.retries_left == 0 {
+            let err = tl!("Document changed repeatedly while syncing shared review comments. Try again.").to_string();
+            self.fail_shared_review_check(id, retry.auto, err);
+            return;
+        }
+        let Some((cos, tracker, base_content_generation)) = self.session.get(id).and_then(pdfcraft_engine::Document::shared_review_pull_snapshot)
+        else {
+            return;
+        };
+        for v in self.views.iter_mut().filter(|v| v.id == id) {
+            v.shared_review.busy = Some(ReviewBusy::Checking);
+            v.shared_review.last_error = None;
+        }
+        let lang = crate::i18n::current();
+        let job = MergeOnlyJob { cos, tracker, base_content_generation, files: retry.files, cache: retry.cache, lang };
+        let auto = retry.auto;
+        let next_retries = retry.retries_left - 1;
+        self.review_jobs.submit(id, Default::default(), move |cancel| {
+            let result = pdfcraft_engine::guard(|| run_merge_only_job(job, cancel).map(Box::new)).unwrap_or_else(|m| {
+                crate::i18n::set_current(lang);
+                Err(crate::i18n::fmt(tl!("That didn't work: an internal error stopped it ({m})."), &[("m", m.as_str())]))
+            });
+            ReviewJobResult::Check { auto, retries_left: next_retries, result }
+        });
+        ctx.request_repaint();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_shared_review_check(&mut self, ctx: &egui::Context, id: DocId, auto: bool, retries_left: u8, result: Result<Box<CheckOutcome>, String>) {
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.shared_review.busy = None;
         }
         if self.session.get(id).is_none() {
             return;
         }
-        let files = match result {
-            Ok(files) => files,
+        let CheckOutcome { prepared, files, cache } = match result {
+            Ok(outcome) => *outcome,
             Err(err) => {
-                for v in self.views.iter_mut().filter(|v| v.id == id) {
-                    v.shared_review.last_error = Some(err.clone());
-                    if !auto {
-                        v.shared_review.bar_dismissed = false;
-                    }
-                }
-                if !auto {
-                    self.notify(err);
-                }
+                self.fail_shared_review_check(id, auto, err);
                 return;
             }
         };
-        let report = match self.session.sync_shared_review_pull(id, &files) {
-            Ok(report) => report,
+        for v in self.views.iter_mut().filter(|v| v.id == id) {
+            v.shared_review.xml_cache = cache.clone();
+        }
+        let report = match self.session.commit_shared_review_pull(id, prepared) {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                self.retry_shared_review_merge(ctx, id, RetryMerge { auto, retries_left, files, cache });
+                return;
+            }
             Err(e) => {
-                let err = e.to_string();
-                self.set_review_error(id, err.clone());
-                if !auto {
-                    self.notify(err);
-                }
+                self.fail_shared_review_check(id, auto, e.to_string());
                 return;
             }
         };
         let changed = report.added > 0 || report.updated > 0 || report.removed > 0;
-        if changed && let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
+        if changed && let Some(doc) = self.session.get(id) {
+            let impact = doc.last_edit_impact();
             for v in self.views.iter_mut().filter(|v| v.id == id) {
-                v.document_changed(ctx, &info);
+                v.apply_edit_impact(ctx, &doc.info, impact, None);
             }
         }
         let status = format_pull_summary(&report);
@@ -605,6 +792,7 @@ impl PdfCraftApp {
         let blocked =
             if force_delete { 0 } else { outcome.plan.blocked_deletes.iter().map(|w| w.target_uuid.as_str()).collect::<HashSet<_>>().len() };
         let status = format_publish_summary(&outcome.plan, blocked, outcome.wrote);
+        let written_name = outcome.wrote.then(|| outcome.plan.target_filename.clone());
         let _ = self.session.mark_shared_review_published(id, outcome.plan.synced_mine, outcome.plan.mine_fingerprints);
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.shared_review.last_error = None;
@@ -613,7 +801,82 @@ impl PdfCraftApp {
             if blocked > 0 {
                 v.shared_review.bar_dismissed = false;
             }
+            if let Some(name) = written_name.as_deref() {
+                v.shared_review.xml_cache.files.retain(|k, _| !k.eq_ignore_ascii_case(name));
+            }
         }
         self.notify(status);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use craft::host::queue::Cancel;
+
+    use super::{CachedReviewXml, ReviewXmlCache, SharedReviewViewState, read_review_dir};
+
+    fn temp_review_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pdfcraft-review-cache-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    #[test]
+    fn xml_cache_reuses_unchanged_files_updates_is_mine_and_ignores_eq() {
+        let dir = temp_review_dir("reuse");
+        let alice_path = dir.join("alice.at.example.com.xml");
+        let bob_path = dir.join("bob.at.example.com.xml");
+        std::fs::write(&alice_path, "<rss><channel/></rss>").unwrap();
+        std::fs::write(&bob_path, "<rss><channel><title>Bob</title></channel></rss>").unwrap();
+
+        let cancel = Cancel::new();
+        let (files1, mut cache1) = read_review_dir(&dir, None, &HashMap::new(), &cancel, crate::i18n::Lang::EN).unwrap();
+        assert_eq!(files1.len(), 2);
+        assert!(files1.iter().all(|f| !f.is_mine));
+
+        // Poison cached XML content while keeping real `(modified, len)` to prove cache hit skips disk read.
+        let bob_entry = cache1.get_mut("bob.at.example.com.xml").expect("bob cached");
+        bob_entry.input.xml = "SENTINEL_CACHED".into();
+
+        let (files2, cache2) = read_review_dir(&dir, Some("bob.at.example.com.xml"), &cache1, &cancel, crate::i18n::Lang::EN).unwrap();
+        let bob2 = files2.iter().find(|f| f.filename == "bob.at.example.com.xml").unwrap();
+        assert_eq!(bob2.xml, "SENTINEL_CACHED", "unchanged file must reuse cached XML without re-reading");
+        assert!(bob2.is_mine, "is_mine must refresh even on cache hit");
+
+        // Changing file length invalidates the cache entry and reads fresh content.
+        std::fs::write(&bob_path, "<rss><channel><title>Bob updated</title></channel></rss>").unwrap();
+        let (files3, cache3) = read_review_dir(&dir, Some("bob.at.example.com.xml"), &cache2, &cancel, crate::i18n::Lang::EN).unwrap();
+        let bob3 = files3.iter().find(|f| f.filename == "bob.at.example.com.xml").unwrap();
+        assert!(bob3.xml.contains("Bob updated"));
+
+        // Removing a file drops it from the returned cache.
+        std::fs::remove_file(&alice_path).unwrap();
+        let (files4, cache4) = read_review_dir(&dir, Some("bob.at.example.com.xml"), &cache3, &cancel, crate::i18n::Lang::EN).unwrap();
+        assert_eq!(files4.len(), 1);
+        assert!(!cache4.contains_key("alice.at.example.com.xml"));
+
+        // SharedReviewViewState equality ignores xml_cache.
+        let mut s1 = SharedReviewViewState::default();
+        let s2 = SharedReviewViewState::default();
+        s1.xml_cache = ReviewXmlCache {
+            folder: dir.to_string_lossy().into_owned(),
+            files: HashMap::from([(
+                "k".into(),
+                CachedReviewXml {
+                    modified: None,
+                    len: 1,
+                    input: pdfcraft_engine::shared_review::ReviewFileInput { filename: "k".into(), xml: String::new(), is_mine: false },
+                },
+            )]),
+        };
+        assert_eq!(s1, s2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

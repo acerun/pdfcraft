@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
-use pdfcraft_render::{PageRenderer, RenderRequest, RequestKind};
+use pdfcraft_render::{PageRenderer, ParsedPdf, ParsedPdfHandle, RenderCancel, RenderRequest, RenderSession, RequestKind};
 
 use crate::Document;
 
@@ -27,6 +27,69 @@ fn draw_image(renderer: &mut PageRenderer, page: usize, dpi: f64, format: ImageF
         return Err(format!("page {}: {e}", page + 1));
     }
     encode_image(r.width, r.height, &r.rgba, format, used)
+}
+
+/// Page `page` drawn inside a warm [`RenderSession`] at `dpi` and encoded as `format`.
+fn draw_image_in_session(session: &mut RenderSession<'_>, page: usize, dpi: f64, format: ImageFormat, used: f64) -> Result<Vec<u8>, String> {
+    let r = session.render(RenderRequest { page, scale: (dpi.clamp(18.0, 1200.0) / 72.0) as f32, ..Default::default() }, None);
+    if let Some(e) = r.error {
+        return Err(format!("page {}: {e}", page + 1));
+    }
+    encode_image(r.width, r.height, &r.rgba, format, used)
+}
+
+/// Shared state for worker threads in [`Exporter::images_on`].
+struct ImageBatch<'a> {
+    pages: &'a [usize],
+    used: &'a [f64],
+    count: usize,
+    dpi: f64,
+    format: ImageFormat,
+    workers: usize,
+    next: &'a AtomicUsize,
+    stop: &'a AtomicBool,
+    handed_over: &'a (Mutex<usize>, Condvar),
+}
+
+/// Draw pages claimed from `batch` inside one warm session and send them to `tx`.
+fn export_worker_pages(renderer: &mut PageRenderer, batch: &ImageBatch<'_>, tx: &mpsc::Sender<(usize, Result<Vec<u8>, String>)>) {
+    let session_result = renderer.with_session(|session| {
+        loop {
+            let i = batch.next.fetch_add(1, Ordering::Relaxed);
+            let (Some(&page), Some(&used)) = (batch.pages.get(i), batch.used.get(i)) else { break };
+            let mut taken = batch.handed_over.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while i >= taken.saturating_add(batch.workers) && !batch.stop.load(Ordering::Relaxed) {
+                taken = batch.handed_over.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(taken);
+            if batch.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let img = if page < batch.count {
+                catch_unwind(AssertUnwindSafe(|| draw_image_in_session(session, page, batch.dpi, batch.format, used)))
+                    .unwrap_or_else(|_| Err(format!("page {}: the export crashed", page + 1)))
+            } else {
+                Err(format!("page {} does not exist", page + 1))
+            };
+            if tx.send((i, img)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(parse_err) = session_result {
+        loop {
+            let i = batch.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&page) = batch.pages.get(i) else { break };
+            if batch.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let img =
+                if page < batch.count { Err(format!("page {}: {parse_err}", page + 1)) } else { Err(format!("page {} does not exist", page + 1)) };
+            if tx.send((i, img)).is_err() {
+                break;
+            }
+        }
+    }
 }
 
 /// Tells the workers of [`Exporter::images`] to stop when dropped.
@@ -47,6 +110,8 @@ impl Drop for StopWorkers<'_> {
 /// Renders and extracts pages of one document state.
 pub struct Exporter {
     renderer: PageRenderer,
+    /// Shared parsed PDF reused by extra renderers [`Exporter::images`] starts, when available.
+    parsed: Option<std::sync::Arc<ParsedPdf>>,
     /// What the renderer draws, for the extra renderers [`Exporter::images`] starts.
     bytes: std::sync::Arc<Vec<u8>>,
     config: pdfcraft_render::RenderConfig,
@@ -63,6 +128,8 @@ pub struct ExportSource {
     pub pages: usize,
     /// Each page's displayed size in points (after `/Rotate` and `/UserUnit`).
     pub sizes: Vec<(f32, f32)>,
+    /// Shared parsed document handle for `bytes`, when available (avoids re-parsing on export).
+    pub parsed: Option<ParsedPdfHandle>,
 }
 
 impl Document {
@@ -73,10 +140,11 @@ impl Document {
     /// are not document content and never enter them. Saving uses the working file.
     pub fn export_source(&self) -> ExportSource {
         ExportSource {
-            bytes: self.display.clone(),
+            bytes: self.display_bytes(),
             config: self.config.clone(),
             pages: self.info.pages.len(),
             sizes: self.info.pages.iter().map(|p| (p.width, p.height)).collect(),
+            parsed: Some(self.parsed()),
         }
     }
 }
@@ -114,13 +182,13 @@ impl Exporter {
     /// resolution they allow, as the interactive Export does; [`Exporter::dpi_used`] says at what.
     /// A source whose `config.reject_oversize` is set refuses such pages instead.
     pub fn from_source(src: ExportSource) -> Self {
-        Self {
-            renderer: PageRenderer::new(src.bytes.clone(), src.config.clone()),
-            bytes: src.bytes,
-            config: src.config,
-            pages: src.pages,
-            sizes: src.sizes,
-        }
+        let parsed =
+            src.parsed.as_ref().filter(|h| std::sync::Arc::ptr_eq(h.bytes(), &src.bytes)).and_then(|h| h.get_or_open(&RenderCancel::none()).ok());
+        let renderer = match parsed.as_ref() {
+            Some(p) => PageRenderer::from_parsed(std::sync::Arc::clone(p), src.config.clone()),
+            None => PageRenderer::new(src.bytes.clone(), src.config.clone()),
+        };
+        Self { renderer, parsed, bytes: src.bytes, config: src.config, pages: src.pages, sizes: src.sizes }
     }
 
     /// The resolution page `page` is actually exported at when asked for `dpi`: lower than asked
@@ -182,54 +250,56 @@ impl Exporter {
         format: ImageFormat,
         mut sink: impl FnMut(usize, Vec<u8>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if workers <= 1 {
-            for &p in pages {
-                let img = self.image(p, dpi, format)?;
-                sink(p, img)?;
-            }
+        if pages.is_empty() {
             return Ok(());
         }
         let used: Vec<f64> = pages.iter().map(|p| self.dpi_used(*p, dpi)).collect();
         let count = self.pages;
-        let (bytes, config) = (&self.bytes, &self.config);
+        if workers <= 1 {
+            let first_page = pages[0];
+            return match self.renderer.with_session(|session| -> Result<(), String> {
+                for (&p, &u) in pages.iter().zip(&used) {
+                    if p >= count {
+                        return Err(format!("page {} does not exist", p + 1));
+                    }
+                    let img = draw_image_in_session(session, p, dpi, format, u)?;
+                    sink(p, img)?;
+                }
+                Ok(())
+            }) {
+                Ok(res) => res,
+                Err(e) => {
+                    if first_page >= count {
+                        Err(format!("page {} does not exist", first_page + 1))
+                    } else {
+                        Err(format!("page {}: {e}", first_page + 1))
+                    }
+                }
+            };
+        }
+        let (bytes, config, parsed) = (&self.bytes, &self.config, &self.parsed);
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         // How many pages `sink` has taken; a worker waits while its page is `workers` past it.
         let handed_over = (Mutex::new(0usize), Condvar::new());
+        let batch = ImageBatch { pages, used: &used, count, dpi, format, workers, next: &next, stop: &stop, handed_over: &handed_over };
         let (tx, rx) = mpsc::channel::<(usize, Result<Vec<u8>, String>)>();
         let mut first = Some(&mut self.renderer);
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     let tx = tx.clone();
-                    let (first, used, next, stop, handed_over) = (first.take(), &used, &next, &stop, &handed_over);
+                    let (first, batch) = (first.take(), &batch);
                     s.spawn(move || {
                         let mut own = None;
                         let renderer = match first {
                             Some(r) => r,
-                            None => own.insert(PageRenderer::new(bytes.clone(), config.clone())),
+                            None => own.insert(match parsed {
+                                Some(p) => PageRenderer::from_parsed(std::sync::Arc::clone(p), config.clone()),
+                                None => PageRenderer::new(bytes.clone(), config.clone()),
+                            }),
                         };
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let (Some(&page), Some(&used)) = (pages.get(i), used.get(i)) else { break };
-                            let mut taken = handed_over.0.lock().unwrap_or_else(PoisonError::into_inner);
-                            while i >= taken.saturating_add(workers) && !stop.load(Ordering::Relaxed) {
-                                taken = handed_over.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
-                            }
-                            drop(taken);
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let img = if page < count {
-                                catch_unwind(AssertUnwindSafe(|| draw_image(renderer, page, dpi, format, used)))
-                                    .unwrap_or_else(|_| Err(format!("page {}: the export crashed", page + 1)))
-                            } else {
-                                Err(format!("page {} does not exist", page + 1))
-                            };
-                            if tx.send((i, img)).is_err() {
-                                break;
-                            }
-                        }
+                        export_worker_pages(renderer, batch, &tx);
                     })
                 })
                 .collect();
@@ -305,15 +375,38 @@ impl Exporter {
 
     /// The text of several pages, separated by form feeds (as `pdftotext` does).
     pub fn text_of(&mut self, pages: &[usize]) -> Result<String, String> {
-        let mut out = String::new();
-        for (k, p) in pages.iter().enumerate() {
-            if k > 0 {
-                out.push('\u{c}');
-            }
-            out.push_str(self.text(*p)?.trim_end());
-            out.push('\n');
+        if pages.is_empty() {
+            return Ok(String::new());
         }
-        Ok(out)
+        let count = self.pages;
+        let first_page = pages[0];
+        match self.renderer.with_session(|session| -> Result<String, String> {
+            let mut out = String::new();
+            for (k, &p) in pages.iter().enumerate() {
+                if p >= count {
+                    return Err(format!("page {} does not exist", p + 1));
+                }
+                if k > 0 {
+                    out.push('\u{c}');
+                }
+                let r = session.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() }, None);
+                match r.text {
+                    Some(t) => out.push_str(t.plain_text().trim_end()),
+                    None => return Err(format!("page {}: {}", p + 1, r.error.unwrap_or_else(|| "no text layer".into()))),
+                }
+                out.push('\n');
+            }
+            Ok(out)
+        }) {
+            Ok(res) => res,
+            Err(e) => {
+                if first_page >= count {
+                    Err(format!("page {} does not exist", first_page + 1))
+                } else {
+                    Err(format!("page {}: {e}", first_page + 1))
+                }
+            }
+        }
     }
 }
 

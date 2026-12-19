@@ -1766,7 +1766,7 @@ mod tests {
     fn text_background_is_cached_without_editing_and_released_on_cancel() {
         let (app, ed) = preview_app();
         let doc = app.session.get(app.views[0].id).unwrap();
-        let source = doc.bytes.clone();
+        let source = doc.working_bytes();
         let generation = doc.edit_generation();
         let ctx = egui::Context::default();
         ctx.begin_pass(egui::RawInput::default());
@@ -1787,7 +1787,7 @@ mod tests {
         background.prepare(&ctx, doc, Some(&ed), None, 1.0);
         let TextureState::Ready(again) = store.state(&ctx, &key, revision) else { panic!("the raster stays in the store") };
         assert_eq!(again.id, texture.id, "a second prepare reuses the texture");
-        assert_eq!(doc.bytes, source);
+        assert_eq!(doc.working_bytes(), source);
         assert_eq!(doc.edit_generation(), generation);
         assert!(!doc.dirty && doc.can_undo().is_none());
         background.prepare(&ctx, doc, None, None, 1.0);

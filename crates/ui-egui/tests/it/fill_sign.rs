@@ -272,7 +272,7 @@ fn refused_text_placement_in(
         draft.clone()
     };
     let id = h.state().views[0].id;
-    let before = h.state().session.get(id).unwrap().bytes.clone();
+    let before = h.state().session.get(id).unwrap().working_bytes();
     if start_another {
         click(&mut h, 50.0, 150.0);
     } else {
@@ -281,7 +281,7 @@ fn refused_text_placement_in(
     assert!(crate::support::shown_notice(&h).is_some_and(|text| text.contains("invalid style")), "the engine refused the real placement");
     assert!(items(&h).is_empty());
     let doc = h.state().session.get(id).unwrap();
-    assert_eq!(doc.bytes, before);
+    assert_eq!(doc.working_bytes(), before);
     assert!(doc.can_undo().is_none() && !doc.dirty, "failure adds no undo step or document change");
     let mut kept = h.state().views[0].session.fill_text.as_ref().expect("the refused draft remains editable").clone();
     kept.focus = draft.focus; // Focus requests are consumed by the following UI pass.
@@ -1645,7 +1645,7 @@ fn image_signature_corners_restore_original_aspect_after_edge_resize_and_reopen(
         h.run_steps(3);
         assert_rect(h.state().session.get(h.state().views[0].id).unwrap().info.annotations[0].rect, expected);
     }
-    let bytes = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
+    let bytes = h.state().session.get(h.state().views[0].id).unwrap().working_bytes();
     // Reopened PDFs have no saved signature setting: each corner must use the embedded 3:1 image,
     // rather than the stretched 144:56 annotation rectangle.
     for (hx, hy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -1848,7 +1848,7 @@ fn drawn_and_typed_signatures_stay_upright_on_rotated_pages() {
         }
         let annotations = &session.get(id).unwrap().info.annotations;
         assert_eq!(annotations.len(), cases.len());
-        let bytes = session.get(id).unwrap().bytes.clone();
+        let bytes = session.get(id).unwrap().working_bytes();
         let mut renderer = pdfcraft_render::PageRenderer::new(bytes, Default::default());
         let out = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         assert!(out.error.is_none(), "{:?}", out.error);

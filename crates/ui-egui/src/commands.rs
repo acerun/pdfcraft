@@ -345,6 +345,15 @@ impl PdfCraftApp {
         self.set_theme_preference(next);
     }
 
+    /// Enters or leaves full-screen presentation mode, lazily loading page transitions on entry.
+    fn toggle_full_screen(&mut self, active: Option<usize>) {
+        let on = !self.full_screen();
+        if on && let Some(id) = active.and_then(|i| self.views.get(i)).map(|v| v.id) {
+            self.session.ensure_transitions_loaded(id);
+        }
+        self.set_full_screen(on);
+    }
+
     /// Whether a registered command can run now. The engine judges the document (security,
     /// contents, undo history); view state it can't see is checked here.
     pub(crate) fn command_enabled(&self, spec: &CommandSpec) -> bool {
@@ -706,10 +715,7 @@ impl PdfCraftApp {
                     v.view.go_to(v.current());
                 }
             }
-            "view.full_screen" => {
-                let on = !self.full_screen();
-                self.set_full_screen(on);
-            }
+            "view.full_screen" => self.toggle_full_screen(active),
             "view.full_screen_with_menu_bar" => self.toggle_full_screen_with_menu_bar(),
             "view.read_mode" => self.switch_mode(ctx, if self.mode == Mode::Read { Mode::AllTools } else { Mode::Read }, false),
             "view.rulers" => self.show_rulers = !self.show_rulers,
@@ -950,7 +956,7 @@ impl PdfCraftApp {
                     let id = self.views[i].id;
                     let hide = !self.session.get(id).is_some_and(|d| d.comments_hidden());
                     if self.session.set_hide_comments(id, hide) {
-                        self.views[i].invalidate_content();
+                        self.views[i].hide_comments_changed();
                     }
                 }
             }

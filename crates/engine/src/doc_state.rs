@@ -57,10 +57,6 @@ pub struct DocId(pub u64);
 /// clear) is printed at.
 pub(crate) const LOW_RESOLUTION_PRINT_DPI: f64 = 150.0;
 
-pub(crate) fn render_threads() -> usize {
-    std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(2, 8) - 1
-}
-
 /// A document's working file captured for crash recovery.
 #[derive(Clone, Debug)]
 pub struct RecoverySnapshot {

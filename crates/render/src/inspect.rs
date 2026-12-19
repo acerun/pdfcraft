@@ -7,7 +7,7 @@
 
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -29,7 +29,10 @@ mod resources;
 #[cfg(test)]
 use annotations::{MAX_ANNOTATION_BYTES, MAX_LINK_ATTACHMENT_TEXT_BYTES, MAX_REMOTE_FILE_SPEC_BYTES, retained};
 use core::Inspector;
-pub use core::{check_pages, inspect, page_count, pretty_date};
+pub use core::{
+    check_pages, inspect, inspect_fonts_from_cos, inspect_structure_full, inspect_transitions_from_cos, inspect_with_cos, inspect_with_parsed,
+    page_count, pretty_date,
+};
 #[cfg(test)]
 use core::{inspect_structure, spend};
 pub use model::{
@@ -45,6 +48,27 @@ use resources::LABEL_DECODES;
 #[cfg(test)]
 use resources::{MAX_LAYER_LABEL_CHARS, MAX_LAYER_ORDER_ROWS, xfa_config_dynamic_render, xfa_packet_text};
 pub use resources::{attachment_data, looks_like_pdf};
+
+/// Controls which expensive per-page scans run during document inspection.
+#[derive(Clone, Debug, Default)]
+pub struct InspectOptions {
+    /// Skip walking all pages' `/Resources /Font` dictionaries (hydrate lazily via `inspect_fonts_from_cos`).
+    pub skip_fonts: bool,
+    /// Skip walking all pages' `/Trans` / `/Dur` entries (hydrate lazily via `inspect_transitions_from_cos`).
+    pub skip_transitions: bool,
+    /// When `Some`, inspect `/Annots` (comments, links, unlisted widgets) only on pages in this set
+    /// (plus `open_dest` page ± 2 resolved automatically). When `None`, inspect all pages.
+    pub page_window: Option<std::collections::BTreeSet<usize>>,
+}
+
+impl InspectOptions {
+    pub fn full() -> Self {
+        Self::default()
+    }
+    pub fn progressive(initial_pages: std::collections::BTreeSet<usize>) -> Self {
+        Self { skip_fonts: true, skip_transitions: true, page_window: Some(initial_pages) }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DocInfo {

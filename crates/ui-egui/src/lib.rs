@@ -103,6 +103,8 @@ pub mod fonts;
 mod frame_guard;
 mod hooks;
 pub(crate) mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+mod jobs;
 pub(crate) mod notices;
 mod persist;
 mod platform;
@@ -226,6 +228,22 @@ struct PendingDestination {
     name: String,
 }
 
+/// File watch metadata computed off-thread during a Stage-2 background scan.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ScanWatchInfo {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) stamp: Option<craft::platform::watch::FileStamp>,
+    pub(crate) digest: [u8; 32],
+    pub(crate) saved_bytes: std::sync::Weak<Vec<u8>>,
+}
+
+/// Result of a Stage-2 background document hydration scan running on [`PdfCraftApp::doc_scans`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DocScanOutcome {
+    pub(crate) result: Option<pdfcraft_engine::BackgroundScanResult>,
+    pub(crate) watch_info: Option<ScanWatchInfo>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct OpeningNotice {
     token: u64,
@@ -262,6 +280,8 @@ pub struct PdfCraftApp {
     pub dock: std::sync::Arc<craft::behavior::dock::Workspace<side_panels::PanelId>>,
     /// The app-scope command states the runtime reads, written each frame only when a command's state changed.
     pub(crate) command_states: craft::ui::contract::Tracked<craft::ui::runtime::commands::CommandStates>,
+    /// Input key for [`Self::command_states`], so steady-state frames skip rebuilding every command row.
+    pub(crate) command_state_key: Option<commands::catalog::CommandStateKey>,
     /// What the dock reads of the panels' specs, refreshed before each dock pass.
     pub(crate) dock_specs: craft::ui::contract::Tracked<side_panels::DockSpecs>,
     /// The dock panels shown this pass (the rest hidden), moved only when the set changes.
@@ -525,6 +545,9 @@ pub struct PdfCraftApp {
     /// Opened files read and prepared off the UI thread, by open token.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) opens: Queue<u64, open_worker::ResultKind>,
+    /// Background Stage-2 document hydration scans for progressively opened large PDFs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) doc_scans: Queue<DocId, DocScanOutcome>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_opens: Vec<PendingOpen>,
     /// The open retrying a closed password prompt's file with its password: replies behind it
@@ -555,6 +578,15 @@ pub struct PdfCraftApp {
     pub(crate) save_flow: craft::dialogs::save::SaveFlow<DocId>,
     /// A save waiting for the answer to a question it asked.
     pub(crate) pending_save: Option<editing::save::PendingSave>,
+    /// Document serialization and disk writes running off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) save_jobs: Queue<DocId, editing::save::SaveJobOutcome>,
+    /// The background save currently in flight on [`Self::save_jobs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) in_flight_save: Option<editing::save::InFlightSave>,
+    /// Whether saves and periodic autosaves run asynchronously off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async_saves: bool,
     /// Folders pinned to Home, and what they held when last listed.
     pub pinned: folders_ui::PinnedFolders,
     /// The pinned folders being listed off the UI thread.
@@ -751,6 +783,9 @@ pub struct PdfCraftApp {
     pub(crate) recovered: Vec<craft::platform::autosave::RecoveryEntry>,
     /// When each document is due for its next autosave.
     pub(crate) autosave: craft::platform::autosave::Autosave,
+    /// Periodic recovery snapshot serialization and disk writes running off the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) autosave_jobs: Queue<DocId, recovery::AutosaveJobOutcome>,
     /// Recovered documents whose path came from a recovery sidecar and no save has confirmed
     /// yet: their first Save asks where, starting at that path, instead of writing it (#3923).
     recovered_paths: std::collections::HashSet<DocId>,

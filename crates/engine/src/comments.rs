@@ -1,8 +1,8 @@
 //! The comment list and its summary.
 
-/// The comment list, read from the object graph (as `inspect` lists comments).
-pub(crate) fn comment_list(doc: &pdfcraft_cos::Document) -> Vec<pdfcraft_render::Annotation> {
-    let mut list: Vec<pdfcraft_render::Annotation> = pdfcraft_annot::summaries(doc)
+/// Convert `pdfcraft_annot::Summary` records into `pdfcraft_render::Annotation` records.
+pub(crate) fn summaries_to_annotations(summaries: Vec<pdfcraft_annot::Summary>) -> Vec<pdfcraft_render::Annotation> {
+    summaries
         .into_iter()
         .map(|s| pdfcraft_render::Annotation {
             page: s.page,
@@ -28,7 +28,56 @@ pub(crate) fn comment_list(doc: &pdfcraft_cos::Document) -> Vec<pdfcraft_render:
             text_box: s.text_box,
             popup: s.popup.map(|p| pdfcraft_render::Popup { rect: p.rect, open: p.open }),
         })
-        .collect();
+        .collect()
+}
+
+/// Replace all annotations in `existing` belonging to any page in `updates` with the new page
+/// annotations, preserving ascending page order, then re-link replies and group text.
+pub(crate) fn splice_page_summaries(existing: &mut Vec<pdfcraft_render::Annotation>, updates: Vec<(usize, Vec<pdfcraft_render::Annotation>)>) {
+    if updates.is_empty() {
+        return;
+    }
+    if updates.len() == 1 {
+        if let Some((page, new_annots)) = updates.into_iter().next() {
+            let start = existing.partition_point(|a| a.page < page);
+            let end = existing.partition_point(|a| a.page <= page);
+            existing.splice(start..end, new_annots);
+        }
+    } else {
+        let mut by_page = std::collections::BTreeMap::new();
+        for (page, annots) in updates {
+            by_page.insert(page, annots);
+        }
+        let old = std::mem::take(existing);
+        let mut out = Vec::with_capacity(old.len());
+        let mut pending = by_page.into_iter().peekable();
+        for annot in old {
+            while let Some(&(p, _)) = pending.peek() {
+                if p < annot.page {
+                    if let Some((_, list)) = pending.next() {
+                        out.extend(list);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if pending.peek().is_some_and(|&(p, _)| p == annot.page) {
+                continue;
+            }
+            out.push(annot);
+        }
+        for (_, list) in pending {
+            out.extend(list);
+        }
+        *existing = out;
+    }
+    pdfcraft_render::link_replies(existing);
+    pdfcraft_render::fill_group_text(existing);
+}
+
+/// The comment list, read from the object graph (as `inspect` lists comments).
+pub(crate) fn comment_list(doc: &pdfcraft_cos::Document) -> Vec<pdfcraft_render::Annotation> {
+    let mut list = summaries_to_annotations(pdfcraft_annot::summaries(doc));
     pdfcraft_render::link_replies(&mut list);
     pdfcraft_render::fill_group_text(&mut list);
     list
@@ -173,4 +222,52 @@ pub fn comment_summary(name: &str, all: &[pdfcraft_render::Annotation], sort: Su
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::splice_page_summaries;
+
+    fn annot(page: usize, index: usize, contents: &str) -> pdfcraft_render::Annotation {
+        pdfcraft_render::Annotation {
+            page,
+            subtype: "Text".into(),
+            author: Some("Ada".into()),
+            contents: Some(contents.into()),
+            modified: None,
+            modified_pdf: None,
+            name: Some(format!("a-{page}-{index}")),
+            in_reply_to: None,
+            parent: None,
+            grouped: false,
+            rect: [0.0, 0.0, 10.0, 10.0],
+            color: None,
+            index,
+            state: None,
+            quads: Vec::new(),
+            locked: false,
+            intent: None,
+            fill_sign: false,
+            no_rotate: false,
+            points: Vec::new(),
+            text_box: None,
+            popup: None,
+        }
+    }
+
+    #[test]
+    fn splice_page_summaries_updates_single_and_multiple_pages_in_order() {
+        let mut list = vec![annot(0, 0, "p0"), annot(2, 0, "p2-old"), annot(5, 0, "p5")];
+        splice_page_summaries(&mut list, vec![(2, vec![annot(2, 0, "p2-new"), annot(2, 1, "p2-b")])]);
+        let summary: Vec<(usize, &str)> = list.iter().map(|a| (a.page, a.contents.as_deref().unwrap_or(""))).collect();
+        assert_eq!(summary, vec![(0, "p0"), (2, "p2-new"), (2, "p2-b"), (5, "p5")]);
+
+        // Multi-page splice: remove page 2, insert new page 1 and page 7, replace page 5.
+        splice_page_summaries(
+            &mut list,
+            vec![(5, vec![annot(5, 0, "p5-new")]), (1, vec![annot(1, 0, "p1")]), (2, vec![]), (7, vec![annot(7, 0, "p7")])],
+        );
+        let summary: Vec<(usize, &str)> = list.iter().map(|a| (a.page, a.contents.as_deref().unwrap_or(""))).collect();
+        assert_eq!(summary, vec![(0, "p0"), (1, "p1"), (5, "p5-new"), (7, "p7")]);
+    }
 }

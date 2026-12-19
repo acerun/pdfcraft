@@ -128,17 +128,12 @@ mod tests {
             }
             let y = 10.0 + line as f32 * 20.0;
             let rect = [x, y, x + 6.0, y + 12.0];
-            glyphs.push(TextGlyph {
-                text: c.to_string(),
-                rect,
-                quad: [[x, y + 12.0], [x + 6.0, y + 12.0], [x + 6.0, y], [x, y]],
-                direction: [1.0, 0.0],
-            });
+            glyphs.push(TextGlyph { text: c.into(), rect, quad: [[x, y + 12.0], [x + 6.0, y + 12.0], [x + 6.0, y], [x, y]], direction: [1.0, 0.0] });
             line_of.push(line);
             space_before.push(gap);
             (x, gap) = (x + 6.0, false);
         }
-        PageText { glyphs, line_of, space_before, truncated: false }
+        PageText::new(glyphs, line_of, space_before, false)
     }
 
     fn uris(s: &str) -> Vec<String> {

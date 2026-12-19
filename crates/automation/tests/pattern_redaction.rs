@@ -88,7 +88,7 @@ fn pattern_redaction_tools_remove_or_refuse_without_leaking_or_changing_undo() {
             let mut automation = Automation::new().with_root(dir.path()).unwrap().with_clock(|| 1_700_000_000);
             let id = tool(&mut automation, "doc_open", json!({"path": "input.pdf"}))["doc"].as_u64().unwrap();
             tool(&mut automation, "redact_mark", json!({"doc": id, "page": 1, "rect": [30, 150, 215, 195]}));
-            let before = automation.session().get(DocId(id)).unwrap().bytes.clone();
+            let before = automation.session().get(DocId(id)).unwrap().working_bytes();
             let pixels = automation.render_pixels(id, 1, 1.0).unwrap();
             match automation.call("redact_apply", &json!({"doc": id})) {
                 Ok(_) => {
@@ -104,7 +104,7 @@ fn pattern_redaction_tools_remove_or_refuse_without_leaking_or_changing_undo() {
                     assert!(error.to_string().contains("tiling pattern"), "{error}");
                     assert!(!error.to_string().contains("CELLSECRET"));
                     let document = automation.session().get(DocId(id)).unwrap();
-                    assert_eq!(document.bytes, before);
+                    assert_eq!(document.working_bytes(), before);
                     assert_eq!(document.redaction_marks(), 1);
                     assert_eq!(document.can_undo(), Some("Add redaction mark"));
                     assert_eq!(automation.render_pixels(id, 1, 1.0).unwrap(), pixels);

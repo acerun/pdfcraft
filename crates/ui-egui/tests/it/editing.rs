@@ -405,7 +405,7 @@ fn organize_local_actions_respect_document_permissions() {
 /// Page labels of the active document, read back from its current bytes.
 fn page_texts(app: &PdfCraftApp) -> Vec<String> {
     let doc = app.session.get(app.views[0].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
@@ -548,7 +548,7 @@ fn save_writes_an_incremental_update_and_clears_dirty() {
     assert!(!dirty(&h));
     let _ = h.get_all_by_label("saved.pdf"); // the tab takes the new name, no edited marker
     // What was written is what the app now shows.
-    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes.as_slice(), saved.as_slice());
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().working_bytes().as_slice(), saved.as_slice());
     let reopened = pdfcraft_render::inspect(std::sync::Arc::new(saved), None).unwrap();
     assert_eq!(reopened.pages[2].rotation, 270);
     let _ = std::fs::remove_file(out);
@@ -572,7 +572,7 @@ fn save_as_to_a_new_file_drops_earlier_revisions() {
     assert_eq!(count(b"%%EOF"), 1, "one revision only");
     assert_eq!((count(b"(Page 1)"), count(b"(Page 2)")), (1, 0), "the deleted page's content is gone");
     assert!(!dirty(&h));
-    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes.as_slice(), saved.as_slice());
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().working_bytes().as_slice(), saved.as_slice());
     assert_eq!(page_texts(h.state()), ["Page 1", "Page 3"]);
     let _ = std::fs::remove_file(out);
 }
@@ -1510,7 +1510,7 @@ fn pasting_pages_into_their_own_document_keeps_field_names() {
 
 fn texts_of(app: &PdfCraftApp, tab: usize) -> Vec<String> {
     let doc = app.session.get(app.views[tab].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
@@ -2277,12 +2277,12 @@ fn files_dropped_outside_the_page_grid_still_open_as_documents() {
     assert_eq!(h.state().views.len(), 2);
     assert_eq!(texts_of(h.state(), 0), ["Page 1", "Page 2"]);
     assert!(h.state().views.iter().any(|view| view.id == original));
-    assert_eq!(h.state().session.get(original).unwrap().bytes.as_slice(), fixture(2).as_slice());
+    assert_eq!(h.state().session.get(original).unwrap().working_bytes().as_slice(), fixture(2).as_slice());
     let (_, id) = h.state().active_ids().unwrap();
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.name, "other.pdf");
     assert_eq!(doc.info.pages.len(), 1);
-    assert_eq!(doc.bytes.as_slice(), fixture(1).as_slice());
+    assert_eq!(doc.working_bytes().as_slice(), fixture(1).as_slice());
 }
 
 /// The Pages panel's thumbnail of page `label` (the panel is right of the page view).
@@ -6138,7 +6138,7 @@ fn assert_dragged_paragraphs(actual: &[pdfcraft_engine::TextBlock], expected: &[
 /// text layer. These synthetic fixtures contain each literal exactly once per source draw.
 fn paragraph_drag_content(h: &Harness<'static, PdfCraftApp>) -> String {
     let app = h.state();
-    let doc = pdfcraft_cos::Document::open(app.session.get(app.views[0].id).unwrap().bytes.clone()).unwrap();
+    let doc = pdfcraft_cos::Document::open(app.session.get(app.views[0].id).unwrap().working_bytes()).unwrap();
     let page = pdfcraft_model::pages(&doc)[0].clone();
     let contents = doc.resolve(page.dict.get(b"Contents").unwrap());
     let pieces = match contents.as_array() {
@@ -6163,7 +6163,7 @@ fn save_paragraph_drag(h: &mut Harness<'static, PdfCraftApp>, name: &str, origin
     let saved = saved_file(&out);
     assert!(saved.starts_with(original), "Save keeps the opened/saved revisions");
     assert!(!h.state().session.get(id).unwrap().dirty);
-    assert_eq!(h.state().session.get(id).unwrap().bytes.as_slice(), saved.as_slice());
+    assert_eq!(h.state().session.get(id).unwrap().working_bytes().as_slice(), saved.as_slice());
     saved
 }
 
@@ -6400,14 +6400,14 @@ fn an_ordinary_paragraph_drag_refusal_never_rewrites_the_text() {
     let mut h = paragraph_drag_harness(paragraph_drag_fixture(content, 0, 1), 0);
     let before = dragged_paragraphs(&h);
     let id = h.state().views[0].id;
-    let bytes = h.state().session.get(id).unwrap().bytes.clone();
+    let bytes = h.state().session.get(id).unwrap().working_bytes();
     let generation = h.state().session.get(id).unwrap().edit_generation();
     // The paragraph has no box, so the drag starts an area selection over empty page space (which
     // may select the paragraph, see `a_refused_delete_keeps_the_object_selection`) and grabs nothing.
     let (from, to) = paragraph_drag_points(&h, "Clipping text", [30.0, -20.0]);
     drag(&mut h, from, to);
     let doc = h.state().session.get(id).unwrap();
-    assert_eq!(doc.bytes, bytes);
+    assert_eq!(doc.working_bytes(), bytes);
     assert_eq!(doc.edit_generation(), generation);
     assert!(doc.can_undo().is_none());
     assert!(!doc.dirty);
@@ -6426,7 +6426,7 @@ fn a_refused_delete_keeps_the_object_selection() {
     let id = h.state().views[0].id;
     let (generation, bytes) = {
         let doc = h.state().session.get(id).unwrap();
-        (doc.edit_generation(), doc.bytes.clone())
+        (doc.edit_generation(), doc.working_bytes())
     };
     // An area selection from empty page space around the paragraph.
     let (center, _) = paragraph_drag_points(&h, "Clipping text", [0.0, 0.0]);
@@ -6435,7 +6435,7 @@ fn a_refused_delete_keeps_the_object_selection() {
     h.key_press(Key::Delete);
     h.run_steps(4);
     let doc = h.state().session.get(id).unwrap();
-    assert_eq!((doc.edit_generation(), &doc.bytes), (generation, &bytes), "the refused delete changed nothing");
+    assert_eq!((doc.edit_generation(), &doc.working_bytes()), (generation, &bytes), "the refused delete changed nothing");
     assert!(doc.can_undo().is_none());
     assert!(support::shown_notice(&h).is_some(), "the refusal is reported");
     h.get_by_label("1 object selected");
@@ -7955,7 +7955,7 @@ fn private_cropped_image_grips_resize_without_moving_the_opposite_corner() {
             }
         }
     }
-    assert_eq!(h.state().session.get(id).unwrap().bytes.as_slice(), original.as_slice(), "undo restored the source document in memory");
+    assert_eq!(h.state().session.get(id).unwrap().working_bytes().as_slice(), original.as_slice(), "undo restored the source document in memory");
     assert_eq!(std::fs::read(path).unwrap(), original);
     println!("verified {checked} real-file corner drag gestures on {pages} pages");
 }
@@ -8114,11 +8114,11 @@ fn private_new_chinese_keyboard_input_preserves_font_layout_and_saved_pixels() {
         assert!(edited.text_lines(page_index).iter().any(|l| l.text.contains(&new) && l.base_font == "DroidSansFallback"));
         let first = edited.text_lines(page_index).into_iter().find(|l| l.text.starts_with(source.text.trim())).unwrap();
         assert!(first.baseline().iter().zip(source.baseline()).all(|(a, b)| (a - b).abs() < 0.01));
-        let current = pixels(edited.display.clone(), page_index);
+        let current = pixels(edited.display_bytes(), page_index);
         let saved = h.state_mut().session.save_bytes(id).unwrap();
         let mut reopen = Session::new();
         let rid = reopen.open("saved.pdf", None, saved, None).unwrap();
-        assert_eq!(pixels(reopen.get(rid).unwrap().display.clone(), page_index), current);
+        assert_eq!(pixels(reopen.get(rid).unwrap().display_bytes(), page_index), current);
         // Repeat keyboard input and deletion without recreating the editor via state mutation.
         h.hover_at(point);
         h.run_steps(1);
@@ -8133,10 +8133,10 @@ fn private_new_chinese_keyboard_input_preserves_font_layout_and_saved_pixels() {
         h.run_steps(3);
         h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
         h.run_steps(4);
-        let current = pixels(h.state().session.get(id).unwrap().display.clone(), page_index);
+        let current = pixels(h.state().session.get(id).unwrap().display_bytes(), page_index);
         let saved = h.state_mut().session.save_bytes(id).unwrap();
         let rid = reopen.open("deleted.pdf", None, saved, None).unwrap();
-        assert_eq!(pixels(reopen.get(rid).unwrap().display.clone(), page_index), current);
+        assert_eq!(pixels(reopen.get(rid).unwrap().display_bytes(), page_index), current);
         let content = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         assert_eq!(content(&reopen.get(rid).unwrap().text_blocks(page_index)[index].editor_text), content(&shortened));
         h.state_mut().session.undo(id).unwrap();

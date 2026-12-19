@@ -161,7 +161,9 @@ pub mod layer_manager;
 #[doc(hidden)]
 pub mod region;
 
-pub use render::{RenderContext, RenderSettings, Resources};
+pub use render::{
+    CachedGlyphStrips, RenderContext, RenderSettings, Resources, render_glyph_strips,
+};
 // Note: The first one is not something that should be
 // exposed, but is currently needed by vello_sparse_tests.
 #[cfg(feature = "text")]

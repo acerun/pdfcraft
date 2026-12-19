@@ -182,9 +182,10 @@ impl PdfCraftApp {
         let (files, panels) = craft::dialogs::service::FileService::new(services.wake.clone());
         // An agent's request in the open window reaches only the agent folders, also through the window's own saves.
         let files = crate::confined_files::ConfinedFiles::new(Arc::new(files));
-        let host = Host::builder(APP_INFO).files(Arc::new(files)).i18n(i18n::host_catalogs()).build();
+        let host = Host::builder(APP_INFO).jobs(Arc::new(crate::jobs::PooledJobs::new())).files(Arc::new(files)).i18n(i18n::host_catalogs()).build();
         let mut app = Self::with_host(Arc::new(host), services);
         app.file_panels = Some(panels);
+        app.async_saves = true;
         app
     }
 
@@ -256,6 +257,12 @@ impl PdfCraftApp {
             // PLAN: assumed open_worker::queue(&Host, Wake) -> JobQueue<u64, ResultKind> (pdf-shell-w13).
             opens: open_worker::queue(&host, wake.clone()),
             #[cfg(not(target_arch = "wasm32"))]
+            doc_scans: JobQueue::new(
+                host.jobs_shared().clone(),
+                wake.clone(),
+                QueueOptions { lanes: 1, name: "pdfcraft-doc-scan", order: craft::host::queue::QueueOrder::OldestFirst },
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
             named_destinations: queue(&host, &wake, "pdfcraft-destinations"),
             #[cfg(not(target_arch = "wasm32"))]
             pending_destinations: Vec::new(),
@@ -266,6 +273,10 @@ impl PdfCraftApp {
             reveal_jobs: queue(&host, &wake, "pdfcraft-reveal"),
             #[cfg(not(target_arch = "wasm32"))]
             review_jobs: queue(&host, &wake, "pdfcraft-review"),
+            #[cfg(not(target_arch = "wasm32"))]
+            save_jobs: queue(&host, &wake, "pdfcraft-save"),
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave_jobs: queue(&host, &wake, "pdfcraft-autosave"),
             ocr_runs: queue(&host, &wake, "pdfcraft-ocr"),
             ocr_batches: queue(&host, &wake, "pdfcraft-ocr-files"),
             verify_jobs: queue(&host, &wake, "pdfcraft-ocr-verify"),
@@ -293,6 +304,7 @@ impl PdfCraftApp {
             dock_specs: Default::default(),
             dock_shown: Default::default(),
             command_states: Default::default(),
+            command_state_key: None,
             rail_side: craft::behavior::DockSide::End,
             rail_controls_top: false,
             session: Session::new(),
@@ -426,6 +438,10 @@ impl PdfCraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             save_flow: Default::default(),
             pending_save: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight_save: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            async_saves: false,
             pinned: Default::default(),
             pinned_tools: Vec::new(),
             script_messages: std::collections::VecDeque::new(),
@@ -573,6 +589,12 @@ impl PdfCraftApp {
             pending_window: None,
             pending_remote_link: None,
         }
+    }
+
+    /// Records that the host already installed the interface fonts for `lang` when setting up the
+    /// runtime, so the first UI pass skips rebuilding the font atlas a second time.
+    pub fn set_installed_ui_font_language(&mut self, lang: i18n::Lang) {
+        self.ui_font_language = Some(lang.code());
     }
 
     /// Fields are being edited (Prepare a form or its Calculation order is open, or a field tool
@@ -804,8 +826,12 @@ impl eframe::App for PdfCraftApp {
     /// Starts an update that waits for the exit. On macOS the process ends before the app is dropped.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(not(target_arch = "wasm32"))]
-        if !crate::settings::is_nightly() {
-            self.updater.start_pending_update();
+        {
+            let _ = self.save_jobs.shutdown(std::time::Duration::from_secs(5));
+            let _ = self.autosave_jobs.shutdown(std::time::Duration::from_secs(2));
+            if !crate::settings::is_nightly() {
+                self.updater.start_pending_update();
+            }
         }
         if let Some(at_exit) = self.at_exit.take() {
             at_exit();
@@ -872,6 +898,7 @@ impl PdfCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.poll_pending_opens(ctx);
+            self.poll_doc_scans(ctx);
             self.poll_pending_destinations();
         }
         self.check_restored_recent();
@@ -891,6 +918,11 @@ impl PdfCraftApp {
         self.present_portfolios(ctx);
         self.script_tick(ctx);
         self.control_logic(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.poll_save_jobs(ctx);
+            self.poll_autosave_jobs();
+        }
         self.autosave_tick(ctx, web_time::Instant::now());
         // Reload documents whose files a build rewrote (#431).
         #[cfg(not(target_arch = "wasm32"))]
@@ -979,6 +1011,7 @@ impl PdfCraftApp {
         // The keys the app reads itself, once the shell's pass has fired the commands and the tool host has taken
         // its tools' keys; leaving full screen is followed in this same pass.
         self.shortcuts(&ctx);
+        self.ensure_active_transitions_loaded();
         self.follow_screen_mode();
         if !self.full_screen_document() && !self.ocr_verify.open {
             // FitWindow and CenterWindow, once the document just opened is laid out.
@@ -1012,6 +1045,16 @@ impl PdfCraftApp {
     /// leave).
     pub(crate) fn full_screen_document(&self) -> bool {
         self.screen_mode.body_only() && self.active.is_some()
+    }
+
+    /// Lazily loads page transition metadata (`/Trans`) for the active document when presenting in
+    /// full screen.
+    fn ensure_active_transitions_loaded(&mut self) {
+        if self.full_screen()
+            && let Some((_, id)) = self.active_ids()
+        {
+            self.session.ensure_transitions_loaded(id);
+        }
     }
 
     /// Puts away the views the front tab no longer shows, before the document panel draws.

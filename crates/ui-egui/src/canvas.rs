@@ -11,8 +11,8 @@ use std::sync::Arc;
 use craft::behavior::{CanvasView, PointerButton, PressPhase, Selection};
 use craft::host::queue::{JobQueue, QueueOptions};
 use craft::pages::ui::{
-    GoToPlace, MarkArea, MarkKind, PageBody, PageTexts as _, PageView, PageViewOutput, PageViewState, PlacedPage, TextMark, TextMarks,
-    TextSelectState, TextSelection,
+    GoToPlace, MarkArea, MarkKind, PageBody, PageTexts as _, PageView, PageViewOutput, PageViewState, PlacedPage, TextMarks, TextSelectState,
+    TextSelection,
 };
 use craft::review::ui::annotate::AnnotateWords;
 use craft::ui::canvas::{ContextRequest, Momentary, NavigationOptions, PageBorder, PasteboardColor, ToolHost};
@@ -49,8 +49,10 @@ pub(crate) mod pictures;
 mod presenter;
 pub mod rulers;
 pub mod scroll_speed;
+pub(crate) mod search_coord;
 mod selection;
 pub(super) mod signature_drag;
+pub(crate) mod ui_index;
 mod xform;
 mod zoom;
 pub(super) mod zoom_snap;
@@ -68,7 +70,7 @@ use page_menu::{FieldMenu, PageMenuAction};
 use page_overlays::{LinkEvent, LinkMode, PageLinks, PageOverlays, overlay_parts};
 use page_parts::{Owner, PagePart, PageParts, PagePress};
 use page_tools::{PageToolCx, page_tool};
-use pictures::{DocPages, PageRevisions, RenderReports};
+use pictures::{BaseRasterCache, DocPages, PageRevisions, RenderReports};
 pub(crate) use selection::{TextSpan, ToolMarks, selection_bottom};
 pub(crate) use xform::PageGeometry;
 pub use xform::PageXform;
@@ -180,6 +182,8 @@ pub struct DocView {
     pub(crate) revisions: PageRevisions,
     /// Pages the renderer could not draw or cut at its limits, written by the render jobs.
     pub(crate) reports: RenderReports,
+    /// Bounded LRU cache of comment-free base page rasters for layered comment compositing.
+    pub(crate) base_rasters: BaseRasterCache,
     /// What the page view's picture stores held and did in the last pass (written by [`document_area_at`]), for
     /// automation between frames. No pass reads it to compute its result.
     pub textures: TextureStatistics,
@@ -235,6 +239,8 @@ pub struct DocView {
     /// Warned pages whose notice the reader dismissed: a page warned later shows it again.
     warn_notice_dismissed: std::collections::BTreeSet<usize>,
     pub find: Option<Find>,
+    /// Dedicated off-thread search coordinator and compact per-page [`search_coord::SearchIndex`].
+    pub(crate) search_coord: search_coord::SearchCoordinator,
     page_count: usize,
     /// Page sizes (width, height) in points (view space, unrotated by the view), for the page transforms.
     page_sizes: Vec<(f32, f32)>,
@@ -277,6 +283,16 @@ pub struct DocView {
     grid_reveal: Option<usize>,
     /// The bookmarks open in the Bookmarks panel, by their path in the outline.
     pub(crate) bookmarks_open: OpenSet<Vec<usize>>,
+    /// Generation counter bumped whenever `bookmarks_open` changes, so the cached bookmark tree invalidates.
+    pub(crate) bookmarks_open_gen: u64,
+    /// Per-page UI indices over annotations, links, open pop-ups and form widgets (synced on demand).
+    pub(crate) ui_index: ui_index::DocUiIndex,
+    /// Cached threads and map for the Comments panel, invalidated on content or author changes.
+    pub(crate) comments_cache: Option<crate::panels::comments_panel::CachedComments>,
+    /// Cached visible rows for the Bookmarks panel, invalidated on outline or open-set changes.
+    pub(crate) bookmarks_cache: Option<crate::panels::bookmarks::CachedBookmarks>,
+    /// Cached result rows and context snippets for the Search panel, invalidated when matches change.
+    pub(crate) search_cache: Option<crate::panels::search_ui::CachedSearchResults>,
     /// How many Apply redactions steps are in effect in this view. While it is above 0, Save
     /// proposes the name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is
     /// above `redactions_downloaded`, Save asks where.
@@ -659,6 +675,7 @@ impl DocView {
             momentary_options: NavigationOptions::default(),
             revisions: PageRevisions::default(),
             reports: RenderReports::default(),
+            base_rasters: BaseRasterCache::default(),
             textures: TextureStatistics::default(),
             spacing: None,
             viewport: Rect::NOTHING,
@@ -684,6 +701,7 @@ impl DocView {
             cut_notice_dismissed: Default::default(),
             warn_notice_dismissed: Default::default(),
             find: None,
+            search_coord: search_coord::SearchCoordinator::default(),
             page_count: info.pages.len(),
             page_sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),
             auto_ocr_tried: Default::default(),
@@ -702,6 +720,11 @@ impl DocView {
             panel_zoom_followed: 1.0,
             grid_reveal: None,
             bookmarks_open: crate::panels::bookmarks::opened_as_filed(&info.outline),
+            bookmarks_open_gen: 0,
+            ui_index: ui_index::DocUiIndex::default(),
+            comments_cache: None,
+            bookmarks_cache: None,
+            search_cache: None,
             redactions_applied: 0,
             redactions_undone_after_save: 0,
             saved_redactions_cut_off: false,
@@ -717,6 +740,16 @@ impl DocView {
     /// it holds page indexes from before the change.
     pub fn document_changed(&mut self, ctx: &egui::Context, info: &DocInfo) {
         self.invalidate_content();
+        self.comments_cache = None;
+        self.bookmarks_cache = None;
+        self.search_cache = None;
+        self.search_coord.invalidate_all();
+        if let Some(f) = self.find.as_mut() {
+            f.pending_flash = None;
+            f.matches_gen = f.matches_gen.wrapping_add(1);
+            f.search_epoch = f.search_epoch.wrapping_add(1);
+        }
+        self.ui_index.invalidate();
         self.page_count = info.pages.len();
         self.page_sizes = info.pages.iter().map(|p| (p.width, p.height)).collect();
         let last = self.page_count.saturating_sub(1);
@@ -974,6 +1007,7 @@ fn finish_sign_requests(
 struct PageBodyCx<'a> {
     doc: &'a pdfcraft_engine::Document,
     info: &'a DocInfo,
+    ui_index: &'a ui_index::DocUiIndex,
     revisions: &'a PageRevisions,
     /// The tool the page sees ([`page_tool`] keeps the rule that copied comments on the pointer make it Select).
     tool: QuickTool,
@@ -1017,7 +1051,7 @@ struct PageBodyCx<'a> {
     today: (i64, u32, u32),
     units: crate::units::Unit,
     shown_boxes: &'a [[Option<[f64; 4]>; 3]],
-    find_marks: &'a [TextMark],
+    find: Option<&'a Find>,
     /// Select All of the document applies ([`DocView::all_text_active`]): every placed page's text is painted selected.
     all_text: bool,
     table_preview: Option<&'a crate::field_table_ui::Preview>,
@@ -1118,7 +1152,7 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
         // The comment a press under the pointer would take, hit within the theme's reach and with its markers at the
         // icon size, both as the tools on the canvas read them.
         let env = Env::of(ui);
-        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view);
+        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
         let pointer = ui.input(|i| i.pointer.hover_pos()).map(|p| craft::behavior::kurbo::Point::new(p.x.into(), p.y.into()));
         let (tolerance, icon_side) = (map.doc_len(env.hit_reach()), map.doc_len(env.tokens.size.icon.md));
         let on_link = ui
@@ -1144,7 +1178,7 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
     if cx.tool == QuickTool::Select && !cx.preparing {
         let can_fill = cx.doc.allows_form_filling();
         for placed in body.pages {
-            parts.extend(crate::forms_ui::field_parts(session, cx.info, cx.doc, placed.page, can_fill, badge_tips, geo));
+            parts.extend(crate::forms_ui::field_parts_indexed(session, cx.doc, cx.ui_index, placed.page, can_fill, badge_tips, geo));
         }
     }
     // The sign tabs of each page, after the fields: a tab is painted over its field.
@@ -1168,8 +1202,11 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
 
 /// The links of the pages: followed under Select, edited under the Link tool.
 fn links_of<'a>(session: &'a PageSession, cx: &'a PageBodyCx<'_>, body: &'a PageBody<'_>) -> PageLinks<'a> {
-    let mode = if cx.tool == QuickTool::Link { LinkMode::Edit } else { LinkMode::Follow };
-    PageLinks::new(mode, session, cx.info, cx.doc.links(), body.pages, cx.rotation, cx.sizes).text_links(cx.text_links).tips(cx.unobstructed)
+    let (mode, engine) = if cx.tool == QuickTool::Link { (LinkMode::Edit, cx.doc.links()) } else { (LinkMode::Follow, &[][..]) };
+    PageLinks::new(mode, session, cx.info, engine, body.pages, cx.rotation, cx.sizes)
+        .text_links(cx.text_links)
+        .tips(cx.unobstructed)
+        .ui_index(cx.ui_index)
 }
 
 /// Whether `phase` is a phase of a press of `button`: a press and release in one pass report only the release.
@@ -1305,7 +1342,7 @@ fn route_press(
                 let page_cx =
                     comments::PageCx { page: press.page, xf: &xf, info: cx.info, prefs: cx.prefs, allowed: cx.allowed, hidden: cx.comments_hidden };
                 let words = Env::of(ui).words::<AnnotateWords>();
-                let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view);
+                let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
                 comments::part_pressed(&mut session.comments, press, &page_cx, &map, cx.tool, &words);
             }
         }
@@ -1388,6 +1425,7 @@ struct PageCallbacks<'a, 'b> {
 }
 
 fn page_before(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbacks<'_, '_>) -> Option<CanvasView> {
+    let pass = body.pass?;
     let PageCallbacks { session, momentary, cx, out, parts: saved_parts, field_arrived: saved_arrived } = callbacks;
     **out = BodyOut::default();
     // 1. This pass's placement, before anything that maps through it.
@@ -1422,10 +1460,8 @@ fn page_before(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallb
     out.link_arrow = parts_out.arrow;
     out.over_part = parts_out.hovered.is_some_and(|(owner, _)| !matches!(owner, Owner::Badge { .. }));
     // The pointer entering or leaving a form widget runs its Mouse Enter and Exit scripts, once per real run.
-    if body.pass.is_some() {
-        let widget = crate::forms_ui::hovered(cx.form, parts_out.hovered.as_ref().map(|(owner, _)| owner));
-        crate::forms_ui::hover_moved(session, widget);
-    }
+    let widget = crate::forms_ui::hovered(cx.form, parts_out.hovered.as_ref().map(|(owner, _)| owner));
+    crate::forms_ui::hover_moved(session, widget);
     if let Some(press) = &parts_out.press {
         // Any press on a page ends Select All of the document, on a link too.
         if matches!(press.phase, PressPhase::Down { .. }) {
@@ -1474,61 +1510,58 @@ fn page_before(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallb
         session.pending_edit = Some(edit);
     }
 
-    // 4. The tool host, in the real run only: a measuring run has no tool pass.
-    let mut tool_view = None;
-    if let Some(pass) = body.pass {
-        if let PressPhase::Down { start, .. } = &pass.press.phase {
-            // A press nobody's part took, on the page or the gap between pages, ends Select All of the document.
-            session.all_text = false;
-            if start.button == PointerButton::Primary {
-                out.pressed_page = body.pages.iter().find(|p| p.rect.contains(start.origin)).map(|p| p.page);
-            }
+    // 4. The tool host (only runs in the real pass; the measuring pass returned early above).
+    if let PressPhase::Down { start, .. } = &pass.press.phase {
+        // A press nobody's part took, on the page or the gap between pages, ends Select All of the document.
+        session.all_text = false;
+        if start.button == PointerButton::Primary {
+            out.pressed_page = body.pages.iter().find(|p| p.rect.contains(start.origin)).map(|p| p.page);
         }
-        let button_held = ui.input(|i| i.pointer.any_down());
-        let over_pages_panel = cx.tools.pages_panel.zip(ui.input(|i| i.pointer.hover_pos())).is_some_and(|(panel, at)| panel.contains(at));
-        let tool_cx = PageToolCx { pages: body.pages, viewport: body.rect, view: body.view, button_held, over_pages_panel, ..cx.tools };
-        let mut bench = page_tools::ToolBench::default();
-        let mut fill = None;
-        let mut area_mark = None;
-        let mut tool = page_tool(cx.chosen, tool_cx, session, &mut bench, &mut fill, &mut area_mark, &pass.press);
-        let reply = ToolHost::new().momentary(momentary).run(ui, pass, &mut tool);
-        let mut finish = tool.finish();
-        // The comment gestures the run finished: each committed one is an engine edit, one undo step per drag.
-        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view);
-        let now = ui.input(|i| i.time);
-        if let Some(edit) = comments::take_edits(&mut session.comments, &map, cx.info, cx.prefs, now) {
-            session.pending_edit = Some(edit);
-        }
-        finish.apply(fill, area_mark, session, &tool_cx);
-        if let Some(why) = finish.refused.take() {
-            session.objects.notice = Some(why);
-        }
-        tool_view = reply.view;
-        // The Menu key's request hangs the menu at the view's centre and leaves the comments alone.
-        let secondary = egui::PointerButton::Secondary;
-        let by_pointer = ui.input(|i| i.pointer.button_pressed(secondary) || i.pointer.button_released(secondary));
-        if let Some(request) = reply.context.as_ref().filter(|_| by_pointer) {
-            background_context(ui, session, cx, body, request.at);
-        }
-        out.context = reply.context;
-        out.back_to_select = finish.back_to_select;
-        out.snapshot = finish.snapshot;
-        // Set Page Boxes opens on the current page: the page double-clicked becomes it first.
-        if let Some(page) = finish.open_boxes {
-            session.pending_page = Some((page, None));
-            out.open_boxes = true;
-        }
-        // A drawn rectangle opens it for the page it was drawn on, which need not be current (#5695).
-        out.drawn_crop = finish.drawn_crop;
-        out.turn = finish.turn;
-        out.open_signature = finish.open_signature;
-        let mut outcome = session.prepare.take_outcome();
-        if let Some(edit) = outcome.edit.take() {
-            session.pending_edit = Some(edit);
-        }
-        out.back_to_select |= outcome.placed;
-        out.prepare = Some(outcome);
     }
+    let button_held = ui.input(|i| i.pointer.any_down());
+    let over_pages_panel = cx.tools.pages_panel.zip(ui.input(|i| i.pointer.hover_pos())).is_some_and(|(panel, at)| panel.contains(at));
+    let tool_cx = PageToolCx { pages: body.pages, viewport: body.rect, view: body.view, button_held, over_pages_panel, ..cx.tools };
+    let mut bench = page_tools::ToolBench::default();
+    let mut fill = None;
+    let mut area_mark = None;
+    let mut tool = page_tool(cx.chosen, tool_cx, session, &mut bench, &mut fill, &mut area_mark, &pass.press);
+    let reply = ToolHost::new().momentary(momentary).run(ui, pass, &mut tool);
+    let mut finish = tool.finish();
+    // The comment gestures the run finished: each committed one is an engine edit, one undo step per drag.
+    let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
+    let now = ui.input(|i| i.time);
+    if let Some(edit) = comments::take_edits(&mut session.comments, &map, cx.info, cx.prefs, now) {
+        session.pending_edit = Some(edit);
+    }
+    finish.apply(fill, area_mark, session, &tool_cx);
+    if let Some(why) = finish.refused.take() {
+        session.objects.notice = Some(why);
+    }
+    let tool_view = reply.view;
+    // The Menu key's request hangs the menu at the view's centre and leaves the comments alone.
+    let secondary = egui::PointerButton::Secondary;
+    let by_pointer = ui.input(|i| i.pointer.button_pressed(secondary) || i.pointer.button_released(secondary));
+    if let Some(request) = reply.context.as_ref().filter(|_| by_pointer) {
+        background_context(ui, session, cx, body, request.at);
+    }
+    out.context = reply.context;
+    out.back_to_select = finish.back_to_select;
+    out.snapshot = finish.snapshot;
+    // Set Page Boxes opens on the current page: the page double-clicked becomes it first.
+    if let Some(page) = finish.open_boxes {
+        session.pending_page = Some((page, None));
+        out.open_boxes = true;
+    }
+    // A drawn rectangle opens it for the page it was drawn on, which need not be current (#5695).
+    out.drawn_crop = finish.drawn_crop;
+    out.turn = finish.turn;
+    out.open_signature = finish.open_signature;
+    let mut outcome = session.prepare.take_outcome();
+    if let Some(edit) = outcome.edit.take() {
+        session.pending_edit = Some(edit);
+    }
+    out.back_to_select |= outcome.placed;
+    out.prepare = Some(outcome);
 
     *saved_parts = Some(parts_out);
     *saved_arrived = field_arrived;
@@ -1537,6 +1570,7 @@ fn page_before(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallb
 
 #[allow(clippy::cognitive_complexity)]
 fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbacks<'_, '_>) {
+    let Some(pass) = body.pass else { return };
     let PageCallbacks { session, cx, out, parts, field_arrived, .. } = callbacks;
     session.placed.clear();
     session.placed.extend_from_slice(body.pages);
@@ -1571,6 +1605,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
     let kept = session.area_pick.filter(|_| !session.box_drag.is_active());
     for (page, xf, page_tabs) in &tabs {
         let mut overlays = PageOverlays::new(*page, *xf, cx.doc, page_tabs, &session.compare_marks, &mut session.flash)
+            .ui_index(cx.ui_index)
             .highlight_fields(session.highlight_fields)
             .signature_badges(cx.signature_badges);
         if let Some(picked) = view_picked.filter(|p| p.page == *page) {
@@ -1602,9 +1637,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
             session.pending_edit = Some(edit);
         }
         // Consume Done in the real pass, even when the pin keeps Add text active (#4863).
-        if body.pass.is_some() {
-            out.back_to_select |= session.content.take_done() && !(cx.tool == QuickTool::AddText && cx.prefs.pinned);
-        }
+        out.back_to_select |= session.content.take_done() && !(cx.tool == QuickTool::AddText && cx.prefs.pinned);
     }
     // The focused field's editor, and the Fill & Sign text being typed, over their pages.
     if let Some(editor) = crate::forms_ui::editor::show(ui, body, session, cx.doc, cx.form, cx.info, cx.today, cx.geometry(body))
@@ -1650,7 +1683,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         }
         let stale = drag.moving_page().is_some_and(loading);
         drag.prepare_move(&ctx, cx.doc, &session.comments, session.pending_edit.as_ref(), stale, cx.render_scale);
-        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view);
+        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
         for placed in body.pages {
             let size = cx.sizes.get(placed.page).copied().unwrap_or_default();
             let xf = PageXform::of(placed, cx.rotation, size);
@@ -1664,10 +1697,10 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         // The comment under the pointer is hit as the page's parts hit it: within the theme's reach, with its markers
         // at the icon size. The redaction hover is the user's setting, passed as a data colour (L-90).
         let env = Env::of(ui);
-        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view);
+        let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
         let pick = (map.doc_len(env.hit_reach()), map.doc_len(env.tokens.size.icon.md));
         let pointer = ui.input(|i| i.pointer.hover_pos().filter(|_| !i.pointer.any_down()));
-        let hover = comments::Hover { pointer, redact: cx.redact_hover, pick, allowed: cx.allowed };
+        let hover = comments::Hover { pointer, redact: cx.redact_hover, pick, allowed: cx.allowed, ui_index: Some(cx.ui_index) };
         comments::show(ui, body, session, cx.rotation, cx.info, cx.prefs, cx.tool, hover);
     }
     if cx.calc_order {
@@ -1698,9 +1731,14 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         crate::field_table_ui::TablePreview::new(tl!("Table cells"), preview, xf).show_at(ui, body.rect);
     }
     // The find marks under any tool, and the text selection where the Select tool is not the one painting it.
-    if !cx.find_marks.is_empty() {
-        let texts = selection::DocTexts::new(&session.texts, &session.text_failed, cx.rotation, cx.sizes, 0);
-        TextMarks::new(body.pages, &texts, cx.find_marks).show_at(ui, body.rect);
+    if let Some(find) = cx.find
+        && !find.matches.is_empty()
+    {
+        let visible_marks = find.marks_for_pages(body.pages);
+        if !visible_marks.is_empty() {
+            let texts = selection::DocTexts::new(&session.texts, &session.text_failed, cx.rotation, cx.sizes, 0);
+            TextMarks::new(body.pages, &texts, &visible_marks).show_at(ui, body.rect);
+        }
     }
     let paints_selection = !page_tools::tool_selects_text(cx.tool, cx.preparing);
     // Select All of the document holds no page selection: each placed page's text is painted as selected (#9397).
@@ -1737,9 +1775,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
             pointer,
         );
         // A still pointer stays hidden over every cursor, a link's included, until it moves.
-        if frame.hide_pointer
-            && let Some(pass) = body.pass
-        {
+        if frame.hide_pointer {
             pass.hide_pointer(ui);
         }
         // A full-screen key's turn first, then the display time's.
@@ -1768,18 +1804,55 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
 }
 
 /// The text layers the pass asks for, as `(visible, rest)` for [`DocView::want_text`], which skips pages whose layer is
-/// held, failed or on its way: the pages in view (none under the Hand tool, which selects nothing), then every page a
-/// selection covers, and while a search runs every page from the current one on, so a match far off is found.
+/// held, failed or on its way: the pages in view (none under the Hand tool unless Select All or Find highlights need
+/// them), every page a selection covers, and the active Find match's page. Full-document search runs off-thread over
+/// compact [`search_coord::SearchIndex`] pages instead of queueing every page into `session.texts`.
 fn text_demand(view: &DocView, visible: std::ops::Range<usize>, hand: bool) -> (Vec<usize>, Vec<usize>) {
-    let count = view.page_count;
-    // Select All of the document paints the visible pages' text under the Hand tool too (#9397), so it reads it.
-    let visible: Vec<usize> = if hand && !view.all_text_active() { Vec::new() } else { visible.collect() };
+    let has_find = view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
+    // Select All (#9397) and active Find highlights paint on visible pages under the Hand tool too.
+    let visible: Vec<usize> = if hand && !view.all_text_active() && !has_find { Vec::new() } else { visible.collect() };
     let mut rest: Vec<usize> = view.session.text.selection.iter().flat_map(|s| s.pages()).collect();
-    if count > 0 && view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
-        let current = view.view.current;
-        rest.extend((0..count).map(|k| (current + k) % count));
+    if has_find
+        && let Some(active_page) = view.find.as_ref().and_then(|f| f.matches.current_match()).map(|m| m.page)
+        && active_page < view.page_count
+        && !rest.contains(&active_page)
+    {
+        rest.push(active_page);
     }
     (visible, rest)
+}
+
+/// Lazily initializes the per-view text-layer job queue from the app's job host.
+fn ensure_text_queue(view: &mut DocView, ctx: &egui::Context, host: &craft::host::Host) {
+    if view.session.text_queue.is_none() {
+        let wake_ctx = ctx.clone();
+        let wake = craft::host::Wake::new(move || wake_ctx.request_repaint());
+        view.session.text_queue =
+            Some(JobQueue::new(host.jobs_shared().clone(), wake, QueueOptions { name: "text-layers", ..QueueOptions::default() }));
+    }
+}
+
+/// Enforces the `<= 24` resident `PageText` cap even while Find is open: full-document search uses
+/// compact `SearchPage`s in `search_coord`, so `session.texts` only retains visible pages, the
+/// active selection, the current match's page, and a small neighborhood around the current page.
+fn bound_text_layers(view: &mut DocView, visible: &[usize]) {
+    const MAX_RESIDENT_TEXT_PAGES: usize = 24;
+    view.seed_search_index_from_texts();
+    if view.session.texts.len() <= MAX_RESIDENT_TEXT_PAGES {
+        return;
+    }
+    let mut keep: HashSet<usize> = visible.iter().copied().collect();
+    if let Some(s) = view.session.text.selection.as_ref() {
+        keep.extend(s.pages());
+    }
+    if let Some(page) = view.find.as_ref().and_then(|f| f.matches.current_match()).map(|m| m.page) {
+        keep.insert(page);
+    }
+    let mut rest: Vec<usize> = view.session.texts.keys().filter(|p| !keep.contains(*p)).copied().collect();
+    let current = view.current();
+    rest.sort_by_key(|p| p.abs_diff(current));
+    keep.extend(rest.into_iter().take(MAX_RESIDENT_TEXT_PAGES));
+    view.session.texts.retain(|p, _| keep.contains(p));
 }
 
 /// Draws the document tab at `index` in the room left in `ui`: [`document_area_at`] with the available rect.
@@ -1812,15 +1885,17 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     }
     let doc_id = app.views.get(index)?.id;
     let doc = app.session.get(doc_id)?;
+    let has_fill_sign = {
+        let view = app.views.get_mut(index)?;
+        view.ui_index.sync(doc);
+        view.ui_index.has_fill_sign
+    };
     // PLAN: the print preview is the dialog's own `Thumbnails<PrintPage>` store (pdf-canvas-w10 note 2); no view keeps
     // print rasters to drop while `HostedPrint` is closed, so the old `Dialog::Print` check has nothing left to guard.
     let show_secured_notice = app.show_secured_notice;
     // Offer to lock a just-placed signature (#2149) on the same terms the save-time question
     // asks: one is still there, saving doesn't lock it anyway, and the document isn't signed.
-    let lock_offer = !app.flatten_fill_sign_on_save
-        && app.placed_signatures.contains(&doc_id)
-        && doc.info.annotations.iter().any(|a| a.fill_sign)
-        && !doc.is_signed();
+    let lock_offer = !app.flatten_fill_sign_on_save && app.placed_signatures.contains(&doc_id) && has_fill_sign && !doc.is_signed();
     let review_has_email = app.comment_prefs.review_identity().is_some();
     #[cfg(not(target_arch = "wasm32"))]
     let review_pending = if doc.shared_review().is_some() {
@@ -1917,7 +1992,12 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     }
     view.session.move_background.prepare(ui.ctx(), doc, &view.session.content, scale);
 
-    let find_marks: Vec<TextMark> = view.find.as_ref().map(Find::marks).unwrap_or_default();
+    let runs_inline = app.host.jobs_shared().runs_inline();
+    view.sync_search(&app.session, ui.ctx(), runs_inline);
+    if let Some(pending_page) = view.find.as_ref().and_then(|f| f.pending_flash) {
+        ensure_text_queue(view, ui.ctx(), &app.host);
+        view.want_text(&app.session, &[pending_page], &[], cfg!(target_arch = "wasm32"));
+    }
     let present_at = presenting.then_some(presenter::PresentAt {
         current: view.view.current,
         display: view.view.display,
@@ -1963,7 +2043,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     let view_key = view.view_key();
     let all_text = view.all_text_active();
     let shown_boxes = if app.show_page_boxes { view.shown_boxes.get(doc) } else { Default::default() };
-    let DocView { view: state, session, momentary, revisions, reports, page_sizes, .. } = &mut *view;
+    let DocView { view: state, session, momentary, revisions, reports, base_rasters, page_sizes, ui_index, find, .. } = &mut *view;
     let tools = page_tools::PageToolCx {
         doc,
         info,
@@ -2003,10 +2083,12 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         },
         by_line: &by_line,
         custom_stamp,
+        ui_index,
     };
     let cx = PageBodyCx {
         doc,
         info,
+        ui_index,
         revisions,
         tool,
         chosen,
@@ -2035,11 +2117,11 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         today: app.session.today(),
         units: app.units,
         shown_boxes: &shown_boxes,
-        find_marks: &find_marks,
+        find: find.as_ref(),
         all_text,
         table_preview: table_preview.as_ref(),
     };
-    let source = DocPages::new(&app.session, doc_id).rotated(state.rotation).revisions(revisions).reports(reports);
+    let source = DocPages::new(&app.session, doc_id).rotated(state.rotation).revisions(revisions).reports(reports).base_cache(base_rasters);
     // A modal over the pages blocks the canvas's keys and presses in the framework, so the view needs no gate here.
     // Scope each tab's PageView by its view key so per-canvas gestures (like middle-button autoscroll) stay tab-local.
     let mut callbacks = PageCallbacks { session, momentary, cx: &cx, out: &mut body_out, parts: None, field_arrived: false };
@@ -2159,16 +2241,13 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     }
     // Text layers: the queue is made once, from the app's job host; each pass takes what has arrived and asks for what
     // it needs.
-    if view.session.text_queue.is_none() {
-        let ctx = ui.ctx().clone();
-        let wake = craft::host::Wake::new(move || ctx.request_repaint());
-        view.session.text_queue =
-            Some(JobQueue::new(app.host.jobs_shared().clone(), wake, QueueOptions { name: "text-layers", ..QueueOptions::default() }));
-    }
+    ensure_text_queue(view, ui.ctx(), &app.host);
     let (visible_pages, rest_pages) = text_demand(view, out.visible.clone(), chosen == QuickTool::Hand);
     view.want_text(&app.session, &visible_pages, &rest_pages, cfg!(target_arch = "wasm32"));
+    bound_text_layers(view, &visible_pages);
 
     find_bar(view, info.pages.len(), rect, tool == QuickTool::EditText && can_modify, ui);
+    view.sync_search(&app.session, ui.ctx(), runs_inline);
     // The clipboard is read when Paste is invoked, so its menu stays enabled while the document is open.
     let can_paste_image = true;
     let doc = app.session.get(doc_id)?;

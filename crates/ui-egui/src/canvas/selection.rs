@@ -6,11 +6,56 @@ use craft::pages::ui::{PageBody, PageTextSource, PageTexts, TextSelection, TextS
 use craft::ui::buttons::IconButton;
 use craft::ui::canvas_controls::TaskBar;
 use craft::ui::contract::{Props as _, Show as _};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// The text layer of a page that could not be read: a page with nothing to select, which a selection across
 /// pages passes over.
-static NO_TEXT: PageText = PageText { glyphs: Vec::new(), line_of: Vec::new(), space_before: Vec::new(), truncated: false };
+static NO_TEXT: PageText = PageText::empty();
+
+/// Cache key for [`AppText::rows_between`] (`PageText::visual_between`), preventing repeated table/column
+/// row heuristics every frame while a selection sits stationary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisualBetweenKey {
+    text_ptr: usize,
+    glyphs_ptr: usize,
+    glyphs_len: usize,
+    line_of_ptr: usize,
+    line_of_len: usize,
+    anchor: usize,
+    head: usize,
+    x_bits: u32,
+    bottom_bits: u32,
+    anchor_rect: Option<[u32; 4]>,
+    head_rect: Option<[u32; 4]>,
+}
+
+const VISUAL_BETWEEN_CACHE_CAP: usize = 4;
+
+struct VisualBetweenCache {
+    entries: Vec<(VisualBetweenKey, Option<Vec<usize>>)>,
+}
+
+impl VisualBetweenCache {
+    fn get(&self, key: &VisualBetweenKey) -> Option<&Option<Vec<usize>>> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: VisualBetweenKey, value: Option<Vec<usize>>) {
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *slot = value;
+            return;
+        }
+        if self.entries.len() >= VISUAL_BETWEEN_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+}
+
+thread_local! {
+    static VISUAL_BETWEEN_CACHE: RefCell<VisualBetweenCache> = const { RefCell::new(VisualBetweenCache { entries: Vec::new() }) };
+}
 
 /// One page's extracted text as the framework's selection tool reads it. The tool works in the page as shown (the view
 /// rotation applied, `PlacedPage::to_page`); the text layer is in view space, which the rotation leaves unturned, so
@@ -80,6 +125,58 @@ impl<'a> AppText<'a> {
         let (a, b) = (self.to_view(Point::new(r.x0, r.y0)), self.to_view(Point::new(r.x1, r.y1)));
         [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
     }
+
+    fn rows_end_x(&self, end_x: f64) -> Option<f32> {
+        match self.rotation {
+            0 => Some(end_x as f32),
+            180 => Some((self.size.0 - end_x) as f32),
+            _ => None,
+        }
+    }
+
+    fn visual_between_key(&self, anchor: usize, head: usize, x_f32: f32) -> VisualBetweenKey {
+        VisualBetweenKey {
+            text_ptr: std::ptr::from_ref(self.text).addr(),
+            glyphs_ptr: self.text.glyphs.as_ptr().addr(),
+            glyphs_len: self.text.glyphs.len(),
+            line_of_ptr: self.text.line_of.as_ptr().addr(),
+            line_of_len: self.text.line_of.len(),
+            anchor,
+            head,
+            x_bits: x_f32.to_bits(),
+            bottom_bits: self.bottom.to_bits(),
+            anchor_rect: self.text.glyphs.get(anchor).map(|g| g.rect.map(f32::to_bits)),
+            head_rect: self.text.glyphs.get(head).map(|g| g.rect.map(f32::to_bits)),
+        }
+    }
+
+    /// Runs `f` on the cached [`PageText::visual_between`] glyphs (filtered by the footer margin)
+    /// without cloning the glyph vector when callers only inspect it.
+    fn with_rows_between<R>(&self, anchor: usize, head: usize, end_x: f64, f: impl FnOnce(&[usize]) -> R) -> Option<R> {
+        let x_f32 = self.rows_end_x(end_x)?;
+        let key = self.visual_between_key(anchor, head, x_f32);
+        let mut f = Some(f);
+        let hit = VISUAL_BETWEEN_CACHE.with(|cache| {
+            let guard = cache.try_borrow().ok()?;
+            let entry = guard.get(&key)?;
+            Some(entry.as_deref().and_then(|rows| f.take().map(|func| func(rows))))
+        });
+        if let Some(result) = hit {
+            return result;
+        }
+        let computed = self.text.visual_between(anchor, head, Some(x_f32)).map(|glyphs| self.keep(glyphs));
+        let out = computed.as_deref().and_then(|rows| f.take().map(|func| func(rows)));
+        VISUAL_BETWEEN_CACHE.with(|cache| {
+            if let Ok(mut guard) = cache.try_borrow_mut() {
+                guard.insert(key, computed);
+            }
+        });
+        out
+    }
+
+    fn rows_between_has_text(&self, anchor: usize, head: usize, end_x: f64) -> Option<bool> {
+        self.with_rows_between(anchor, head, end_x, |rows| has_glyph_list_text(self.text, rows))
+    }
 }
 
 impl PageTextSource for AppText<'_> {
@@ -94,7 +191,7 @@ impl PageTextSource for AppText<'_> {
 
     fn glyph_box_at(&self, p: Point) -> Option<usize> {
         let (x, y) = self.to_view(p);
-        self.text.glyphs.iter().position(|g| g.above(self.bottom) && g.rect[0] <= x && x <= g.rect[2] && g.rect[1] <= y && y <= g.rect[3])
+        self.text.glyph_at_above(x, y, self.bottom)
     }
 
     fn line_rects(&self, glyphs: Range<usize>) -> Vec<kurbo::Rect> {
@@ -125,49 +222,177 @@ impl PageTextSource for AppText<'_> {
     /// text layer's x axis, which a quarter turn of the view makes the shown y axis: only an unturned or half-turned
     /// page has an `end_x` to take.
     fn rows_between(&self, anchor: usize, head: usize, end_x: f64) -> Option<Vec<usize>> {
-        let x = match self.rotation {
-            0 => end_x,
-            180 => self.size.0 - end_x,
-            _ => return None,
-        };
-        self.text.visual_between(anchor, head, Some(x as f32)).map(|glyphs| self.keep(glyphs))
+        self.with_rows_between(anchor, head, end_x, <[usize]>::to_vec)
     }
 }
 
-/// The text layers of a document's pages for the selection tool, built per pass from what the view has read.
+/// How many distinct pages [`DocTexts`] caches inline on the stack before spilling to its two-level
+/// overflow block table. Covers normal passes (visible pages + selection) with zero heap allocations.
+const INLINE_DOC_TEXT_SLOTS: usize = 8;
+
+/// Pages per heap block in [`DocTexts`]'s overflow table when a single pass queries more than
+/// [`INLINE_DOC_TEXT_SLOTS`] distinct pages (e.g. a wide multi-page selection).
+const OVERFLOW_BLOCK_SIZE: usize = 64;
+
+#[derive(Clone, Copy)]
+enum PageSizes<'a> {
+    Pairs(&'a [(f32, f32)]),
+    Info(&'a [pdfcraft_render::PageInfo]),
+}
+
+impl PageSizes<'_> {
+    fn get(&self, page: usize) -> (f32, f32) {
+        match *self {
+            Self::Pairs(sizes) => sizes.get(page).copied().unwrap_or_default(),
+            Self::Info(pages) => pages.get(page).map_or((0.0, 0.0), |p| (p.width, p.height)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match *self {
+            Self::Pairs(sizes) => sizes.len(),
+            Self::Info(pages) => pages.len(),
+        }
+    }
+}
+
+struct OverflowChunk<'a> {
+    slots: [OnceCell<(usize, AppText<'a>)>; INLINE_DOC_TEXT_SLOTS],
+    next: OnceCell<Box<OverflowChunk<'a>>>,
+}
+
+impl<'a> OverflowChunk<'a> {
+    fn new() -> Self {
+        Self { slots: [const { OnceCell::new() }; INLINE_DOC_TEXT_SLOTS], next: OnceCell::new() }
+    }
+
+    fn get_or_insert(&self, page: usize, text: &'a PageText, rotation: i32, size: (f32, f32), footer_percent: u8) -> &AppText<'a> {
+        let mut chunk = self;
+        loop {
+            for slot in &chunk.slots {
+                if let Some((p, app)) = slot.get() {
+                    if *p == page {
+                        return app;
+                    }
+                } else {
+                    let (_, app) = slot.get_or_init(|| (page, AppText::new(text, rotation, size, footer_percent)));
+                    return app;
+                }
+            }
+            chunk = chunk.next.get_or_init(|| Box::new(OverflowChunk::new()));
+        }
+    }
+}
+
+type OverflowBlock<'a> = Box<[OnceCell<AppText<'a>>]>;
+
+/// The text layers of a document's pages for the selection tool, built lazily per queried page from
+/// what the view has read without copying or scanning the session's cached text map.
 pub(crate) struct DocTexts<'a> {
-    pages: HashMap<usize, AppText<'a>>,
+    texts: &'a HashMap<usize, Arc<PageText>>,
+    failed: &'a HashSet<usize>,
+    rotation: i32,
+    sizes: PageSizes<'a>,
+    footer_percent: u8,
+    inline: [OnceCell<(usize, AppText<'a>)>; INLINE_DOC_TEXT_SLOTS],
+    blocks: OnceCell<Vec<OnceCell<OverflowBlock<'a>>>>,
+    tail: OnceCell<Box<OverflowChunk<'a>>>,
 }
 
 impl<'a> DocTexts<'a> {
+    fn with_sizes(
+        texts: &'a HashMap<usize, Arc<PageText>>,
+        failed: &'a HashSet<usize>,
+        rotation: i32,
+        sizes: PageSizes<'a>,
+        footer_percent: u8,
+    ) -> Self {
+        Self {
+            texts,
+            failed,
+            rotation,
+            sizes,
+            footer_percent,
+            inline: [const { OnceCell::new() }; INLINE_DOC_TEXT_SLOTS],
+            blocks: OnceCell::new(),
+            tail: OnceCell::new(),
+        }
+    }
+
     /// The layers in `texts`, shown turned by `rotation`, with `sizes` the pages' sizes in view space. A page in
     /// `failed` has an empty layer: nothing is selected on it, and it does not hold a copy back.
     // PLAN: the decisions give `new(texts, rotation, sizes)`; `failed` is added so failed pages stay out of a copy.
     pub(crate) fn new(
         texts: &'a HashMap<usize, Arc<PageText>>,
-        failed: &HashSet<usize>,
+        failed: &'a HashSet<usize>,
         rotation: impl Into<i32>,
-        sizes: &[(f32, f32)],
+        sizes: &'a [(f32, f32)],
         footer_percent: u8,
     ) -> Self {
-        let rotation = rotation.into();
-        let size = |page: usize| sizes.get(page).copied().unwrap_or_default();
-        let mut pages: HashMap<usize, AppText<'a>> = texts.iter().map(|(&p, t)| (p, AppText::new(t, rotation, size(p), footer_percent))).collect();
-        for &p in failed {
-            pages.entry(p).or_insert_with(|| AppText::new(&NO_TEXT, rotation, size(p), footer_percent));
+        Self::with_sizes(texts, failed, rotation.into(), PageSizes::Pairs(sizes), footer_percent)
+    }
+
+    /// Like [`Self::new`], reading page dimensions directly from `info.pages` without allocating a
+    /// temporary `Vec<(f32, f32)>`.
+    pub(crate) fn from_info(
+        texts: &'a HashMap<usize, Arc<PageText>>,
+        failed: &'a HashSet<usize>,
+        rotation: impl Into<i32>,
+        info: &'a DocInfo,
+        footer_percent: u8,
+    ) -> Self {
+        Self::with_sizes(texts, failed, rotation.into(), PageSizes::Info(&info.pages), footer_percent)
+    }
+
+    fn raw_text(&self, page: usize) -> Option<&'a PageText> {
+        if let Some(t) = self.texts.get(&page) {
+            Some(t.as_ref())
+        } else if self.failed.contains(&page) {
+            Some(&NO_TEXT)
+        } else {
+            None
         }
-        Self { pages }
+    }
+
+    fn build_app(&self, page: usize, text: &'a PageText) -> AppText<'a> {
+        AppText::new(text, self.rotation, self.sizes.get(page), self.footer_percent)
     }
 
     /// Page `page`'s layer, with its mappings to view space.
     pub(crate) fn app(&self, page: usize) -> Option<&AppText<'a>> {
-        self.pages.get(&page)
+        let text = self.raw_text(page)?;
+        for slot in &self.inline {
+            if let Some((p, app)) = slot.get() {
+                if *p == page {
+                    return Some(app);
+                }
+            } else {
+                let (_, app) = slot.get_or_init(|| (page, self.build_app(page, text)));
+                return Some(app);
+            }
+        }
+        Some(self.app_overflow(page, text))
+    }
+
+    fn app_overflow(&self, page: usize, text: &'a PageText) -> &AppText<'a> {
+        let limit = self.sizes.len();
+        if page < limit {
+            let blocks = self.blocks.get_or_init(|| (0..limit.div_ceil(OVERFLOW_BLOCK_SIZE)).map(|_| OnceCell::new()).collect());
+            if let Some(block_cell) = blocks.get(page / OVERFLOW_BLOCK_SIZE) {
+                let block = block_cell.get_or_init(|| (0..OVERFLOW_BLOCK_SIZE).map(|_| OnceCell::new()).collect::<Vec<_>>().into_boxed_slice());
+                if let Some(cell) = block.get(page % OVERFLOW_BLOCK_SIZE) {
+                    return cell.get_or_init(|| self.build_app(page, text));
+                }
+            }
+        }
+        let tail = self.tail.get_or_init(|| Box::new(OverflowChunk::new()));
+        tail.get_or_insert(page, text, self.rotation, self.sizes.get(page), self.footer_percent)
     }
 }
 
 impl PageTexts for DocTexts<'_> {
     fn page(&self, page: usize) -> Option<&dyn PageTextSource> {
-        self.pages.get(&page).map(|t| t as &dyn PageTextSource)
+        self.app(page).map(|t| t as &dyn PageTextSource)
     }
 }
 
@@ -226,28 +451,93 @@ fn head_page_of(selection: &TextSelection) -> usize {
     }
 }
 
-/// The pages' sizes in view space, which the text layers are mapped by.
-fn page_sizes(info: &DocInfo) -> Vec<(f32, f32)> {
-    info.pages.iter().map(|p| (p.width, p.height)).collect()
+/// O(1) check for whether `text.text_above(range, bottom)` would produce a non-empty string,
+/// without allocating or concatenating the text.
+fn has_text_above(text: &PageText, range: Range<usize>, bottom: f32) -> bool {
+    let mut prev_line = None;
+    for i in range {
+        let Some(g) = text.glyphs.get(i) else { break };
+        if !g.above(bottom) {
+            continue;
+        }
+        if !g.text.is_empty() {
+            return true;
+        }
+        let line = text.line_of.get(i).copied();
+        if prev_line.is_some() && (prev_line != line || text.space_before.get(i).copied().unwrap_or(false)) {
+            return true;
+        }
+        prev_line = line;
+    }
+    false
+}
+
+/// Checks whether `text.column_text(glyphs)` would produce a non-empty string, returning on the
+/// first non-empty glyph without allocating a string.
+fn has_glyph_list_text(text: &PageText, glyphs: &[usize]) -> bool {
+    let mut valid = 0usize;
+    for &i in glyphs {
+        if let (Some(g), Some(_)) = (text.glyphs.get(i), text.line_of.get(i)) {
+            if !g.text.is_empty() {
+                return true;
+            }
+            valid += 1;
+        }
+    }
+    valid > 1 && !text.column_text(glyphs).is_empty()
+}
+
+/// Whether `selection` covers only read pages and produces at least one character of text,
+/// equivalent to `selection.text(texts).is_some_and(|t| !t.is_empty())` without allocating the
+/// full selected string every frame.
+fn selection_has_text(selection: &TextSelection, texts: &DocTexts<'_>) -> bool {
+    if selection.pages().any(|p| texts.raw_text(p).is_none()) {
+        return false;
+    }
+    match selection.span {
+        FwSpan::Column { from, to, .. } => {
+            let Some(app) = texts.app(selection.page) else { return false };
+            let glyphs = app.glyphs_in(kurbo::Rect::from_points(from, to));
+            has_glyph_list_text(app.text, &glyphs)
+        }
+        FwSpan::Run { anchor, head, head_page, end_x, .. } => {
+            if selection.page == head_page
+                && let Some(x) = end_x
+                && let Some(app) = texts.app(selection.page)
+                && let Some(has_rows_text) = app.rows_between_has_text(anchor, head, x)
+            {
+                return has_rows_text;
+            }
+            selection.pages().any(|page| {
+                let Some(app) = texts.app(page) else { return false };
+                selection.glyphs_on(page, app).is_some_and(|glyphs| has_text_above(app.text, glyphs, app.bottom))
+            })
+        }
+        _ => selection.text(texts).is_some_and(|t| !t.is_empty()),
+    }
 }
 
 // The selection's state lives in the page session, which the page body works on while the page view holds the view
 // state; the view's methods below delegate to it.
 impl PageSession {
     /// The text layers read so far, shown turned by `rotation`, with `sizes` the pages' sizes in view space.
-    pub(crate) fn doc_texts(&self, rotation: u16, sizes: &[(f32, f32)]) -> DocTexts<'_> {
+    pub(crate) fn doc_texts<'a>(&'a self, rotation: u16, sizes: &'a [(f32, f32)]) -> DocTexts<'a> {
         DocTexts::new(&self.texts, &self.text_failed, rotation, sizes, self.selection_footer_percent)
+    }
+
+    /// The text layers read so far, shown turned by `rotation`, using page dimensions directly from `info.pages`.
+    pub(crate) fn doc_texts_for_info<'a>(&'a self, rotation: u16, info: &'a DocInfo) -> DocTexts<'a> {
+        DocTexts::from_info(&self.texts, &self.text_failed, rotation, info, self.selection_footer_percent)
     }
 
     /// The text selection as markup quadrilaterals in user space, one entry per page with
     /// selected text: (page, quads). Empty when there is nothing to mark yet.
     pub(crate) fn selection_quads(&self, info: &DocInfo, rotation: u16) -> Vec<(usize, Vec<[f64; 8]>)> {
         let Some(s) = self.text.selection else { return Vec::new() };
-        let sizes = page_sizes(info);
-        let texts = self.doc_texts(rotation, &sizes);
-        if !s.unread_pages(&texts).is_empty() {
+        if self.selection_unread() {
             return Vec::new();
         }
+        let texts = self.doc_texts_for_info(rotation, info);
         s.pages()
             .filter_map(|p| {
                 let page = info.pages.get(p)?;
@@ -266,8 +556,8 @@ impl PageSession {
     }
 
     /// Whether a page the selection covers is still to be read, so a selection is never copied or marked short.
-    fn selection_unread(&self, geo: PageGeometry<'_>) -> bool {
-        self.text.selection.is_some_and(|s| !s.unread_pages(&self.doc_texts(geo.rotation, geo.sizes)).is_empty())
+    fn selection_unread(&self) -> bool {
+        self.text.selection.is_some_and(|s| s.pages().any(|p| !self.texts.contains_key(&p) && !self.text_failed.contains(&p)))
     }
 
     /// Whether the selection covers a page whose text could not be read ([`DocView::selection_has_unreadable_page`]).
@@ -303,7 +593,7 @@ impl PageSession {
             self.marks_waiting = None;
             return ToolMarks::Unreadable;
         }
-        if self.selection_unread(geo) {
+        if self.selection_unread() {
             return ToolMarks::None;
         }
         let marks = self.selection_quads(info, geo.rotation);
@@ -335,7 +625,7 @@ impl DocView {
 
     /// Whether a page the selection covers is still to be read, so a selection is never copied or marked short.
     fn selection_unread(&self) -> bool {
-        self.session.selection_unread(self.geometry())
+        self.session.selection_unread()
     }
 
     /// A reading-order selection whose pages are not all read yet: Copy reads them off the UI
@@ -419,11 +709,11 @@ impl DocView {
         }
         let s = self.session.text.selection.filter(|s| s.pages().start() == s.pages().end())?;
         let t = self.session.texts.get(&s.page)?;
-        let texts = self.doc_texts();
-        let source = texts.app(s.page)?;
+        let size = self.page_sizes.get(s.page).copied().unwrap_or_default();
+        let source = AppText::new(t, self.view.rotation.into(), size, self.session.selection_footer_percent);
         let FwSpan::Run { anchor, head, end_x, .. } = s.span else { return None };
         // A table's rows, like a column, are tab-separated cells.
-        if end_x.and_then(|x| source.rows_between(anchor, head, x)).is_some() {
+        if end_x.and_then(|x| source.with_rows_between(anchor, head, x, |_| ())).is_some() {
             return None;
         }
         let from = anchor.min(head);
@@ -450,7 +740,7 @@ impl DocView {
         if self.continuous() && self.page_count > 1 {
             self.session.text.selection = None;
             self.session.all_text = true;
-            return self.selected_text().is_some();
+            return self.has_any_read_text();
         }
         self.session.all_text = false;
         let page = self.view.current;
@@ -465,6 +755,15 @@ impl DocView {
         let last = eligible.next_back().map_or(first, |(i, _)| i);
         self.session.text.selection = Some(TextSelection::new(page, FwSpan::run(first, page, last)));
         true
+    }
+
+    /// O(1)-fast-path check for whether any read page holds selectable text above the footer margin.
+    fn has_any_read_text(&self) -> bool {
+        (0..self.page_count).any(|p| {
+            let Some(t) = self.session.texts.get(&p) else { return false };
+            let height = self.page_sizes.get(p).map_or(0.0, |s| s.1);
+            has_text_above(t, 0..t.glyphs.len(), selection_bottom(height, self.session.selection_footer_percent))
+        })
     }
 
     /// Pages whose text [`DocView::whole_text`] still needs: not read yet, nor failed.
@@ -562,10 +861,9 @@ pub(super) fn selection_bar(
     if session.actions_dismissed == Some(selection) {
         return false;
     }
-    let sizes = page_sizes(info);
     let anchor = {
-        let texts = session.doc_texts(rotation, &sizes);
-        if selection.text(&texts).is_none_or(|t| t.is_empty()) {
+        let texts = session.doc_texts_for_info(rotation, info);
+        if !selection_has_text(&selection, &texts) {
             return false;
         }
         let Some((page, last)) = bar_anchor(&selection, &texts) else { return false };
@@ -651,17 +949,12 @@ mod tests {
     #[test]
     fn footer_margin_keeps_rotated_hits_and_selection_rectangles_with_the_body() {
         let glyph = |word: &str, y: f32| pdfcraft_render::TextGlyph {
-            text: word.to_owned(),
+            text: word.into(),
             rect: [10., y, 20., y + 8.],
             quad: [[10., y], [20., y], [20., y + 8.], [10., y + 8.]],
             direction: [1., 0.],
         };
-        let text = PageText {
-            glyphs: vec![glyph("First", 50.), glyph("Footer", 93.), glyph("Last", 67.)],
-            line_of: vec![0, 1, 2],
-            space_before: vec![false; 3],
-            truncated: false,
-        };
+        let text = PageText::new(vec![glyph("First", 50.), glyph("Footer", 93.), glyph("Last", 67.)], vec![0, 1, 2], vec![false; 3], false);
         let layer = AppText::new(&text, 90, (200., 100.), 10);
         let footer = layer.to_shown(15., 97.);
         assert_eq!(layer.glyph_box_at(footer), None);
@@ -677,14 +970,68 @@ mod tests {
     #[test]
     fn selected_text_is_none_while_a_covered_page_is_unread() {
         let mut texts = HashMap::new();
-        texts.insert(0, Arc::new(PageText { glyphs: Vec::new(), line_of: Vec::new(), space_before: Vec::new(), truncated: false }));
+        texts.insert(0, Arc::new(PageText::empty()));
         let sizes = [(300.0, 200.0); 2];
         let selection = TextSelection::new(0, FwSpan::run(0, 1, 0));
-        let doc = DocTexts::new(&texts, &HashSet::new(), 0, &sizes, 0);
+        let empty = HashSet::new();
+        let doc = DocTexts::new(&texts, &empty, 0, &sizes, 0);
         assert_eq!(selection.unread_pages(&doc), vec![1]);
         assert_eq!(selection.text(&doc), None);
+        assert!(!selection_has_text(&selection, &doc));
         let failed = HashSet::from([1]);
         let doc = DocTexts::new(&texts, &failed, 0, &sizes, 0);
         assert!(selection.unread_pages(&doc).is_empty(), "a page that failed is not waited for");
+        assert!(!selection_has_text(&selection, &doc), "two empty layers hold no text");
+    }
+
+    /// Scoped `DocTexts` lazily resolves inline, overflow block, and out-of-range tail pages, and
+    /// `selection_has_text` matches `TextSelection::text` without allocating the selected string.
+    #[test]
+    fn scoped_doc_texts_and_selection_has_text_match_full_extraction() {
+        let make_page = |word: &str, y: f32| {
+            let g = pdfcraft_render::TextGlyph {
+                text: word.into(),
+                rect: [10.0, y, 40.0, y + 10.0],
+                quad: [[10.0, y], [40.0, y], [40.0, y + 10.0], [10.0, y + 10.0]],
+                direction: [1.0, 0.0],
+            };
+            Arc::new(PageText::new(vec![g], vec![0], vec![false], false))
+        };
+        let mut texts = HashMap::new();
+        for p in 0..13 {
+            texts.insert(p, make_page("Word", 20.0));
+        }
+        // Page 13 sits inside `sizes` and only has text inside the bottom 10% footer margin.
+        texts.insert(13, make_page("Footer", 94.0));
+        // Page 14 sits beyond `sizes.len()` to exercise the tail chunk fallback.
+        texts.insert(14, make_page("Tail", 20.0));
+        let sizes = [(200.0, 100.0); 14];
+        let failed = HashSet::from([15]);
+        let doc = DocTexts::new(&texts, &failed, 0, &sizes, 10);
+        for p in 0..=15 {
+            assert!(doc.app(p).is_some(), "page {p} should resolve lazily");
+        }
+        assert!(doc.app(16).is_none());
+
+        let body_sel = TextSelection::new(0, FwSpan::run(0, 12, 0));
+        assert!(selection_has_text(&body_sel, &doc));
+        assert!(body_sel.text(&doc).is_some_and(|t| !t.is_empty()));
+
+        let footer_only = TextSelection::new(13, FwSpan::run(0, 13, 0));
+        assert!(!selection_has_text(&footer_only, &doc));
+        assert!(footer_only.text(&doc).is_some_and(|t| t.is_empty()));
+
+        let tail_and_failed = TextSelection::new(14, FwSpan::run(0, 15, 0));
+        assert!(selection_has_text(&tail_and_failed, &doc));
+        assert_eq!(tail_and_failed.text(&doc).as_deref(), Some("Tail"));
+
+        let unread = TextSelection::new(13, FwSpan::run(0, 16, 0));
+        assert!(!selection_has_text(&unread, &doc));
+        assert_eq!(unread.text(&doc), None);
+
+        let col_hit = TextSelection::new(0, FwSpan::column(Point::new(0.0, 0.0), Point::new(50.0, 50.0)));
+        assert!(selection_has_text(&col_hit, &doc));
+        let col_miss = TextSelection::new(0, FwSpan::column(Point::new(120.0, 0.0), Point::new(180.0, 50.0)));
+        assert!(!selection_has_text(&col_miss, &doc));
     }
 }

@@ -77,12 +77,17 @@ impl Automation {
         // (tools that change one drop this cache so the next render reads it again).
         let config =
             self.session.render_config(id).unwrap_or_else(|| RenderConfig { password: doc.password.as_deref().map(Arc::from), ..Default::default() });
-        let fresh = || (doc.display.clone(), PageRenderer::new(doc.display.clone(), config.clone()));
-        let entry = self.renderers.entry(id).or_insert_with(fresh);
-        if !Arc::ptr_eq(&entry.0, &doc.display) {
-            *entry = fresh();
+        let display = doc.display_bytes();
+        let parsed = doc.parsed();
+        let needs_build = self.renderers.get(&id).is_none_or(|(bytes, _)| !Arc::ptr_eq(bytes, &display));
+        if needs_build {
+            let renderer = match parsed.get_or_open(&pdfcraft_render::RenderCancel::none()) {
+                Ok(parsed) => PageRenderer::from_parsed(parsed, config),
+                Err(_) => PageRenderer::new(display.clone(), config),
+            };
+            self.renderers.insert(id, (display, renderer));
         }
-        Ok(&mut entry.1)
+        self.renderers.get_mut(&id).map(|(_, renderer)| renderer).ok_or_else(|| failed("no such document"))
     }
 
     /// The page as a PNG, followed by a JSON part listing the render warnings when there are any,
@@ -115,7 +120,15 @@ impl Automation {
                 .ok_or_else(|| ToolError::InvalidArgs("hide_added_text must be a positive added text index from object_list".into()))?;
             self.doc(a)?.added_text_preview(page, index).map_err(failed)?.render_background(scale).map_err(failed)?
         } else {
-            self.renderer(id)?.render(RenderRequest { page, kind: RequestKind::Pixels, tile: None, scale, tag: 0, preview: false })
+            self.renderer(id)?.render(RenderRequest {
+                page,
+                kind: RequestKind::Pixels,
+                tile: None,
+                scale,
+                tag: 0,
+                preview: false,
+                ..Default::default()
+            })
         };
         if let Some(e) = out.error {
             return Err(failed(format!("page {} could not be rendered: {e}", page + 1)));
@@ -137,7 +150,15 @@ impl Automation {
         if page < 1 || page > n {
             return Err(ToolError::InvalidArgs(format!("page {page} is out of range: the document has {n} pages")));
         }
-        let out = self.renderer(id)?.render(RenderRequest { page: page - 1, kind: RequestKind::Pixels, tile: None, scale, tag: 0, preview: false });
+        let out = self.renderer(id)?.render(RenderRequest {
+            page: page - 1,
+            kind: RequestKind::Pixels,
+            tile: None,
+            scale,
+            tag: 0,
+            preview: false,
+            ..Default::default()
+        });
         if let Some(e) = out.error {
             return Err(failed(format!("page {page} could not be rendered: {e}")));
         }
@@ -159,7 +180,9 @@ impl Automation {
     }
 
     fn page_texts_from(&mut self, id: DocId, pages: &[usize], source: TextSource) -> Result<Vec<Arc<PageText>>> {
-        self.page_text_results_from(id, pages, source, &mut extract_parallel)?
+        let doc = self.session.get(id).ok_or_else(|| failed("no such document"))?;
+        let mut extract = extract_for_doc(doc);
+        self.page_text_results_from(id, pages, source, &mut extract)?
             .into_iter()
             .map(|(p, text)| text.map_err(|e| failed(format!("page {}: {e}", p + 1))))
             .collect()
@@ -184,9 +207,11 @@ impl Automation {
     ) -> Result<PageTexts> {
         let doc = self.session.get(id).ok_or_else(|| failed("no such document"))?;
         // The two reads can share the cache when the display is the original bytes.
+        let working = doc.working_bytes();
+        let display = doc.display_bytes();
         let (source, bytes) = match source {
-            TextSource::Displayed if !Arc::ptr_eq(&doc.display, &doc.bytes) => (source, doc.display.clone()),
-            _ => (TextSource::Stored, doc.bytes.clone()),
+            TextSource::Displayed if !Arc::ptr_eq(&display, &working) => (source, display),
+            _ => (TextSource::Stored, working),
         };
         let n = doc.info.pages.len();
         let password: Option<Arc<str>> = doc.password.as_deref().map(Arc::from);
@@ -312,7 +337,8 @@ impl Automation {
     /// `stop_at_limit` drops that lookahead: the search ends at the `limit`th match, so a lone match
     /// never sends it to the end of the document, and `next` is only where to resume (#5328).
     pub(crate) fn text_find(&mut self, a: &Args) -> Result<Value> {
-        self.text_find_with(a, &mut extract_parallel)
+        let mut extract = extract_for_doc(self.doc(a)?);
+        self.text_find_with(a, &mut extract)
     }
 
     pub(crate) fn text_find_with(
@@ -407,7 +433,8 @@ impl Automation {
     /// The page text is searched too (as `text_find` does), so matches no paragraph holds are
     /// counted as not editable and the counts add up to what `text_find` reports.
     pub(crate) fn text_replace(&mut self, a: &Args) -> Result<Value> {
-        self.text_replace_with(a, &mut extract_parallel)
+        let mut extract = extract_for_doc(self.doc(a)?);
+        self.text_replace_with(a, &mut extract)
     }
 
     pub(crate) fn text_replace_with(
@@ -565,35 +592,84 @@ fn render_warning_text(warning: pdfcraft_render::RenderWarning) -> &'static str 
     }
 }
 
-/// Extract the text of `pages` (0-based) with one renderer per worker thread.
-pub(crate) fn extract_parallel(bytes: &Arc<Vec<u8>>, password: Option<Arc<str>>, pages: &[usize]) -> PageTexts {
-    let extract = |r: &mut PageRenderer, p: usize| {
-        let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false });
-        match out.error {
-            Some(e) => Err(e),
-            None => Ok(out.text.unwrap_or_default()),
+type SharedBytes = Arc<Vec<u8>>;
+type SharedPassword = Option<Arc<str>>;
+
+/// Build an extractor closure that reuses `doc.parsed()` when the requested bytes match `doc.display_bytes()`.
+fn extract_for_doc(doc: &pdfcraft_engine::Document) -> impl FnMut(&SharedBytes, SharedPassword, &[usize]) -> PageTexts + use<> {
+    let parsed = doc.parsed();
+    let display = doc.display_bytes();
+    move |bytes, password, pages| {
+        if Arc::ptr_eq(bytes, &display)
+            && let Ok(ready) = parsed.get_or_open(&pdfcraft_render::RenderCancel::none())
+        {
+            let config = RenderConfig { password, ..Default::default() };
+            return extract_parallel_parsed(&ready, &config, pages);
         }
-    };
+        extract_parallel(bytes, password, pages)
+    }
+}
+
+/// Extract the text of `pages` (0-based), parsing once and sharing the immutable parsed PDF across workers.
+pub(crate) fn extract_parallel(bytes: &Arc<Vec<u8>>, password: Option<Arc<str>>, pages: &[usize]) -> PageTexts {
     let config = RenderConfig { password, ..Default::default() };
-    let workers = if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(8) };
-    // Small jobs aren't worth a second parse of the document.
-    if workers == 1 || pages.len() < 8 {
-        let mut r = PageRenderer::new(bytes.clone(), config);
-        return pages.iter().map(|p| (*p, extract(&mut r, *p))).collect();
+    match pdfcraft_render::ParsedPdf::open(bytes.clone(), config.password.as_deref()) {
+        Ok(parsed) => extract_parallel_parsed(&parsed, &config, pages),
+        Err(_) => {
+            let mut r = PageRenderer::new(bytes.clone(), config);
+            pages.iter().map(|p| (*p, extract_page_text(&mut r, *p))).collect()
+        }
+    }
+}
+
+fn extract_page_text(r: &mut PageRenderer, page: usize) -> std::result::Result<Arc<PageText>, String> {
+    let out = r.render(RenderRequest { page, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false, ..Default::default() });
+    match out.error {
+        Some(e) => Err(e),
+        None => Ok(out.text.unwrap_or_default()),
+    }
+}
+
+fn extract_session_page_text(session: &mut pdfcraft_render::RenderSession<'_>, page: usize) -> std::result::Result<Arc<PageText>, String> {
+    let out =
+        session.render(RenderRequest { page, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false, ..Default::default() }, None);
+    match out.error {
+        Some(e) => Err(e),
+        None => Ok(out.text.unwrap_or_default()),
+    }
+}
+
+fn extract_parallel_parsed(parsed: &Arc<pdfcraft_render::ParsedPdf>, config: &RenderConfig, pages: &[usize]) -> PageTexts {
+    let workers = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).min(8).min(pages.len().max(1))
+    };
+    if workers <= 1 || pages.len() < 2 {
+        let mut r = PageRenderer::from_parsed(Arc::clone(parsed), config.clone());
+        return r
+            .with_session(|session| pages.iter().map(|p| (*p, extract_session_page_text(session, *p))).collect())
+            .unwrap_or_else(|e| pages.iter().map(|p| (*p, Err(e.clone()))).collect());
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut out: PageTexts = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                s.spawn(|| {
-                    let mut r = PageRenderer::new(bytes.clone(), config.clone());
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(p) = pages.get(i) else { break };
-                        done.push((*p, extract(&mut r, *p)));
-                    }
-                    done
+                let parsed = Arc::clone(parsed);
+                let config = config.clone();
+                let next = &next;
+                s.spawn(move || {
+                    let mut r = PageRenderer::from_parsed(parsed, config);
+                    r.with_session(|session| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(p) = pages.get(i) else { break };
+                            done.push((*p, extract_session_page_text(session, *p)));
+                        }
+                        done
+                    })
+                    .unwrap_or_default()
                 })
             })
             .collect();

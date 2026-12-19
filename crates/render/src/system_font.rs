@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use craft_pdf::interpret::font::{FallbackFontQuery, FontData};
 use craft_pdf::interpret::hayro_cmap::CidFamily;
@@ -111,6 +111,22 @@ impl ChineseFamily {
     }
 }
 
+/// Concurrent map of per-key cells so the outer `RwLock` is dropped before I/O or font parsing.
+type CellMap<K, V> = OnceLock<RwLock<HashMap<K, Arc<OnceLock<V>>>>>;
+
+fn cached_cell<K, V>(cache: &CellMap<K, V>, key: &K) -> Arc<OnceLock<V>>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    let map = cache.get_or_init(|| RwLock::new(HashMap::new()));
+    let existing = map.read().unwrap_or_else(PoisonError::into_inner).get(key).cloned();
+    if let Some(cell) = existing {
+        return cell;
+    }
+    let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(guard.entry(key.clone()).or_insert_with(|| Arc::new(OnceLock::new())))
+}
+
 /// The installed face to draw a CID font of `query`'s collection with, as `(data, face index)`.
 /// `None` when it is turned off, the collection isn't one of the four, or nothing fits.
 pub(crate) fn fallback(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
@@ -122,10 +138,9 @@ pub(crate) fn fallback(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
     let family = ChineseFamily::of(query.post_script_name.as_deref().unwrap_or_default());
     /// A face file and the index of the chosen face in it, or `None` when nothing fits.
     type Face = Option<(Arc<Vec<u8>>, u32)>;
-    type Faces = HashMap<(Script, bool, ChineseFamily), Face>;
-    static CACHE: Mutex<Option<Faces>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    let found = cache.get_or_insert_with(HashMap::new).entry((script, bold, family)).or_insert_with(|| {
+    static CACHE: CellMap<(Script, bool, ChineseFamily), Face> = OnceLock::new();
+    let cell = cached_cell(&CACHE, &(script, bold, family));
+    let found = cell.get_or_init(|| {
         candidates(script, family, bold).iter().find_map(|c| {
             read(c, script.probe(), bold).inspect(|(_, index)| {
                 log::info!("CJK font fallback for {script:?}/{family:?}: {} (face {index})", c.path.display());
@@ -150,10 +165,18 @@ fn read(candidate: &Candidate, probe: char, bold: bool) -> Option<(Arc<Vec<u8>>,
 /// used is remembered too, so it is not tried again for every script or family.
 fn file_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
     /// The bytes of each file tried, or `None` for one that cannot be used.
-    type Files = HashMap<PathBuf, Option<Arc<Vec<u8>>>>;
-    static FILES: Mutex<Option<Files>> = Mutex::new(None);
-    let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    files.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_insert_with(|| read_file(path, MAX_BYTES).map(Arc::new)).clone()
+    type FileEntry = Option<Arc<Vec<u8>>>;
+    static FILES: CellMap<PathBuf, FileEntry> = OnceLock::new();
+    let map = FILES.get_or_init(|| RwLock::new(HashMap::new()));
+    let existing = map.read().unwrap_or_else(PoisonError::into_inner).get(path).cloned();
+    let cell = match existing {
+        Some(cell) => cell,
+        None => {
+            let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(OnceLock::new())))
+        }
+    };
+    cell.get_or_init(|| read_file(path, MAX_BYTES).map(Arc::new)).clone()
 }
 
 /// A regular file of at most `max` bytes, or `None`: a font path is untrusted input.
@@ -177,9 +200,10 @@ fn read_file(path: &Path, max: u64) -> Option<Vec<u8>> {
 /// The best face of the file that parses and maps `probe`: the region's face when the file has
 /// one, then the regular (or, for bold text, the semibold or bold) weight, then the first.
 fn pick_face(bytes: &[u8], probe: char, region: &[&str], bold: bool) -> Option<u32> {
+    let file = skrifa::raw::FileRef::new(bytes).ok()?;
     let mut best: Option<(u32, u32)> = None;
-    for index in 0..MAX_FACES {
-        let Ok(font) = skrifa::FontRef::from_index(bytes, index) else { continue };
+    for (index, font) in file.fonts().take(MAX_FACES as usize).enumerate() {
+        let Ok(font) = font else { continue };
         if font.charmap().map(probe).is_none() {
             continue;
         }
@@ -196,7 +220,7 @@ fn pick_face(bytes: &[u8], probe: char, region: &[&str], bold: bool) -> Option<u
             score += 2;
         }
         if best.is_none_or(|(_, s)| score > s) {
-            best = Some((index, score));
+            best = Some((index as u32, score));
         }
     }
     best.map(|(index, _)| index)

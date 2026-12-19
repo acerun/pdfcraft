@@ -467,8 +467,17 @@ fn take(left: &mut usize) -> bool {
     some
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Count of [`annot_pages`] full-document walks on this thread, for tests verifying lazy
+    /// skipping on unsigned documents.
+    static ANNOT_PAGE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Which page holds each annotation.
 fn annot_pages(doc: &Document) -> HashMap<ObjRef, usize> {
+    #[cfg(test)]
+    ANNOT_PAGE_WALKS.with(|n| n.set(n.get().saturating_add(1)));
     let mut map = HashMap::new();
     for (i, p) in pdfcraft_annot::page_refs(doc).unwrap_or_default().into_iter().enumerate() {
         if let Some(a) = doc.get(p).as_dict().and_then(|d| d.get(b"Annots").map(|a| doc.resolve(a))).and_then(|a| a.as_array().cloned()) {
@@ -503,23 +512,62 @@ pub fn list(doc: &Document, bytes: &[u8], trust: &TrustStore) -> Vec<SignatureIn
     list_cached(doc, bytes, trust, &DigestCache::default())
 }
 
-/// [`list`], reusing digests and standalone-timestamp discovery from `cache`. Field/widget
-/// structure and validation against `bytes` and `trust` are read again on every call.
-pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &DigestCache) -> Vec<SignatureInfo> {
-    let pages = annot_pages(doc);
+/// Fast catalog-level hint check for whether `doc` may carry a signature or document timestamp:
+/// `/Perms`, `/DSS`, `/AcroForm` with `/SigFlags > 0`, or any signature/unread field from
+/// [`walk_sig_fields`].
+///
+/// A `false` result does not rule out a standalone `/DocTimeStamp` dictionary reachable only by a
+/// full object scan; callers can use this to decide whether standalone-timestamp discovery can be
+/// deferred off the interactive open path.
+pub fn has_signature_or_timestamp_hints(doc: &Document) -> bool {
+    let Some(root) = doc.root() else { return false };
+    let catalog = doc.get(root);
+    let Some(cat) = catalog.as_dict() else { return false };
+    let present = |key: &[u8]| cat.get(key).is_some_and(|o| !matches!(doc.resolve(o).as_ref(), Object::Null));
+    if present(b"Perms") || present(b"DSS") {
+        return true;
+    }
+    let Some(af_entry) = cat.get(b"AcroForm") else { return false };
+    let af_obj = doc.resolve(af_entry);
+    let Some(af) = af_obj.as_dict() else {
+        return !matches!(af_obj.as_ref(), Object::Null);
+    };
+    if af.get(b"SigFlags").and_then(|o| doc.resolve(o).as_int()).is_some_and(|flags| flags > 0) {
+        return true;
+    }
+    let (fields, whole) = walk_sig_fields(doc);
+    !fields.is_empty() || !whole
+}
+
+/// List and validate every AcroForm signature field, plus the `UnreadFields` remainder row when
+/// [`walk_sig_fields`] did not read the whole form, without scanning the file for standalone
+/// document timestamps. Returns the signature rows together with the `/V` object references owned
+/// by those fields (so [`list_standalone_timestamps_cached`] does not report them a second time).
+pub fn list_fields_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &DigestCache) -> (Vec<SignatureInfo>, HashSet<ObjRef>) {
+    let (mut out, field_values, whole) = list_fields_inner(doc, bytes, trust, cache);
+    if !whole {
+        out.push(unread_fields());
+    }
+    (out, field_values)
+}
+
+fn list_fields_inner(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &DigestCache) -> (Vec<SignatureInfo>, HashSet<ObjRef>, bool) {
+    let (fields, whole) = walk_sig_fields(doc);
+    let pages: std::cell::OnceCell<HashMap<ObjRef, usize>> = std::cell::OnceCell::new();
     let mut out: Vec<SignatureInfo> = Vec::new();
     let mut field_values: HashSet<ObjRef> = HashSet::new();
     // Fields that name one signature value are judged once: validation does not depend on the
     // field, and repeating it per field would repeat the digest, chain and evidence work.
     // The row of `out` that holds each value's verdict: a later field copies it, not a map of copies.
     let mut judged: HashMap<ObjRef, usize> = HashMap::new();
-    let (fields, whole) = walk_sig_fields(doc);
     for f in fields {
         if let Some(v_ref) = f.dict.get(b"V").and_then(Object::as_ref) {
             field_values.insert(v_ref);
         }
         let widget = f.widgets.first();
-        let page = widget.and_then(|(r, w)| r.and_then(|r| pages.get(&r).copied()).or_else(|| w.reference(b"P").and_then(|p| page_index(doc, p))));
+        let page = widget.and_then(|(r, w)| {
+            r.and_then(|r| pages.get_or_init(|| annot_pages(doc)).get(&r).copied()).or_else(|| w.reference(b"P").and_then(|p| page_index(doc, p)))
+        });
         let rect = widget
             .and_then(|(_, w)| nums(doc, w, b"Rect"))
             .filter(|r| r.len() == 4)
@@ -570,8 +618,23 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
         }
         out.push(info);
     }
-    // Standalone document timestamps (ISO 32000-2 §12.8.2.2) live outside AcroForm fields.
-    let candidates = cache.timestamp_candidates(doc).into_iter().map(|r| r.num).collect();
+    (out, field_values, whole)
+}
+
+/// Scan and validate standalone document timestamps (ISO 32000-2 §12.8.2.2) outside AcroForm
+/// fields, skipping any object already reported as a field value in `field_values`.
+pub fn list_standalone_timestamps_cached(
+    doc: &Document,
+    bytes: &[u8],
+    trust: &TrustStore,
+    cache: &DigestCache,
+    field_values: &HashSet<ObjRef>,
+) -> Vec<SignatureInfo> {
+    let mut out = Vec::new();
+    let candidates: Vec<u32> = cache.timestamp_candidates(doc).into_iter().map(|r| r.num).collect();
+    if candidates.is_empty() {
+        return out;
+    }
     for (r, o) in doc.scan_objects_subset(candidates) {
         if field_values.contains(&r) {
             continue;
@@ -613,6 +676,14 @@ pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &Dig
         validate_doc_timestamp(SignatureValidation { doc, bytes, trust, field: None, stamp_ref: Some(r), info: &mut info, cache }, d);
         out.push(info);
     }
+    out
+}
+
+/// [`list`], reusing digests and standalone-timestamp discovery from `cache`. Field/widget
+/// structure and validation against `bytes` and `trust` are read again on every call.
+pub fn list_cached(doc: &Document, bytes: &[u8], trust: &TrustStore, cache: &DigestCache) -> Vec<SignatureInfo> {
+    let (mut out, field_values, whole) = list_fields_inner(doc, bytes, trust, cache);
+    out.extend(list_standalone_timestamps_cached(doc, bytes, trust, cache, &field_values));
     if !whole {
         out.push(unread_fields());
     }
@@ -846,5 +917,206 @@ mod read_only_tests {
         let fields = sig_fields(&doc);
         assert_eq!(fields.len(), 50);
         assert!(fields.iter().all(Field::read_only));
+    }
+}
+
+#[cfg(test)]
+mod fast_listing_tests {
+    use super::*;
+
+    fn take_annot_walks() -> usize {
+        ANNOT_PAGE_WALKS.with(|n| n.replace(0))
+    }
+
+    fn dict(entries: &[(&str, Object)]) -> Dict {
+        let mut d = Dict::new();
+        for (k, v) in entries {
+            d.set(k.as_bytes().to_vec(), v.clone());
+        }
+        d
+    }
+
+    fn doc_with_pages(page_count: usize) -> (Document, Vec<ObjRef>) {
+        let mut doc = Document::new_empty();
+        let pages_ref = doc.add(Object::Null);
+        let mut page_refs = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            let link = doc.add(Object::Dict(dict(&[("Type", Object::name("Annot")), ("Subtype", Object::name("Link"))])));
+            let page = doc.add(Object::Dict(dict(&[
+                ("Type", Object::name("Page")),
+                ("Parent", Object::Ref(pages_ref)),
+                ("Annots", Object::Array(vec![Object::Ref(link)])),
+            ])));
+            page_refs.push(page);
+        }
+        doc.set(
+            pages_ref,
+            Object::Dict(dict(&[
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(page_refs.iter().copied().map(Object::Ref).collect())),
+                ("Count", Object::Int(page_count as i64)),
+            ])),
+        );
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"Pages".to_vec(), Object::Ref(pages_ref))).expect("pages");
+        (doc, page_refs)
+    }
+
+    fn timestamp_dict() -> Dict {
+        dict(&[
+            ("Type", Object::name("DocTimeStamp")),
+            ("SubFilter", Object::name("ETSI.RFC3161")),
+            ("ByteRange", Object::Array(vec![Object::Int(0), Object::Int(1), Object::Int(2), Object::Int(1)])),
+        ])
+    }
+
+    #[test]
+    fn unsigned_doc_skips_annot_pages_walk() {
+        let (doc, _) = doc_with_pages(16);
+        let trust = TrustStore::default();
+        let cache = DigestCache::default();
+        take_annot_walks();
+        let (fields, values) = list_fields_cached(&doc, doc.bytes(), &trust, &cache);
+        assert!(fields.is_empty());
+        assert!(values.is_empty());
+        assert_eq!(take_annot_walks(), 0, "unsigned docs must never walk page /Annots");
+        assert!(list_cached(&doc, doc.bytes(), &trust, &cache).is_empty());
+        assert_eq!(take_annot_walks(), 0);
+    }
+
+    #[test]
+    fn lazy_annot_pages_walks_only_when_widget_has_ref_and_resolves_page() {
+        let (mut doc, pages) = doc_with_pages(4);
+        let widget = doc.add(Object::Dict(dict(&[
+            ("Type", Object::name("Annot")),
+            ("Subtype", Object::name("Widget")),
+            ("Rect", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(50), Object::Int(20)])),
+        ])));
+        doc.update_dict(pages[2], |d| d.set(b"Annots".to_vec(), Object::Array(vec![Object::Ref(widget)]))).expect("annots");
+        let field = doc.add(Object::Dict(dict(&[
+            ("T", Object::Name(b"Sig1".to_vec())),
+            ("FT", Object::name("Sig")),
+            ("Kids", Object::Array(vec![Object::Ref(widget)])),
+        ])));
+        let direct_widget_field = doc.add(Object::Dict(dict(&[
+            ("T", Object::Name(b"SigDirect".to_vec())),
+            ("FT", Object::name("Sig")),
+            (
+                "Kids",
+                Object::Array(vec![Object::Dict(dict(&[
+                    ("Subtype", Object::name("Widget")),
+                    ("P", Object::Ref(pages[1])),
+                    ("Rect", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(50), Object::Int(20)])),
+                ]))]),
+            ),
+        ])));
+        let form = doc.add(Object::Dict(dict(&[("Fields", Object::Array(vec![Object::Ref(direct_widget_field)]))])));
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(form))).expect("acroform");
+
+        let trust = TrustStore::default();
+        let cache = DigestCache::default();
+        take_annot_walks();
+        let (rows, _) = list_fields_cached(&doc, doc.bytes(), &trust, &cache);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].page, Some(1));
+        assert_eq!(take_annot_walks(), 0, "direct widget with /P does not need annot_pages");
+
+        doc.update_dict(form, |d| d.set(b"Fields".to_vec(), Object::Array(vec![Object::Ref(field), Object::Ref(direct_widget_field)])))
+            .expect("fields");
+        take_annot_walks();
+        let (rows, _) = list_fields_cached(&doc, doc.bytes(), &trust, &cache);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].page, Some(2));
+        assert_eq!(rows[1].page, Some(1));
+        assert_eq!(take_annot_walks(), 1, "annot_pages is initialized at most once across fields");
+    }
+
+    #[test]
+    fn split_listing_matches_list_cached_for_fields_timestamps_and_unread_rows() {
+        let (mut doc, _) = doc_with_pages(2);
+        let field_ts = doc.add(Object::Dict(timestamp_dict()));
+        let standalone_ts = doc.add(Object::Dict(timestamp_dict()));
+        let sig_field =
+            doc.add(Object::Dict(dict(&[("T", Object::Name(b"FieldStamp".to_vec())), ("FT", Object::name("Sig")), ("V", Object::Ref(field_ts))])));
+        let form = doc.add(Object::Dict(dict(&[("Fields", Object::Array(vec![Object::Ref(sig_field)]))])));
+        let root = doc.root().expect("catalog");
+        doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(form))).expect("acroform");
+        let _ = standalone_ts;
+
+        let trust = TrustStore::default();
+        let cache = DigestCache::default();
+        let (field_rows, field_values) = list_fields_cached(&doc, doc.bytes(), &trust, &cache);
+        assert!(field_values.contains(&field_ts));
+        let stamp_rows = list_standalone_timestamps_cached(&doc, doc.bytes(), &trust, &cache, &field_values);
+        let combined: Vec<(String, bool)> = field_rows.into_iter().chain(stamp_rows).map(|s| (s.field, s.doc_timestamp)).collect();
+        let full: Vec<(String, bool)> = list_cached(&doc, doc.bytes(), &trust, &cache).into_iter().map(|s| (s.field, s.doc_timestamp)).collect();
+        assert_eq!(combined, vec![("FieldStamp".to_string(), true), ("DocumentTimestamp".to_string(), true)]);
+        assert_eq!(full, combined);
+
+        // Malformed /AcroForm produces an UnreadFields row in both list_fields_cached and list_cached.
+        // Without a readable /AcroForm, `field_ts` is no longer claimed by a field and both
+        // timestamp dictionaries surface as standalone timestamps ahead of UnreadFields.
+        doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Int(7))).expect("malformed acroform");
+        let (malformed_fields, malformed_values) = list_fields_cached(&doc, doc.bytes(), &trust, &cache);
+        assert_eq!(malformed_fields.len(), 1);
+        assert_eq!(malformed_fields[0].field, "UnreadFields");
+        assert!(malformed_values.is_empty());
+        let full_malformed: Vec<String> = list_cached(&doc, doc.bytes(), &trust, &cache).into_iter().map(|s| s.field).collect();
+        assert_eq!(full_malformed, vec!["DocumentTimestamp".to_string(), "DocumentTimestamp".to_string(), "UnreadFields".to_string()]);
+    }
+
+    #[test]
+    fn has_signature_or_timestamp_hints_detects_catalog_and_acroform_signals() {
+        let (plain, _) = doc_with_pages(2);
+        assert!(!has_signature_or_timestamp_hints(&plain));
+
+        // Null /Perms and /DSS do not count as hints.
+        let mut nulls = plain.clone();
+        let root = nulls.root().expect("catalog");
+        nulls
+            .update_dict(root, |d| {
+                d.set(b"Perms".to_vec(), Object::Null);
+                d.set(b"DSS".to_vec(), Object::Null);
+                d.set(b"AcroForm".to_vec(), Object::Null);
+            })
+            .expect("nulls");
+        assert!(!has_signature_or_timestamp_hints(&nulls));
+
+        // /Perms dict triggers immediately.
+        let mut with_perms = plain.clone();
+        with_perms.update_dict(root, |d| d.set(b"Perms".to_vec(), Object::Dict(Dict::new()))).expect("perms");
+        assert!(has_signature_or_timestamp_hints(&with_perms));
+
+        // /DSS dict triggers immediately.
+        let mut with_dss = plain.clone();
+        let dss_ref = with_dss.add(Object::Dict(Dict::new()));
+        with_dss.update_dict(root, |d| d.set(b"DSS".to_vec(), Object::Ref(dss_ref))).expect("dss");
+        assert!(has_signature_or_timestamp_hints(&with_dss));
+
+        // Text-only /AcroForm with /SigFlags 0 returns false.
+        let mut text_form = plain.clone();
+        let tx = text_form.add(Object::Dict(dict(&[("T", Object::Name(b"note".to_vec())), ("FT", Object::name("Tx"))])));
+        let af = text_form.add(Object::Dict(dict(&[("SigFlags", Object::Int(0)), ("Fields", Object::Array(vec![Object::Ref(tx)]))])));
+        text_form.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(af))).expect("text form");
+        assert!(!has_signature_or_timestamp_hints(&text_form));
+
+        // /SigFlags > 0 returns true even with no /FT /Sig field.
+        let mut sig_flags = text_form.clone();
+        let flags_ref = sig_flags.add(Object::Int(3));
+        sig_flags.update_dict(af, |d| d.set(b"SigFlags".to_vec(), Object::Ref(flags_ref))).expect("sig flags");
+        assert!(has_signature_or_timestamp_hints(&sig_flags));
+
+        // /FT /Sig field without /SigFlags returns true.
+        let mut sig_field_doc = plain.clone();
+        let sig = sig_field_doc.add(Object::Dict(dict(&[("T", Object::Name(b"s".to_vec())), ("FT", Object::name("Sig"))])));
+        let sig_af = sig_field_doc.add(Object::Dict(dict(&[("Fields", Object::Array(vec![Object::Ref(sig)]))])));
+        sig_field_doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Ref(sig_af))).expect("sig field");
+        assert!(has_signature_or_timestamp_hints(&sig_field_doc));
+
+        // Malformed non-null /AcroForm returns true.
+        let mut malformed = plain.clone();
+        malformed.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Int(1))).expect("malformed");
+        assert!(has_signature_or_timestamp_hints(&malformed));
     }
 }

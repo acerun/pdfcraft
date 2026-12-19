@@ -62,7 +62,7 @@ const BLUE: [u8; 4] = [0, 0, 255, 255];
 /// RGBA at PDF point (x, y) on `page` as the viewer draws it (1 px/pt, page height 300).
 fn shown(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
     let doc = s.get(id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.display.clone(), screen_config(doc));
+    let mut r = pdfcraft_render::PageRenderer::new(doc.display_bytes(), screen_config(doc));
     let out = r.render(pdfcraft_render::RenderRequest { page, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let i = (((300 - y) * out.width + x) * 4) as usize;
@@ -72,7 +72,7 @@ fn shown(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
 /// RGBA at (x, y) on `page` as it prints or exports: the document itself.
 fn printed(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
     let doc = s.get(id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let out = r.render(pdfcraft_render::RenderRequest { page, scale: 1.0, ..Default::default() });
     let i = (((300 - y) * out.width + x) * 4) as usize;
     out.rgba[i..i + 4].try_into().unwrap()
@@ -82,7 +82,7 @@ fn printed(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
 fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the_document() {
     let mut s = Session::new();
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
-    let bytes = s.get(id).unwrap().bytes.clone();
+    let bytes = s.get(id).unwrap().working_bytes();
     assert_eq!(shown(&s, id, 0, 100, 150), RED);
     assert_eq!(s.next_timer(id), None);
     let run = s.show_page(id, 0, 1000.0);
@@ -96,7 +96,7 @@ fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the
     assert_eq!(printed(&s, id, 0, 100, 150), RED, "printing and export draw the document");
     assert_eq!(s.next_timer(id), Some(1200.0));
     let doc = s.get(id).unwrap();
-    assert!(Arc::ptr_eq(&doc.bytes, &bytes) && !doc.dirty && doc.undo_depth() == 0, "the frames turn in the view, not in the document");
+    assert!(Arc::ptr_eq(&doc.working_bytes(), &bytes) && !doc.dirty && doc.undo_depth() == 0, "the frames turn in the view, not in the document");
     // An interval that fell behind runs once and counts on from now.
     assert_eq!(s.run_timers(id, 1450.0).ran, 1);
     assert_eq!(shown(&s, id, 0, 100, 150), BLUE);

@@ -362,13 +362,13 @@ mod tests {
     fn engine_refusal_retains_draft_and_retry_is_one_atomic_edit() {
         let (mut app, ctx) = app();
         let (_, id) = app.active_ids().unwrap();
-        let original_bytes = app.session.get(id).unwrap().bytes.clone();
+        let original_bytes = app.session.get(id).unwrap().working_bytes();
         let generation = app.session.get(id).unwrap().edit_generation();
         // The page row has no upper bound of its own; the engine rejects the entire title + view batch atomically.
         set_field(&mut app, &ctx, "page", json!(9_000_000_000_000_i64));
         assert!(!app.finish_properties(&ctx));
         let doc = app.session.get(id).unwrap();
-        assert_eq!(doc.bytes, original_bytes);
+        assert_eq!(doc.working_bytes(), original_bytes);
         assert_eq!(doc.info_value("Title"), None);
         assert_eq!(doc.edit_generation(), generation);
         assert!(!doc.dirty && doc.can_undo().is_none());

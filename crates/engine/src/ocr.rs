@@ -691,6 +691,8 @@ pub struct OcrGuard {
 /// Everything recognition needs from a document, detached from the session.
 pub struct OcrJob {
     bytes: Arc<Vec<u8>>,
+    /// Shared parsed PDF handle when `bytes` matches the document's `display` buffer.
+    parsed: Option<pdfcraft_render::ParsedPdfHandle>,
     password: Option<String>,
     infos: Vec<PageInfo>,
     /// Per page: the render scale (pixels per point) that shows its images at their own
@@ -765,15 +767,31 @@ impl OcrJob {
         self.infos.get(page).map_or(1.0, |i| (SHEET / i.width.max(i.height).max(1e-3)).min(1.0))
     }
 
+    fn make_renderer(&self, config: RenderConfig) -> PageRenderer {
+        if let Some(parsed) = self
+            .parsed
+            .as_ref()
+            .filter(|h| Arc::ptr_eq(h.bytes(), &self.bytes))
+            .and_then(|h| h.get_or_open(&pdfcraft_render::RenderCancel::none()).ok())
+        {
+            PageRenderer::from_parsed(parsed, config)
+        } else {
+            PageRenderer::new(self.bytes.clone(), config)
+        }
+    }
+
     /// Whether any of the job's pages already has text (at least one non-blank run): the
     /// batch flow's "Skip files that already contain text" probe. A failed probe never
     /// enables a skip, so a page whose text cannot be read counts as no text there.
     pub fn has_text(&self) -> bool {
-        let mut r = PageRenderer::new(self.bytes.clone(), RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() });
-        self.pages.iter().any(|&page| {
-            let t = r.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
-            page_has_text(t.text.as_ref())
+        let mut r = self.make_renderer(RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() });
+        r.with_session(|session| {
+            self.pages.iter().any(|&page| {
+                let t = session.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() }, None);
+                page_has_text(t.text.as_ref())
+            })
         })
+        .unwrap_or(false)
     }
 
     /// Read the pages. `progress(done, total)` is called before each page; returning `false`
@@ -798,7 +816,7 @@ impl OcrJob {
     pub fn steps(self) -> OcrSteps {
         let config =
             RenderConfig { password: self.password.as_deref().map(Arc::from), hide_comments: self.settings.native_text_only, ..Default::default() };
-        let renderer = PageRenderer::new(self.bytes.clone(), config);
+        let renderer = self.make_renderer(config);
         OcrSteps { job: self, renderer, next: 0 }
     }
 }
@@ -1061,8 +1079,16 @@ impl Session {
                     .reduce(f32::max)
             })
             .collect();
-        let guard = OcrGuard { doc: id, pages: all, revisions: doc.revision_ends().len(), bytes: doc.bytes.clone() };
-        Some(OcrJob { bytes: doc.bytes.clone(), password: doc.password.clone(), infos: doc.info.pages.clone(), native, pages, settings, guard })
+        let bytes = doc.working_bytes();
+        let guard = OcrGuard { doc: id, pages: all, revisions: doc.revision_ends().len(), bytes: bytes.clone() };
+        let parsed = if Arc::ptr_eq(&doc.base_display, &bytes) {
+            Some(doc.base_parsed().clone())
+        } else if doc.materialized_display.get().is_some_and(|d| Arc::ptr_eq(d, &bytes)) {
+            Some(doc.parsed())
+        } else {
+            None
+        };
+        Some(OcrJob { bytes, parsed, password: doc.password.clone(), infos: doc.info.pages.clone(), native, pages, settings, guard })
     }
 
     /// Add the words found by [`OcrJob::run`] as one undoable step. Returns the number of words.
@@ -1082,7 +1108,7 @@ impl Session {
         let Some(doc) = self.get(guard.doc) else {
             return Some("the document is no longer open".into());
         };
-        if !Arc::ptr_eq(&doc.bytes, &guard.bytes) {
+        if !Arc::ptr_eq(&doc.working_bytes(), &guard.bytes) {
             return Some("the document changed since recognition started".into());
         }
         let now = doc.info.pages.len();
@@ -1103,7 +1129,7 @@ impl Session {
     /// here; any other edit in between still makes the next apply stale.
     pub fn ocr_guard(&self, id: DocId) -> Option<OcrGuard> {
         let doc = self.get(id)?;
-        Some(OcrGuard { doc: id, pages: doc.info.pages.len(), revisions: doc.revision_ends().len(), bytes: doc.bytes.clone() })
+        Some(OcrGuard { doc: id, pages: doc.info.pages.len(), revisions: doc.revision_ends().len(), bytes: doc.working_bytes() })
     }
 
     /// [`Self::apply_ocr`], but only while the document is still the one that was read; a stale
@@ -1693,10 +1719,10 @@ mod tests {
         assert_eq!(s.stale_reason(&fresh.guard), None);
         // A page count and a revision count from another life are named too.
         let doc = s.get(id).unwrap();
-        let (bytes, revisions) = (doc.bytes.clone(), doc.revision_ends().len());
+        let (bytes, revisions) = (doc.working_bytes(), doc.revision_ends().len());
         let guard = OcrGuard { doc: id, pages: 5, revisions, bytes };
         assert!(s.stale_reason(&guard).is_some_and(|r| r.contains("page count changed")), "{}", s.stale_reason(&guard).unwrap());
-        let guard = OcrGuard { doc: id, pages: 2, revisions: revisions + 3, bytes: s.get(id).unwrap().bytes.clone() };
+        let guard = OcrGuard { doc: id, pages: 2, revisions: revisions + 3, bytes: s.get(id).unwrap().working_bytes() };
         assert!(s.stale_reason(&guard).is_some_and(|r| r.contains("revisions")), "{}", s.stale_reason(&guard).unwrap());
         // A guard for a different document refuses up front.
         let other = s.open("other.pdf", None, Arc::new(fixture(1)), None).unwrap();
@@ -1736,13 +1762,13 @@ mod tests {
         s.apply(id, Edit::AddOcrText { page: 0, words: vec![] }).unwrap();
 
         // Applying the now-stale result is refused with its named reason and writes nothing.
-        let after_edit = s.get(id).unwrap().bytes.clone();
+        let after_edit = s.get(id).unwrap().working_bytes();
         assert!(!Arc::ptr_eq(&after_edit, &guard.bytes), "the edit rewrote the working bytes");
         let revisions = s.get(id).unwrap().revision_ends().len();
         let why = s.apply_ocr_checked(id, &found, &guard).unwrap_err();
         assert_eq!(why, "the document changed since recognition started", "{why}");
         assert_eq!(s.get(id).unwrap().revision_ends().len(), revisions, "the refusal wrote no revision");
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &after_edit), "the refused apply wrote nothing");
+        assert!(Arc::ptr_eq(&s.get(id).unwrap().working_bytes(), &after_edit), "the refused apply wrote nothing");
         assert!(crate::tests::page_texts(&s, id)[0].trim().is_empty(), "no text layer landed");
 
         // A fresh recognition over the current document applies: same flow, valid now.
@@ -2074,10 +2100,10 @@ mod tests {
             OcrPage { already_on_page: 0, page: 0, words: vec![w], skipped: None, notes: Vec::new() },
             OcrPage { already_on_page: 0, page: 1, words: vec![], skipped: None, notes: Vec::new() },
         ];
-        let before = s.get(id).unwrap().bytes.clone();
+        let before = s.get(id).unwrap().working_bytes();
         let bytes = s.editable_ocr_bytes(id, &found).unwrap();
         // The open document was never touched.
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &before), "the source bytes are the same allocation");
+        assert!(Arc::ptr_eq(&s.get(id).unwrap().working_bytes(), &before), "the source bytes are the same allocation");
         let mut out = Session::new();
         let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
         let otext = crate::tests::page_texts(&out, oid)[0].clone().to_lowercase();
@@ -2469,7 +2495,7 @@ mod tests {
         let page = |w: u32, h: u32| export::encode_png(w, h, &vec![255; (w * h * 4) as usize]).unwrap();
         let bytes = s.create_from_images(&[("a4.png".into(), page(2480, 3508)), ("letter.png".into(), page(612, 792))]).unwrap();
         let id = s.open("scan.pdf", None, bytes, None).unwrap();
-        let mut r = PageRenderer::new(s.get(id).unwrap().bytes.clone(), RenderConfig::default());
+        let mut r = PageRenderer::new(s.get(id).unwrap().working_bytes(), RenderConfig::default());
         for (dpi, a4) in [(72.0, [595, 842]), (150.0, [1240, 1754]), (300.0, [2480, 3508]), (600.0, [2480, 3508])] {
             let job = s.ocr_job(id, &[], OcrSettings { dpi, ..Default::default() }).unwrap();
             for (page, want) in [(0, a4), (1, [612, 792])] {

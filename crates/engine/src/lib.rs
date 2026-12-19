@@ -30,6 +30,7 @@ pub use copy_image::{PagePicture, picture_at};
 pub mod dates;
 mod document;
 mod edit;
+mod edit_impact;
 mod error;
 pub mod export;
 pub mod field_table;
@@ -136,9 +137,9 @@ pub use pdfcraft_fonts::{MAX_SIGNATURE_CHARS, ScriptOutline, script_missing, scr
 pub use pdfcraft_annot::appearance as annot_text;
 pub use pdfcraft_annot::links::{Highlight as LinkHighlight, LinkAction, LinkItem, LinkStyle, LinkZoom};
 pub use pdfcraft_annot::{
-    Activation3d, AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, FillMark, LineEnding, Markup, NOTE_SIZE, NewAnnotation, NoteIcon,
-    OverlayFont, OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup, StampKind, Style, callout_attach,
-    callout_knee, callout_side, rect_quad,
+    Activation3d, AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, CommentLayerPass, FillMark, LineEnding, Markup, NOTE_SIZE,
+    NewAnnotation, NoteIcon, OverlayFont, OverlayLook, PageCommentLayer, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide,
+    StampGroup, StampKind, Style, callout_attach, callout_knee, callout_side, rect_quad,
 };
 pub use pdfcraft_annot::{MAX_MODEL_BYTES as MAX_3D_MODEL_BYTES, ModelFormat as Model3dFormat};
 pub use pdfcraft_forms::detect;
@@ -168,20 +169,26 @@ pub use comments::{SummarySort, comment_kind, comment_summary, comment_type_name
 #[cfg(test)]
 use document::page_runs;
 pub use document::{Document, EditNotice, TextNotice, display_bytes_for, render_password_for};
-use document::{carry_verdict_marks, display_bytes, info_fields, recovered_render_password, same_pages, shown_under_redactions, undrawn_notices};
+use document::{
+    carry_verdict_marks, display_bytes, fill_missing_info_fields, info_fields, recovered_render_password, same_pages, shown_under_redactions,
+    undrawn_notices,
+};
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
+pub use edit_impact::{EditImpact, TouchedPages};
 pub use error::{CopyOf, EditError, SourceProblem};
 pub use fill_sign::{displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
 pub use history::Label;
 use layers::{apply_layer_state, print_layer_states, print_preview_layers, set_default_layer_state, use_layer_choices};
-pub use open::{OpenContext, PreparedDocument};
+pub use open::{
+    BackgroundScanInput, BackgroundScanResult, OpenContext, OpenMode, PROGRESSIVE_PAGE_THRESHOLD, PreparedDocument, execute_background_scan,
+};
 pub use page_filter::{PageOrientation, PageParity, filter_pages};
 pub use pictures::{MarkFile, image_dimensions};
 use pictures::{embed_image, fit_picture, mark_source, model_poster};
 use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
 pub use rename::{RenameError, new_file_name, rename_target};
-pub use session::Session;
+pub use session::{PreparedSave, RecoveryJobInput, SaveJobInput, Session};
 pub use sources::{CombineSource, Combined, combine_source_check, mark_source_check, office_to_pdf, source_page_count};
 use sources::{open_source, open_source_with};
 #[cfg(test)]
@@ -201,12 +208,13 @@ pub use pdfcraft_edit::ArrangeOrder;
 
 use clock::{local_utc_offset, parse_ymd};
 pub use doc_state::{DocId, ImageEdit, OptimizeReport, RecoverySnapshot, SplitPart, guard, merge_data_files, merge_data_files_with_columns};
-use doc_state::{LOW_RESOLUTION_PRINT_DPI, check_reopens, editor_signatures, render_threads, renderer_password, signatures_of, writable};
+use doc_state::{LOW_RESOLUTION_PRINT_DPI, check_reopens, editor_signatures, renderer_password, signatures_of, writable};
 
-/// The configuration of the pool that draws the viewer: the document's own, plus installed CJK
-/// fonts for fonts a PDF does not embed (`pdfcraft_render::RenderConfig::system_fonts`). Exports,
-/// printing, OCR and automation use the document configuration itself, so nothing drawn with an
-/// installed font is saved or printed (licences.md; docs/development.md "Fonts and attribution").
+/// The configuration of the viewer: the document's own, plus installed CJK fonts for fonts a PDF
+/// does not embed (`pdfcraft_render::RenderConfig::system_fonts`). Exports, printing, OCR and
+/// automation use the document configuration itself, so nothing drawn with an installed font is
+/// saved or printed (licences.md; docs/development.md "Fonts and attribution").
+#[cfg(test)]
 fn display_config(config: &pdfcraft_render::RenderConfig) -> pdfcraft_render::RenderConfig {
     config.clone().on_screen()
 }

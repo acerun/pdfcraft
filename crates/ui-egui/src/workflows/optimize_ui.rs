@@ -750,7 +750,7 @@ impl PdfCraftApp {
             Err(e) => return self.save_optimized(id, kind, Err(e), destination),
         };
         let check = job.copy_check();
-        let source_len = self.session.get(id).map_or(0, |d| d.bytes.len());
+        let source_len = self.session.get(id).map_or(0, |d| d.approx_file_size());
         let of = match kind {
             OptimizeKind::Reduce => CopyOf::Reduce,
             OptimizeKind::Advanced => CopyOf::Optimize,

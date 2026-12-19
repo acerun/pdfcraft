@@ -1,11 +1,24 @@
 use super::{
-    Arc, BookmarkPage, BookmarkRow, DocId, Document, EditError, LayerOp, OpenError, ReadingColors, RenderConfig, RenderPool, Session, SummarySort,
-    apply_layer_state, comment_summary, display_config, local_utc_offset, outline_rows, parse_ymd, render_threads, use_layer_choices,
+    Arc, BookmarkPage, BookmarkRow, DocId, Document, EditError, EditImpact, LayerOp, OpenError, ReadingColors, RenderCancel, RenderConfig,
+    RenderPriority, RenderRuntime, Session, SummarySort, apply_layer_state, comment_summary, local_utc_offset, outline_rows, parse_ymd,
+    use_layer_choices,
 };
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Shared rendering runtime for all documents in this session (starts lazily on first render).
+    pub fn render_runtime(&self) -> Arc<RenderRuntime> {
+        Arc::clone(&self.render_runtime)
+    }
+
+    /// Render one page of document `id` synchronously through the session's shared render runtime.
+    pub fn render_page(&self, id: DocId, req: pdfcraft_render::RenderRequest) -> Result<pdfcraft_render::RenderedPage, String> {
+        let doc = self.get(id).ok_or_else(|| "no such document".to_string())?;
+        let config = self.render_config(id).ok_or_else(|| "no such document".to_string())?;
+        Ok(self.render_runtime.render_blocking(&doc.parsed(), config, req, RenderPriority::Visible, RenderCancel::none()))
     }
 
     /// Use a fixed clock (tests) instead of the system time.
@@ -125,7 +138,8 @@ impl Session {
         let ends = doc.revision_ends();
         let end = *n.checked_sub(1).and_then(|i| ends.get(i)).ok_or_else(|| format!("the document has {} revision(s)", ends.len()))?;
         let name = format!("{} (revision {n}).pdf", doc.name.trim_end_matches(".pdf"));
-        let (bytes, password) = (Arc::new(doc.bytes[..end.min(doc.bytes.len())].to_vec()), doc.password.clone());
+        let working = doc.working_bytes();
+        let (bytes, password) = (Arc::new(working[..end.min(working.len())].to_vec()), doc.password.clone());
         self.open(name, None, bytes, password.as_deref()).map_err(|e| e.to_string())
     }
 
@@ -138,32 +152,39 @@ impl Session {
     /// text on a layer the viewer hides: a link there would sit over nothing the reader can see.
     pub fn find_urls(&self, id: DocId) -> Vec<(usize, Vec<[f64; 4]>, String)> {
         let Some(doc) = self.get(id) else { return Vec::new() };
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut r = doc.page_renderer_for_bytes(doc.config.clone());
         let mut out = Vec::new();
-        for page in 0..doc.info.pages.len() {
-            let res = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
-            let Some(text) = res.text else { continue };
-            let found: std::cell::RefCell<Vec<(std::ops::Range<usize>, String)>> = Default::default();
-            let hits = text.find_with(|chars| {
-                let urls = pdfcraft_annot::links::find_urls(chars);
-                let ranges = urls.iter().map(|u| u.0.clone()).collect();
-                *found.borrow_mut() = urls;
-                ranges
-            });
-            for (glyphs, (_, uri)) in hits.into_iter().zip(found.into_inner()) {
-                let rects: Vec<[f64; 4]> = text
-                    .line_rects(glyphs)
-                    .into_iter()
-                    .filter_map(|v| line_user_rect(&doc.info.pages[page], v))
-                    .filter(|r| {
-                        !doc.links().iter().any(|l| l.page == page && l.rect[0] < r[2] && r[0] < l.rect[2] && l.rect[1] < r[3] && r[1] < l.rect[3])
-                    })
-                    .collect();
-                if !rects.is_empty() {
-                    out.push((page, rects, uri));
+        let _ = r.with_session(|session| {
+            for page in 0..doc.info.pages.len() {
+                let res = session.render(
+                    pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() },
+                    None,
+                );
+                let Some(text) = res.text else { continue };
+                let found: std::cell::RefCell<Vec<(std::ops::Range<usize>, String)>> = Default::default();
+                let hits = text.find_with(|chars| {
+                    let urls = pdfcraft_annot::links::find_urls(chars);
+                    let ranges = urls.iter().map(|u| u.0.clone()).collect();
+                    *found.borrow_mut() = urls;
+                    ranges
+                });
+                for (glyphs, (_, uri)) in hits.into_iter().zip(found.into_inner()) {
+                    let rects: Vec<[f64; 4]> = text
+                        .line_rects(glyphs)
+                        .into_iter()
+                        .filter_map(|v| line_user_rect(&doc.info.pages[page], v))
+                        .filter(|r| {
+                            !doc.links()
+                                .iter()
+                                .any(|l| l.page == page && l.rect[0] < r[2] && r[0] < l.rect[2] && l.rect[1] < r[3] && r[1] < l.rect[3])
+                        })
+                        .collect();
+                    if !rects.is_empty() {
+                        out.push((page, rects, uri));
+                    }
                 }
             }
-        }
+        });
         out
     }
 
@@ -178,26 +199,31 @@ impl Session {
         use crate::text_links::{MAX_TEXT_LINK_PAGES_PER_SCAN, MAX_TEXT_LINKS_PER_SCAN, TextLinkScan};
         let Some(doc) = self.get(id) else { return TextLinkScan::default() };
         // The viewer's settings, so text on a layer it hides is not a link.
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut r = doc.page_renderer_for_bytes(doc.config.clone());
         let mut scan = TextLinkScan::default();
         let pages = doc.info.pages.len();
-        for (page, info) in doc.info.pages.iter().enumerate().skip(from).take(MAX_TEXT_LINK_PAGES_PER_SCAN) {
-            let res = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
-            if let Some(text) = res.text {
-                let annotations: Vec<_> = doc.info.links.iter().filter(|l| l.page == page).collect();
-                for link in crate::text_links::find_text_links(&text) {
-                    if !annotations.iter().any(|l| link.covered_by(info, l.rect)) {
-                        scan.links.push((page, link));
+        let _ = r.with_session(|session| {
+            for (page, info) in doc.info.pages.iter().enumerate().skip(from).take(MAX_TEXT_LINK_PAGES_PER_SCAN) {
+                let res = session.render(
+                    pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() },
+                    None,
+                );
+                if let Some(text) = res.text {
+                    let annotations: Vec<_> = doc.info.links.iter().filter(|l| l.page == page).collect();
+                    for link in crate::text_links::find_text_links(&text) {
+                        if !annotations.iter().any(|l| link.covered_by(info, l.rect)) {
+                            scan.links.push((page, link));
+                        }
                     }
                 }
+                let next = page.saturating_add(1);
+                let read = next.saturating_sub(from);
+                if next < pages && (read >= MAX_TEXT_LINK_PAGES_PER_SCAN || scan.links.len() >= MAX_TEXT_LINKS_PER_SCAN) {
+                    scan.next_page = Some(next);
+                    break;
+                }
             }
-            let next = page.saturating_add(1);
-            let read = next.saturating_sub(from);
-            if next < pages && (read >= MAX_TEXT_LINK_PAGES_PER_SCAN || scan.links.len() >= MAX_TEXT_LINKS_PER_SCAN) {
-                scan.next_page = Some(next);
-                break;
-            }
-        }
+        });
         scan
     }
 
@@ -257,6 +283,7 @@ impl Session {
             }
             // Unsaved work with no edit yet still needs its first recovery snapshot.
             d.generation += 1;
+            d.record_impact(EditImpact::none());
         }
         Ok(id)
     }
@@ -312,8 +339,8 @@ impl Session {
             return false;
         }
         doc.config.hide_comments = hide;
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.generation += 1;
+        doc.record_impact(EditImpact::all());
         true
     }
 
@@ -325,8 +352,8 @@ impl Session {
             return false;
         }
         doc.config.reading_colors = colors;
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.generation += 1;
+        doc.record_impact(EditImpact::all());
         true
     }
 
@@ -354,6 +381,11 @@ impl Session {
     }
 
     pub fn close(&mut self, id: DocId) {
+        for doc in &self.docs {
+            if doc.id == id {
+                doc.evict_all_parsed(&self.render_runtime);
+            }
+        }
         self.docs.retain(|d| d.id != id);
     }
 
@@ -362,13 +394,13 @@ impl Session {
     }
 
     /// Read document `id`'s font list again if content edits since the last full inspection may
-    /// have changed it (Document Properties ▸ Fonts, `doc_info`). A no-op otherwise.
+    /// have changed it (Document Properties ▸ Fonts, `doc_info`), or if fonts were deferred on
+    /// progressive open. A no-op otherwise.
     pub fn refresh_fonts(&mut self, id: DocId) {
-        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id && d.fonts_stale) else { return };
-        if let Ok(info) = pdfcraft_render::inspect(doc.bytes.clone(), doc.password.as_deref()) {
-            doc.info.fonts = info.fonts;
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id && d.fonts_stale) {
+            doc.fonts_loaded = false;
         }
-        doc.fonts_stale = false;
+        self.ensure_fonts_loaded(id);
     }
 
     pub fn docs(&self) -> &[Document] {

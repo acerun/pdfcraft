@@ -136,8 +136,9 @@ impl Automation {
     fn header_footers_with_ids(&mut self, id: DocId) -> Result<Vec<(pdfcraft_engine::HeaderFooterMark, String)>> {
         let doc = self.session.get(id).ok_or_else(|| failed("no such document"))?;
         let marks = doc.header_footers();
-        let ids = self.header_footer_ids.entry(id).or_insert_with(|| HeaderFooterIds { seen: doc.bytes.clone(), serials: Default::default() });
-        ids.seen = doc.bytes.clone();
+        let working = doc.working_bytes();
+        let ids = self.header_footer_ids.entry(id).or_insert_with(|| HeaderFooterIds { seen: working.clone(), serials: Default::default() });
+        ids.seen = working;
         let digests: Vec<u64> = marks.iter().map(|m| settings_digest(&m.settings)).collect();
         ids.serials.retain(|d, _| digests.contains(d));
         let last = &mut self.last_header_footer;
@@ -165,7 +166,7 @@ impl Automation {
                     self.header_footer_ids.remove(&id);
                     continue;
                 }
-                Some(doc) => !Arc::ptr_eq(&doc.bytes, &self.header_footer_ids[&id].seen),
+                Some(doc) => !Arc::ptr_eq(&doc.working_bytes(), &self.header_footer_ids[&id].seen),
             };
             if changed {
                 let _ = self.header_footers_with_ids(id);
@@ -522,7 +523,7 @@ impl Automation {
         use pdfcraft_engine::optimize::{Compatibility, Compression, FlatePredictor, ImageSettings, MonoCompression, Preset};
         const MONO_KEYS: [&str; 4] = ["downsample", "ppi", "above_ppi", "compression"];
         let id = self.doc(a)?.id;
-        let before = self.doc(a)?.bytes.len();
+        let before = self.doc(a)?.working_bytes().len();
         let path = self.resolve(a.str("path")?, true)?;
         let mut settings = match a.opt_str("preset")? {
             None => Preset::Standard.settings(),

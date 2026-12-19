@@ -360,7 +360,7 @@ impl PdfCraftApp {
         {
             // The open document stands in for a file picker.
             if let Some(doc) = self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                let files = vec![(doc.name.clone(), doc.bytes.to_vec())];
+                let files = vec![(doc.name.clone(), doc.working_bytes().to_vec())];
                 self.run_action_on(action, files);
             }
         }

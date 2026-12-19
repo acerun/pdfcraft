@@ -46,7 +46,7 @@ fn pixels(bytes: Arc<Vec<u8>>) -> Vec<u8> {
 fn exercise(font: Vec<u8>, text: &str, expected_family: &str) {
     let mut s = Session::new();
     let id = s.open("source.pdf", None, document(), None).unwrap();
-    let original = pixels(s.get(id).unwrap().display.clone());
+    let original = pixels(s.get(id).unwrap().display_bytes());
     s.apply(id, Edit::RegisterTextFont { page: 0, bytes: Arc::new(font.clone()) }).unwrap();
     let resource = s.get(id).unwrap().text_editor_fonts(0).into_iter().find(|f| f.bytes == font).unwrap().resource;
     let style = BlockStyle { resource: Some(resource), width: Some(240.0), ..Default::default() };
@@ -56,11 +56,11 @@ fn exercise(font: Vec<u8>, text: &str, expected_family: &str) {
     assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<String>(), text);
     assert!(lines.iter().all(|l| l.base_font == expected_family));
     assert!((lines[0].baseline()[1] - 160.0).abs() < 0.01);
-    let current = pixels(edited.display.clone());
+    let current = pixels(edited.display_bytes());
     assert_ne!(current, original);
     let saved = s.save_bytes(id).unwrap();
     let re = s.open("saved.pdf", None, saved, None).unwrap();
-    assert_eq!(pixels(s.get(re).unwrap().display.clone()), current);
+    assert_eq!(pixels(s.get(re).unwrap().display_bytes()), current);
     assert_eq!(s.get(re).unwrap().text_blocks(0)[0].editor_text, text);
     let twice = format!("{text} {text}");
     s.apply(re, Edit::EditTextBlock { page: 0, block: 0, text: twice.clone(), style: style.clone() }).unwrap();
@@ -68,13 +68,13 @@ fn exercise(font: Vec<u8>, text: &str, expected_family: &str) {
     let again = s.save_bytes(re).unwrap();
     let next = s.open("twice.pdf", None, again, None).unwrap();
     assert_eq!(s.get(next).unwrap().text_blocks(0)[0].editor_text, twice);
-    assert_eq!(pixels(s.get(next).unwrap().display.clone()), pixels(s.get(re).unwrap().display.clone()));
+    assert_eq!(pixels(s.get(next).unwrap().display_bytes()), pixels(s.get(re).unwrap().display_bytes()));
     s.apply(re, Edit::EditTextBlock { page: 0, block: 0, text: String::new(), style }).unwrap();
     assert!(s.get(re).unwrap().text_lines(0).is_empty(), "every contextual glyph is deleted");
-    let empty = pixels(s.get(re).unwrap().display.clone());
+    let empty = pixels(s.get(re).unwrap().display_bytes());
     assert!(empty.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]));
     s.undo(id).unwrap();
-    assert_eq!(pixels(s.get(id).unwrap().display.clone()), original);
+    assert_eq!(pixels(s.get(id).unwrap().display_bytes()), original);
 }
 #[test]
 fn opentype_cff_document_font_preserves_program_codes_and_rendering_after_reopen() {

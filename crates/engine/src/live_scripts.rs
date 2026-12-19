@@ -126,6 +126,7 @@ fn object(w: &pdfcraft_forms::Widget) -> Option<(i32, i32)> {
 
 /// The viewer's render configuration: the document's, with installed fonts, and the fields as
 /// page actions and timers show them. Exports and printing use `doc.config`, without them.
+#[cfg(test)]
 pub(crate) fn screen_config(doc: &Document) -> pdfcraft_render::RenderConfig {
     with_live_view(doc, crate::display_config(&doc.config))
 }
@@ -151,11 +152,6 @@ pub(crate) fn with_live_view(doc: &Document, config: pdfcraft_render::RenderConf
         .flatten()
         .collect();
     pdfcraft_render::RenderConfig { annotations: std::sync::Arc::new(annotations), appearances: std::sync::Arc::new(appearances), ..config }
-}
-
-/// Draw the viewer with how fields show now.
-fn use_live_view(doc: &mut Document) {
-    doc.renderer = pdfcraft_render::RenderPool::new(doc.display.clone(), crate::render_threads(), screen_config(doc));
 }
 
 /// Turn layers on or off as a script set them (`ocg.state`), as the Layers panel does: how the
@@ -211,13 +207,8 @@ impl Session {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
         let runtime = doc.js_runtime.clone();
         doc.live.schedule(&runtime, &o.timers);
-        let before = doc.live.shown.len();
-        let icons = doc.live.icons.len();
         doc.live.shown.retain(|name, _| !written.contains(name));
         doc.live.icons.retain(|name, _| !written.contains(name));
-        if doc.live.shown.len() != before || doc.live.icons.len() != icons {
-            use_live_view(doc);
-        }
         set_layers(doc, &o.layers);
     }
 
@@ -315,7 +306,6 @@ impl Session {
         }
         doc.live.shown.extend(shown);
         doc.live.icons.extend(icons);
-        use_live_view(doc);
     }
 
     /// Document `id` is read at page `page` (0-based), at `now_ms` on the caller's clock (on

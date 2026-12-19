@@ -197,11 +197,20 @@ tracked = ["egui", "eframe"]
 unset_env = ["CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED", "CRAFT_I18N_DIR", "CRAFT_I18N_REQUIRED", "PDFCRAFT_REQUIRE_WINRES"]
 
 # BEGIN port-kit framework patch
+[patch."https://github.com/storytold/craft-libs"]
+craft-pdf = { path = "vendor/craft-libs/crates/pdf" }
+craft-pages = { path = "vendor/craft-libs/crates/pages" }
+craft-host = { path = "vendor/craft-libs/crates/host" }
+craft-ui-contract = { path = "vendor/craft-libs/crates/ui-contract" }
+craft-ui-canvas = { path = "vendor/craft-libs/crates/ui-canvas" }
+craft-review = { path = "vendor/craft-libs/crates/review" }
+craft-text = { path = "vendor/craft-libs/crates/text" }
+
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
-hayro = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
+hayro = { path = "vendor/craft-libs/vendor/hayro" }
+hayro-interpret = { path = "vendor/craft-libs/vendor/hayro-interpret" }
+hayro-syntax = { path = "vendor/craft-libs/vendor/hayro-syntax" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
 hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "3d597d241e1480be136940bfa5b5ec39f19d73ee" }

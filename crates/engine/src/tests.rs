@@ -114,7 +114,7 @@ fn custom_image_stamp_keeps_displayed_orientation_on_rotated_pages() {
             .unwrap();
         let check = |session: &Session, points: [(u32, u32); 4]| {
             let doc = session.get(id).unwrap();
-            let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+            let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
             let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
             assert!(rendered.error.is_none(), "{:?}", rendered.error);
             for ((x, y), colour) in points.into_iter().zip(colours) {
@@ -176,7 +176,7 @@ fn displayed_rect(info: &pdfcraft_render::PageInfo, vx: f64, vy: f64, w: f64, h:
 
 fn render_page(session: &Session, id: DocId) -> pdfcraft_render::RenderedPage {
     let doc = session.get(id).unwrap();
-    let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 2.0, ..Default::default() });
     assert!(rendered.error.is_none(), "{:?}", rendered.error);
     rendered
@@ -418,7 +418,7 @@ fn quadrant_png() -> Arc<Vec<u8>> {
 
 fn assert_upright_quadrants(session: &Session, id: DocId, degrees: i64) {
     let doc = session.get(id).unwrap();
-    let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(rendered.error.is_none(), "{:?}", rendered.error);
     let colours = [[240, 20, 20, 255], [20, 180, 20, 255], [20, 20, 240, 255], [230, 180, 20, 255]];
@@ -502,7 +502,7 @@ fn pdf_page_stamps_keep_displayed_orientation_on_rotated_pages() {
             )
             .unwrap();
         let doc = session.get(id).unwrap();
-        let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
         let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         assert!(rendered.error.is_none(), "{:?}", rendered.error);
         let left = stamp_pixel(&rendered, 80, 100);
@@ -659,7 +659,7 @@ fn converting_spots_needs_the_comments_permission() {
 pub(crate) fn page_texts(s: &Session, id: DocId) -> Vec<String> {
     let doc = s.get(id).unwrap();
     let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(Arc::from), ..Default::default() };
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), config);
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), config);
     (0..doc.info.pages.len())
         .map(|p| {
             let r = r.render(RenderRequestFor::text(p));
@@ -745,53 +745,52 @@ trailer << /Root 1 0 R >>
     let mut s = Session::new();
     let id = s.open("cns1.pdf", None, Arc::new(pdf.into_bytes()), None).unwrap();
     let doc = s.get(id).unwrap();
-    doc.renderer.set_queue(vec![pdfcraft_render::RenderRequest {
-        page: 0,
-        kind: pdfcraft_render::RequestKind::Pixels,
-        scale: 1.0,
-        ..Default::default()
-    }]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let viewer = loop {
-        if let Some(page) = doc.renderer.try_recv() {
-            assert!(page.error.is_none(), "{:?}", page.error);
-            break page;
-        }
-        assert!(std::time::Instant::now() < deadline, "page render did not finish");
-        std::thread::yield_now();
-    };
+    let req = pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Pixels, scale: 1.0, ..Default::default() };
+    let viewer = s.render_runtime().render_blocking(
+        &doc.parsed(),
+        s.render_config(id).unwrap().on_screen(),
+        req,
+        pdfcraft_render::RenderPriority::Visible,
+        pdfcraft_render::RenderCancel::none(),
+    );
+    assert!(viewer.error.is_none(), "{:?}", viewer.error);
     let inked = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().filter(|c| c[0] < 128).count();
     // Whether this machine has a face that can draw the page at all, asked of a renderer with the
-    // fallback switched on by hand, so a viewer pool that lost it fails below instead of skipping.
-    let probe = pdfcraft_render::PageRenderer::new(doc.display.clone(), pdfcraft_render::RenderConfig { system_fonts: true, ..Default::default() })
+    // fallback switched on by hand, so a viewer render that lost it fails below instead of skipping.
+    let probe = pdfcraft_render::PageRenderer::new(doc.display_bytes(), pdfcraft_render::RenderConfig { system_fonts: true, ..Default::default() })
         .render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(probe.error.is_none(), "{:?}", probe.error);
     if inked(&probe.rgba) < 300 {
         eprintln!("no installed Traditional Chinese face (or PDFCRAFT_SYSTEM_FONTS=0): skipped");
         return;
     }
-    assert!(inked(&viewer.rgba) > 300, "the viewer's pool draws it with the installed face ({} dark pixels)", inked(&viewer.rgba));
+    assert!(inked(&viewer.rgba) > 300, "the viewer draws it with the installed face ({} dark pixels)", inked(&viewer.rgba));
+    let offscreen = s.render_page(id, req).unwrap();
+    assert!(offscreen.error.is_none(), "{:?}", offscreen.error);
+    assert!(
+        inked(&offscreen.rgba) < 50,
+        "render_page without on_screen draws nothing with an installed font ({} dark pixels)",
+        inked(&offscreen.rgba)
+    );
     let png = export::Exporter::new(doc).png(0, 72.0).unwrap();
     let exported = image::load_from_memory(&png).unwrap().into_rgba8();
     assert!(inked(exported.as_raw()) < 50, "an export draws nothing with an installed font ({} dark pixels)", inked(exported.as_raw()));
 
-    // Reload rebuilds the pool when retaining a view preference. That path must keep
-    // the display-only fallback too; otherwise Chinese disappears after a file refresh.
-    let bytes = doc.bytes.clone();
+    // Reload keeps view preferences; rendering on screen afterwards must retain the display-only
+    // fallback too, otherwise Chinese disappears after a file refresh.
+    let bytes = doc.working_bytes();
     assert!(s.set_hide_comments(id, true));
     s.reload(id, bytes).unwrap();
     let doc = s.get(id).unwrap();
     assert!(doc.comments_hidden());
-    doc.renderer.set_queue(vec![pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let reloaded = loop {
-        if let Some(page) = doc.renderer.try_recv() {
-            assert!(page.error.is_none(), "{:?}", page.error);
-            break page;
-        }
-        assert!(std::time::Instant::now() < deadline, "reloaded page render did not finish");
-        std::thread::yield_now();
-    };
+    let reloaded = s.render_runtime().render_blocking(
+        &doc.parsed(),
+        s.render_config(id).unwrap().on_screen(),
+        pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() },
+        pdfcraft_render::RenderPriority::Visible,
+        pdfcraft_render::RenderCancel::none(),
+    );
+    assert!(reloaded.error.is_none(), "{:?}", reloaded.error);
     assert!(inked(&reloaded.rgba) > 300, "reload must retain visible Chinese text");
 }
 
@@ -799,28 +798,23 @@ trailer << /Root 1 0 R >>
 fn metadata_edit_keeps_the_renderer_without_changing_page_content() {
     let (mut s, id) = session_with(1);
     let request = pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Pixels, scale: 1.0, ..Default::default() };
-    let render = |session: &Session| {
-        let doc = session.get(id).unwrap();
-        doc.renderer.set_queue(vec![request]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if let Some(page) = doc.renderer.try_recv() {
-                assert!(page.error.is_none(), "{:?}", page.error);
-                return (doc.renderer.stats(), page.rgba);
-            }
-            assert!(std::time::Instant::now() < deadline, "page render did not finish");
-            std::thread::yield_now();
-        }
-    };
-
-    let (before, before_pixels) = render(&s);
+    let parsed_before = s.get(id).unwrap().parsed().id();
+    let page_before = s.render_page(id, request).unwrap();
+    assert!(page_before.error.is_none(), "{:?}", page_before.error);
+    let before = s.render_runtime().stats();
     assert_eq!(before.page_interpretations, 1);
+
     s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Report".into() }).unwrap();
     assert_eq!(s.get(id).unwrap().info_value("Title").as_deref(), Some("Report"));
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1, "a metadata edit keeps the renderer and its page interpretation");
-    let (after, after_pixels) = render(&s);
-    assert_eq!(after.page_interpretations, 2, "the same renderer serves the second request, so its count continues");
-    assert_eq!(before_pixels, after_pixels, "document properties do not change page pixels");
+    assert_eq!(s.get(id).unwrap().parsed().id(), parsed_before, "a metadata edit keeps the parsed handle and its caches");
+    assert_eq!(s.render_runtime().stats().page_interpretations, 1);
+
+    let page_after = s.render_page(id, request).unwrap();
+    assert!(page_after.error.is_none(), "{:?}", page_after.error);
+    let after = s.render_runtime().stats();
+    assert_eq!(after.page_interpretations, 2, "the shared runtime serves the second request without rebuilding the parser");
+    assert_eq!(after.parser_builds, before.parser_builds, "a metadata edit triggers no additional parser build");
+    assert_eq!(page_before.rgba, page_after.rgba, "document properties do not change page pixels");
 }
 
 #[test]
@@ -828,41 +822,49 @@ fn metadata_edits_and_history_reuse_the_render_pool() {
     let (mut s, id) = session_with(1);
     let pixels = shown(&s, id, 0).rgba;
     let doc = s.get(id).unwrap();
-    let stats = doc.renderer.stats();
-    let display = doc.display.clone();
+    let stats = s.render_runtime().stats();
+    let parsed_id = doc.parsed().id();
+    let display = doc.display_bytes();
     assert_eq!(stats.page_interpretations, 1);
+    assert_eq!(stats.parser_builds, 0, "open reuses its parsed PDF with zero second parse");
 
     s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Report".into() }).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title.as_deref(), Some("Report"));
-    assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert_eq!(doc.parsed().id(), parsed_id);
+    assert_eq!(s.render_runtime().stats(), stats);
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &display));
     assert_eq!(pixels.as_ref().len(), 200 * 300 * 4);
 
     s.undo(id).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title, None);
-    assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert_eq!(doc.parsed().id(), parsed_id);
+    assert_eq!(s.render_runtime().stats(), stats);
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &display));
 
     s.redo(id).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title.as_deref(), Some("Report"));
-    assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert_eq!(doc.parsed().id(), parsed_id);
+    assert_eq!(s.render_runtime().stats(), stats);
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &display));
 }
 
 #[test]
 fn field_and_comment_edits_still_rebuild_the_render_pool() {
     let mut s = Session::new().with_clock(|| 1_700_000_000);
     let id = s.open("form.pdf", None, Arc::new(scripted_form()), None).unwrap();
+    let initial_parsed = s.get(id).unwrap().parsed().id();
     let _ = shown(&s, id, 0);
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1);
+    assert_eq!(s.render_runtime().stats().page_interpretations, 1);
 
     s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("4".into()) }).unwrap();
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 0);
+    let after_field_parsed = s.get(id).unwrap().parsed().id();
+    let after_field_base = s.get(id).unwrap().base_parsed().id();
+    assert_ne!(after_field_parsed, initial_parsed, "a field edit replaces the parsed handle");
     let _ = shown(&s, id, 0);
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 1);
+    assert_eq!(s.render_runtime().stats().page_interpretations, 2);
 
     let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
     s.apply(
@@ -870,20 +872,25 @@ fn field_and_comment_edits_still_rebuild_the_render_pool() {
         Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Test".into() }),
     )
     .unwrap();
-    assert_eq!(s.get(id).unwrap().renderer.stats().page_interpretations, 0);
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), after_field_base, "a comment edit keeps the immutable base parsed handle warm");
+    let after_comment_parsed = doc.parsed().id();
+    assert_ne!(after_comment_parsed, after_field_parsed, "a comment edit invalidates the materialized parsed handle");
+    let _ = shown(&s, id, 0);
+    assert_eq!(s.render_runtime().stats().page_interpretations, 3);
 }
 
 #[test]
 fn undo_and_redo_restore_exact_states() {
     let (mut s, id) = session_with(3);
-    let original = s.get(id).unwrap().bytes.clone();
+    let original = s.get(id).unwrap().working_bytes();
     s.apply(id, Edit::MovePages { pages: vec![2], to: 0 }).unwrap();
     s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
     assert_eq!(s.get(id).unwrap().info.pages[0].rotation, 90);
     assert_eq!(s.undo(id).unwrap().as_str(), "Rotate page");
     assert_eq!(s.get(id).unwrap().info.pages[0].rotation, 0);
     assert_eq!(s.undo(id).unwrap().as_str(), "Move page");
-    assert_eq!(s.get(id).unwrap().bytes, original, "undoing everything returns the original bytes");
+    assert_eq!(s.get(id).unwrap().working_bytes(), original, "undoing everything returns the original bytes");
     assert_eq!(s.undo(id), Err(EditError::NothingToUndo));
     assert_eq!(s.redo(id).unwrap().as_str(), "Move page");
     assert_eq!(page_texts(&s, id), ["Page 3", "Page 1", "Page 2"]);
@@ -896,19 +903,19 @@ fn undo_and_redo_restore_exact_states() {
 #[test]
 fn failed_edit_changes_nothing() {
     let (mut s, id) = session_with(2);
-    let before = s.get(id).unwrap().bytes.clone();
+    let before = s.get(id).unwrap().working_bytes();
     let err = s.apply(id, Edit::DeletePages { pages: vec![0, 1] }).unwrap_err();
     assert_eq!(err, EditError::Organize(pdfcraft_organize::OrganizeError::WouldRemoveAllPages));
     let doc = s.get(id).unwrap();
     assert!(!doc.dirty);
     assert_eq!(doc.can_undo(), None);
-    assert_eq!(doc.bytes, before);
+    assert_eq!(doc.working_bytes(), before);
 }
 
 #[test]
 fn save_is_incremental_stamps_mod_date_and_rebases() {
     let (mut s, id) = session_with(2);
-    let original = s.get(id).unwrap().bytes.clone();
+    let original = s.get(id).unwrap().working_bytes();
     s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Quarterly report".into() }).unwrap();
     let saved = s.save_bytes(id).unwrap();
     assert_eq!(&saved[..original.len()], &original[..], "incremental save keeps the original bytes");
@@ -1019,7 +1026,7 @@ fn undo_to_the_opened_file_is_not_dirty() {
     session.undo(id).unwrap();
     let document = session.get(id).unwrap();
     assert!(!document.dirty, "the opened bytes are the saved version");
-    assert_eq!(document.bytes, opened);
+    assert_eq!(document.working_bytes(), opened);
     assert_eq!(document.info.pages.len(), 2);
     assert!(session.recovery_snapshot(id).is_none(), "nothing unsaved to recover");
 
@@ -1151,7 +1158,7 @@ fn set_layer_actions_change_what_renders() {
     // The colours at the middle of the left and right halves, as the document draws now.
     let halves = |s: &Session| {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
         let p = r.render(pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Pixels, scale: 1.0, ..Default::default() });
         let at = |x: usize| {
             let i = (50 * p.width as usize + x) * 4;
@@ -1199,7 +1206,7 @@ fn reset_layers_returns_to_the_files_visibility() {
     let shown = |s: &Session| s.get(id).unwrap().info.layers.iter().map(|l| (l.name.clone(), l.visible)).collect::<Vec<_>>();
     let left = |s: &Session| {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
         let p = r.render(pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Pixels, scale: 1.0, ..Default::default() });
         let i = (50 * p.width as usize + 25) * 4;
         p.rgba[i..i + 3].to_vec()
@@ -1795,14 +1802,14 @@ fn extraction_permissions_cover_revision_three_to_six_and_leave_no_partial_outpu
     assert_eq!(crate::combine_source_check(&bytes, Some("boss")), Ok(()));
     let mut restricted = Session::new();
     let id = restricted.open("restricted.pdf", None, bytes.clone(), None).unwrap();
-    let before = restricted.get(id).unwrap().bytes.clone();
+    let before = restricted.get(id).unwrap().working_bytes();
     assert_eq!(restricted.extract(id, &[0]), Err(EditError::NotPermitted("extracting pages")));
     assert_eq!(restricted.split(id, &pdfcraft_organize::SplitBy::PageCount(1)), Err(EditError::NotPermitted("splitting the document")));
     assert_eq!(restricted.split_by_size(id, 1), Err(EditError::NotPermitted("splitting the document")));
     let doc = restricted.get(id).unwrap();
     assert_eq!(doc.info.pages.len(), 2);
     assert!(!doc.dirty);
-    assert_eq!(doc.bytes, before, "a refused extraction leaves the source untouched");
+    assert_eq!(doc.working_bytes(), before, "a refused extraction leaves the source untouched");
 
     let sources = vec![("restricted.pdf".into(), bytes.clone(), None)];
     assert!(matches!(restricted.combine_unlocked(&sources, &[None]), Err(EditError::Source(_))));
@@ -1826,14 +1833,14 @@ fn extraction_permissions_refuse_a_restricted_page_source() {
         field_conflicts: pdfcraft_organize::FieldConflicts::Rename,
     };
     assert!(matches!(destination.apply(dest, insert), Err(EditError::Source(_))));
-    assert_eq!(destination.get(dest).unwrap().bytes, plain, "a refused insert leaves the destination untouched");
+    assert_eq!(destination.get(dest).unwrap().working_bytes(), plain, "a refused insert leaves the destination untouched");
     assert_eq!(destination.get(dest).unwrap().info.pages.len(), 1);
     assert_eq!(destination.get(dest).unwrap().can_undo(), None);
     assert!(matches!(
         destination.apply(dest, Edit::ReplacePages { pages: vec![0], name: "restricted.pdf".into(), bytes: bytes.clone(), src_pages: vec![0] }),
         Err(EditError::Source(_))
     ));
-    assert_eq!(destination.get(dest).unwrap().bytes, plain, "a refused replace leaves the destination untouched");
+    assert_eq!(destination.get(dest).unwrap().working_bytes(), plain, "a refused replace leaves the destination untouched");
 }
 
 /// Opened with the permissions password, a file under "Any except extracting pages" (#5081) can
@@ -1897,12 +1904,12 @@ fn pages_under_the_same_protection_are_inserted_without_page_extraction() {
     for destination in [Arc::new(fixture(1)), protected_pages(1, Aes256, Changes::Pages, 9)] {
         let mut session = Session::new();
         let dest = session.open("destination.pdf", None, destination, None).unwrap();
-        let before = session.get(dest).unwrap().bytes.clone();
+        let before = session.get(dest).unwrap().working_bytes();
         assert!(matches!(session.insert_source(dest, "same.pdf", &bytes), Err(EditError::Source(_))));
         assert!(matches!(session.apply(dest, insert("same.pdf", &bytes, 1)), Err(EditError::Source(_))));
         assert!(matches!(session.replace_source(dest, "same.pdf", &bytes), Err(EditError::Source(_))));
         assert!(matches!(session.apply(dest, replace(&bytes)), Err(EditError::Source(_))));
-        assert_eq!(session.get(dest).unwrap().bytes, before, "a refused insert or replace leaves the destination untouched");
+        assert_eq!(session.get(dest).unwrap().working_bytes(), before, "a refused insert or replace leaves the destination untouched");
         assert_eq!(session.get(dest).unwrap().info.pages.len(), 1);
     }
 }
@@ -2373,7 +2380,7 @@ fn autosave_snapshots_only_changed_documents() {
     let (_, first, dirty) = entry(&s);
     assert!(dirty);
     let snap = s.recovery_snapshot(id).unwrap();
-    assert_eq!(snap.bytes, s.get(id).unwrap().bytes, "the working file");
+    assert_eq!(snap.bytes, s.get(id).unwrap().working_bytes(), "the working file");
     assert_eq!(entry(&s).1, first, "taking a snapshot marks nothing");
     s.apply(id, Edit::DeletePages { pages: vec![1] }).unwrap();
     assert_ne!(entry(&s).1, first, "an edit is a new generation");
@@ -2679,7 +2686,7 @@ fn style_bookmarks_go_to_the_displayed_heading_top_on_turned_pages() {
     assert_eq!(kids.len(), 4);
     // The displayed top of the heading, from the upright page.
     let top_of_heading = {
-        let cos = pdfcraft_cos::Document::open(doc.bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(doc.working_bytes()).unwrap();
         let line = &pdfcraft_edit::text_lines(&cos, 0).unwrap()[0];
         600.0 - line.rect[1].max(line.rect[3]) as f32
     };
@@ -2775,7 +2782,7 @@ fn check_turned_headings(s: &Session, id: DocId, cropped: bool) {
     let per_page = ["Alpha One", "Beta Two Beta Cont", "Gamma Three"];
     assert_eq!(titles, per_page.repeat(4), "displayed order, the two-line heading joined (cropped: {cropped})");
     // The displayed tops of the three headings, from the text of the upright page.
-    let cos = pdfcraft_cos::Document::open(doc.bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(doc.working_bytes()).unwrap();
     let upright = &doc.info.pages[0];
     let mut found: Vec<_> =
         pdfcraft_edit::text_lines(&cos, 0).unwrap().into_iter().map(|l| upright.user_to_view(0.0, l.rect[3].max(l.rect[1]) as f32)[1]).collect();
@@ -2826,7 +2833,7 @@ fn number_pages_shows_in_the_viewer_and_undoes() {
 /// RGBA of the pixel at PDF point (x, y) on `page`, rendered at 1 px/pt (page height 300).
 fn pixel(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
     let doc = s.get(id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let out = r.render(pdfcraft_render::RenderRequest { page, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let i = (((300 - y) * out.width + x) * 4) as usize;
@@ -3045,7 +3052,7 @@ fn convert_to_pdfa_needs_the_owners_rights_on_an_encrypted_document() {
 #[test]
 fn combine_source_check_says_why_a_file_cannot_be_combined() {
     let (mut s, id) = session_with(1);
-    let plain = s.get(id).unwrap().bytes.clone();
+    let plain = s.get(id).unwrap().working_bytes();
     assert_eq!(crate::combine_source_check(&plain, None), Ok(()));
     // Page assembly withheld (Changes::None) without a password to open it.
     let p = Protection { changes: Changes::None, ..protection(None, Some("boss")) };
@@ -3458,7 +3465,7 @@ fn password_field_values_are_kept_in_memory_but_written_to_no_file() {
     let field = s.get(id).unwrap().form.iter().find(|f| f.name == "name").cloned().unwrap();
     assert!(field.has(pdfcraft_forms::flags::PASSWORD));
     assert_eq!(field.value, vec!["hunter2".to_string()], "the open document keeps the value");
-    assert!(appears_in_pdf(&s.get(id).unwrap().bytes, "hunter2"), "the working bytes do hold it (the test can see it)");
+    assert!(appears_in_pdf(&s.get(id).unwrap().working_bytes(), "hunter2"), "the working bytes do hold it (the test can see it)");
 
     let saved = s.save_bytes(id).unwrap();
     assert!(!appears_in_pdf(&saved, "hunter2"), "Save");
@@ -3477,7 +3484,7 @@ fn password_field_values_are_kept_in_memory_but_written_to_no_file() {
     for (_, _, part) in s.split_by_size(id, 1).unwrap() {
         assert!(!appears_in_pdf(&part, "hunter2"), "Split");
     }
-    assert!(!appears_in_pdf(&s.combine(&[("form.pdf".into(), s.get(id).unwrap().bytes.clone())]).unwrap(), "hunter2"), "Combine");
+    assert!(!appears_in_pdf(&s.combine(&[("form.pdf".into(), s.get(id).unwrap().working_bytes())]).unwrap(), "hunter2"), "Combine");
     // Reopened, the field is empty, as in any reader.
     let mut t = Session::new();
     let reopened = t.open("saved.pdf", None, saved, None).unwrap();
@@ -3511,7 +3518,7 @@ fn a_signed_file_carries_no_password_field_value() {
     let mut s = Session::new().with_clock(|| 1_800_000_000);
     let id = s.open("form.pdf", None, Arc::new(fixture.into_bytes()), None).unwrap();
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("hunter2".into()) }).unwrap();
-    assert!(appears_in_pdf(&s.get(id).unwrap().bytes, "hunter2"), "the working bytes hold it");
+    assert!(appears_in_pdf(&s.get(id).unwrap().working_bytes(), "hunter2"), "the working bytes hold it");
     let signed = s.sign(id, &digital_id, SignOptions { rect: None, ..SignOptions::default() }).unwrap();
     assert!(!appears_in_pdf(&signed, "hunter2"), "the signed file");
     assert!(!appears_in_pdf(&signed, "*******"), "nor the typed length");
@@ -3656,8 +3663,8 @@ fn xfa_password_field_values_are_not_saved_in_datasets_or_widgets() {
     let field = s.get(id).unwrap().form.iter().find(|f| f.name == pin_name).cloned().unwrap();
     assert!(field.has(pdfcraft_forms::flags::PASSWORD));
     assert_eq!(field.value, vec!["hunter2".to_string()], "the open document keeps the value");
-    assert!(appears_in_pdf(&s.get(id).unwrap().bytes, "hunter2"), "the working bytes hold the live datasets");
-    assert!(!appears_in_pdf(&s.get(id).unwrap().bytes, "secret1"), "the first edit's datasets stream was replaced in place");
+    assert!(appears_in_pdf(&s.get(id).unwrap().working_bytes(), "hunter2"), "the working bytes hold the live datasets");
+    assert!(!appears_in_pdf(&s.get(id).unwrap().working_bytes(), "secret1"), "the first edit's datasets stream was replaced in place");
 
     let saved = s.save_bytes(id).unwrap();
     for leak in ["hunter2", "secret1", "*******"] {
@@ -3791,9 +3798,11 @@ fn comment_edits_refresh_the_list_exactly_as_a_full_inspection_would() {
     s.apply(id, Edit::DeleteAnnotation { page: 1, index: 0 }).unwrap();
     s.undo(id).unwrap();
     let d = s.get(id).unwrap();
-    let full = pdfcraft_render::inspect(d.bytes.clone(), None).unwrap();
+    let working = d.working_bytes();
+    let full = pdfcraft_render::inspect(working.clone(), None).unwrap();
     assert_eq!(format!("{:?}", d.info.annotations), format!("{:?}", full.annotations));
-    assert_eq!(d.info.file_size, full.file_size);
+    assert_eq!(d.info.file_size, d.approx_file_size());
+    assert_eq!(working.len(), full.file_size);
     assert_eq!(d.info.annotations.len(), 7);
     assert!(d.info.annotations.iter().any(|a| a.locked));
 }
@@ -3805,7 +3814,7 @@ fn form_edits_refresh_field_values_without_a_full_inspection() {
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
     s.apply(id, Edit::SetFieldValue { name: "ok".into(), value: FieldValue::Check(true) }).unwrap();
     let d = s.get(id).unwrap();
-    let full = pdfcraft_render::inspect(d.bytes.clone(), None).unwrap();
+    let full = pdfcraft_render::inspect(d.working_bytes(), None).unwrap();
     let values = |fs: &[pdfcraft_render::Field]| fs.iter().map(|f| (f.name.clone(), f.value.clone())).collect::<Vec<_>>();
     assert_eq!(values(&d.info.fields), values(&full.fields));
     assert_eq!(values(&d.info.fields), [("name".to_string(), Some("Ada".to_string())), ("ok".to_string(), Some("Yes".to_string()))]);
@@ -4020,7 +4029,7 @@ fn one_line_page_with(resources: &str, stream_entries: &str, body: &str) -> Vec<
 /// Put a redaction mark over `needle` where page 1 shows it, as Find text and redact does.
 fn mark_shown_text(s: &mut Session, id: DocId, needle: &str) {
     let doc = s.get(id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), pdfcraft_render::RenderConfig::default());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), pdfcraft_render::RenderConfig::default());
     let text = r.render(RenderRequestFor::text(0)).text.expect("the page has text");
     let range = text.find(needle).pop().expect("the page shows the text");
     let info = &doc.info.pages[0];
@@ -4418,10 +4427,10 @@ fn oversized_redaction_overlay_preserves_the_document_and_undo() {
         Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Tester".into() }),
     )
     .unwrap();
-    let before = s.get(id).unwrap().bytes.clone();
+    let before = s.get(id).unwrap().working_bytes();
     assert!(matches!(s.apply(id, Edit::ApplyRedactions { pages: None }), Err(EditError::Redact(pdfcraft_redact::RedactError::OverlayLimit))));
     let doc = s.get(id).unwrap();
-    assert_eq!(doc.bytes, before);
+    assert_eq!(doc.working_bytes(), before);
     assert_eq!(doc.redaction_marks(), 1);
     assert_eq!(doc.can_undo(), Some("Add redaction mark"));
     assert_eq!(page_texts(&s, id), ["Page 1"]);
@@ -4545,7 +4554,7 @@ fn printing_applies_the_print_auto_state() {
     // Layers panel change too.
     let preview = |s: &Session, tag: u64| {
         let doc = s.get(id).unwrap();
-        let mut renderer = pdfcraft_render::PageRenderer::new(doc.display.clone(), display_config(&doc.config));
+        let mut renderer = pdfcraft_render::PageRenderer::new(doc.display_bytes(), display_config(&doc.config));
         colours(&renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 2.0, tag, ..Default::default() }))
     };
     let view_entry = s.get(id).unwrap().info.layers.iter().position(|l| l.name == "View entry").unwrap();
@@ -5282,10 +5291,10 @@ fn an_optimize_job_reports_its_stages_and_can_be_cancelled() {
     assert_eq!(with_discard.first(), Some(&OptimizeStage::Discarding));
 
     // Cancelled at the merge: nothing is written, the open document is untouched.
-    let before = s.get(id).unwrap().bytes.clone();
+    let before = s.get(id).unwrap().working_bytes();
     let r = s.optimize_job(id, &settings, &[]).unwrap().run(|st| st != OptimizeStage::Merging);
     assert!(matches!(r, Err(EditError::Cancelled)), "{r:?}");
-    assert_eq!(s.get(id).unwrap().bytes, before);
+    assert_eq!(s.get(id).unwrap().working_bytes(), before);
 }
 
 #[test]
@@ -5483,9 +5492,9 @@ fn flattening_fill_and_sign_is_refused_without_permission_to_change() {
     let saved = s.save_bytes(id).unwrap();
     let mut other = Session::new();
     let id2 = other.open("locked.pdf", None, saved, None).unwrap();
-    let before = other.get(id2).unwrap().bytes.clone();
+    let before = other.get(id2).unwrap().working_bytes();
     assert_eq!(other.apply(id2, Edit::FlattenFillSign), Err(EditError::NotPermitted("changes to the document")));
-    assert_eq!(other.get(id2).unwrap().bytes, before);
+    assert_eq!(other.get(id2).unwrap().working_bytes(), before);
     assert!(!other.get(id2).unwrap().dirty);
     assert!(comment_text(&other, id2).contains(&"Hello".to_string()));
 }
@@ -5811,7 +5820,7 @@ fn added_images_rotate_flip_and_crop_as_drawn() {
     s.apply(id, Edit::AddImage { page: 0, rect: Some([50.0, 100.0, 150.0, 200.0]), name: "rb.png".into(), bytes: Arc::new(png) }).unwrap();
     let colour_at = |s: &Session, x: u32, y_from_top: u32| -> [u8; 3] {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), Default::default());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), Default::default());
         let out = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         let i = ((y_from_top * out.width + x) * 4) as usize;
         [out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]]
@@ -5864,21 +5873,10 @@ fn reload_reads_the_new_file_into_the_same_document() {
 #[test]
 fn reload_keeps_reading_colours_and_hidden_comments() {
     let dark_share = |s: &Session, id: DocId| {
-        let doc = s.get(id).unwrap();
-        doc.renderer.set_queue(vec![pdfcraft_render::RenderRequest {
-            page: 0,
-            kind: pdfcraft_render::RequestKind::Pixels,
-            scale: 1.0,
-            ..Default::default()
-        }]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let page = loop {
-            if let Some(page) = doc.renderer.try_recv() {
-                break page;
-            }
-            assert!(std::time::Instant::now() < deadline, "page render did not finish");
-            std::thread::yield_now();
-        };
+        let page = s
+            .render_page(id, pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Pixels, scale: 1.0, ..Default::default() })
+            .unwrap();
+        assert!(page.error.is_none(), "{:?}", page.error);
         let (px, _) = page.rgba.as_chunks::<4>();
         px.iter().filter(|p| p[0] < 64 && p[1] < 64 && p[2] < 64).count() as f64 / px.len() as f64
     };
@@ -6336,10 +6334,10 @@ fn validated_signatures_without_layers_keep_their_appearance() {
     assert_eq!(sig.status, SignatureStatus::Valid);
     // Our own flat appearance has no validation layers: nothing is substituted, and
     // the display copy carries no generated caption.
-    let display = doc.display.clone();
+    let display = doc.display_bytes();
     assert!(!display.windows(b"Signature valid".len()).any(|w| w == b"Signature valid"));
     // With nothing to draw, the display copy aliases the file exactly as before.
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes));
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &doc.working_bytes()));
 }
 
 #[test]
@@ -6357,7 +6355,7 @@ fn signed_pages_render_trust_save_and_reopen() {
     assert!(t.get(tid).unwrap().signatures.iter().any(|x| x.signed && x.status == SignatureStatus::Unknown));
     s.mark_signed(id, signed, None).unwrap();
     // The signed page renders, from the file and from the display copy alike.
-    for bytes in [s.get(id).unwrap().bytes.clone(), s.get(id).unwrap().display.clone()] {
+    for bytes in [s.get(id).unwrap().working_bytes(), s.get(id).unwrap().display_bytes()] {
         let mut renderer = pdfcraft_render::PageRenderer::new(bytes, s.get(id).unwrap().config.clone());
         let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         assert!(rendered.error.is_none(), "{:?}", rendered.error);
@@ -6549,7 +6547,7 @@ fn assert_signature_artwork_survives_trust(mut cos: pdfcraft_cos::Document, expe
     let signed = Arc::new(sign_prepared(&mut cos, &identity, "D:20261002120000+01'00'"));
     let mut session = Session::new().with_clock(|| 1_800_000_000);
     let id = session.open("artwork.pdf", None, signed.clone(), None).unwrap();
-    let original_display = session.get(id).unwrap().display.clone();
+    let original_display = session.get(id).unwrap().display_bytes();
     let mut exporter = export::Exporter::new(session.get(id).unwrap());
     let original_text = exporter.text_of(&[0]).unwrap();
     let original_png = exporter.png(0, 72.0).unwrap();
@@ -6563,7 +6561,7 @@ fn assert_signature_artwork_survives_trust(mut cos: pdfcraft_cos::Document, expe
     session.set_trusted_certificates(vec![anchor.clone()]);
     let doc = session.get(id).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(doc.display == original_display, "trust must preserve all original appearance bytes");
+    assert!(doc.display_bytes() == original_display, "trust must preserve all original appearance bytes");
     let mut exporter = export::Exporter::new(doc);
     assert_eq!(exporter.text_of(&[0]).unwrap(), original_text, "text exports retain signer details and baked caption");
     assert_eq!(exporter.png(0, 72.0).unwrap(), original_png, "image exports exclude the viewer overlay");
@@ -6631,10 +6629,10 @@ fn check_layered_round_trip(signed: Arc<Vec<u8>>, password: Option<&str>, anchor
     s.set_trusted_certificates(vec![anchor.clone()]);
     let doc = s.get(vid).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes), "trust does not build a signature display copy");
-    assert!(bytes_has(&doc.display, b"Not Verified"));
-    assert!(!bytes_has(&doc.display, b"Signature valid"));
-    let mut renderer = pdfcraft_render::PageRenderer::new(doc.display.clone(), doc.config.clone());
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &doc.working_bytes()), "trust does not build a signature display copy");
+    assert!(bytes_has(&doc.display_bytes(), b"Not Verified"));
+    assert!(!bytes_has(&doc.display_bytes(), b"Signature valid"));
+    let mut renderer = pdfcraft_render::PageRenderer::new(doc.display_bytes(), doc.config.clone());
     let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(rendered.error.is_none(), "{:?}", rendered.error);
     // Saving keeps the original appearance and the signature: the validated
@@ -6670,8 +6668,8 @@ fn a_metadata_edit_keeps_the_original_signature_appearance() {
     s.apply(vid, Edit::SetInfo { key: "Title".into(), value: "Contract".into() }).unwrap();
     let doc = s.get(vid).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(bytes_has(&doc.display, b"Not Verified"));
-    assert!(!bytes_has(&doc.display, b"Signature valid"));
+    assert!(bytes_has(&doc.display_bytes(), b"Not Verified"));
+    assert!(!bytes_has(&doc.display_bytes(), b"Signature valid"));
 }
 
 /// An unchanged document never reaches the writer, so the edit is what makes this the
@@ -6724,7 +6722,7 @@ fn real_layered_signatures_round_trip_behind_a_user_password() {
     s.set_trusted_certificates(vec![anchor.clone()]);
     let doc = s.get(vid).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes), "encrypted signature artwork remains original");
+    assert!(Arc::ptr_eq(&doc.display_bytes(), &doc.working_bytes()), "encrypted signature artwork remains original");
     let saved = s.save_bytes(vid).unwrap();
     let mut t = Session::new().with_clock(|| 1_800_000_000);
     t.set_trusted_certificates(vec![anchor.clone()]);
@@ -6803,7 +6801,7 @@ fn pixels_near(rgba: &[u8], rgb: [u8; 3]) -> usize {
 /// The displayed page at 1 px/pt.
 fn displayed_pixels(s: &Session, id: DocId) -> Vec<u8> {
     let doc = s.get(id).unwrap();
-    let mut renderer = pdfcraft_render::PageRenderer::new(doc.display.clone(), doc.config.clone());
+    let mut renderer = pdfcraft_render::PageRenderer::new(doc.display_bytes(), doc.config.clone());
     let r = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(r.error.is_none(), "{:?}", r.error);
     r.rgba.to_vec()
@@ -6916,7 +6914,7 @@ fn named_layer_states_reach_exports_and_both_print_modes() {
     let (s, id) = trusted_named_layer_session();
     let doc = s.get(id).unwrap();
     let source = doc.export_source();
-    let mut file = export::Exporter::from_source(export::ExportSource { bytes: doc.bytes.clone(), ..source.clone() });
+    let mut file = export::Exporter::from_source(export::ExportSource { bytes: doc.working_bytes(), parsed: None, ..source.clone() });
     let mut shown = export::Exporter::from_source(source);
     assert_ne!(shown.png(0, 72.0).unwrap(), file.png(0, 72.0).unwrap(), "image export follows the display copy");
     let text = shown.text_of(&[0]).unwrap();
@@ -6945,7 +6943,7 @@ fn named_layers_show_beside_comments_that_need_appearances() {
     let mut s = Session::new().with_clock(|| 1_800_000_000);
     let id = s.open("commented.pdf", None, signed, None).unwrap();
     s.set_trusted_certificates(vec![anchor]);
-    let shown = pdfcraft_cos::Document::open(s.get(id).unwrap().display.clone()).unwrap();
+    let shown = pdfcraft_cos::Document::open(s.get(id).unwrap().display_bytes()).unwrap();
     assert!(shown.get(square).as_dict().is_some_and(|d| d.contains(b"AP")), "the comment's appearance is in the same copy");
     assert!(s.get(id).unwrap().signatures[0].verdict_shown);
     let green = pixels_near(&displayed_pixels(&s, id), VALID_GREEN);
@@ -6979,7 +6977,7 @@ fn named_layers_show_beside_fields_the_viewer_draws() {
     let mut s = Session::new().with_clock(|| 1_800_000_000);
     let id = s.open("filled.pdf", None, signed, None).unwrap();
     s.set_trusted_certificates(vec![anchor]);
-    let shown = pdfcraft_cos::Document::open(s.get(id).unwrap().display.clone()).unwrap();
+    let shown = pdfcraft_cos::Document::open(s.get(id).unwrap().display_bytes()).unwrap();
     assert!(shown.get(field).as_dict().is_some_and(|d| d.contains(b"AP")), "the field's appearance is in the same copy");
     assert!(s.get(id).unwrap().signatures[0].verdict_shown);
     let green = pixels_near(&displayed_pixels(&s, id), VALID_GREEN);
@@ -7043,9 +7041,9 @@ fn verdict_marks_carry_over_only_while_every_verdict_is_unchanged() {
 fn releasing_the_working_file_drops_the_marks() {
     // The page shows the original's own artwork until the refresh finishes.
     let (mut s, id) = trusted_named_layer_session();
-    let doc = s.docs.iter_mut().find(|d| d.id == id).unwrap();
+    let (doc, runtime) = s.doc_and_runtime_mut(id).unwrap();
     assert!(doc.signatures[0].verdict_shown);
-    Session::release_working(doc);
+    Session::release_working(runtime, doc);
     assert!(!doc.signatures[0].verdict_shown);
 }
 
@@ -7106,13 +7104,14 @@ fn a_failed_display_write_drops_the_marks() {
     let mut signatures = doc.signatures.to_vec();
     assert!(signatures[0].verdict_shown);
     // A stream-limited document is read-only: the writer refuses it.
-    let unwritable = pdfcraft_cos::Document::open_with_stream_limit(doc.bytes.clone(), None, 1).unwrap();
+    let bytes = doc.working_bytes();
+    let unwritable = pdfcraft_cos::Document::open_with_stream_limit(bytes.clone(), None, 1).unwrap();
     let editor = doc.editor.as_mut().unwrap();
-    let shown = write_display_copy(editor, &doc.bytes, &unwritable, &mut signatures);
-    assert!(Arc::ptr_eq(&shown, &doc.bytes), "the page falls back to the file's own artwork");
+    let shown = write_display_copy(editor, &bytes, &unwritable, &mut signatures);
+    assert!(Arc::ptr_eq(&shown, &bytes), "the page falls back to the file's own artwork");
     assert!(!signatures[0].verdict_shown, "so nothing counts as drawn");
     // Logged once, however many refreshes lose the copy again.
-    write_display_copy(editor, &doc.bytes, &unwritable, &mut signatures);
+    write_display_copy(editor, &bytes, &unwritable, &mut signatures);
     let logged = editor.cos.repair_log().iter().filter(|l| l.contains("the display copy could not be written")).count();
     assert_eq!(logged, 1);
 }
@@ -7120,7 +7119,7 @@ fn a_failed_display_write_drops_the_marks() {
 #[test]
 fn background_open_uses_the_current_caption_language_at_commit() {
     let (mut s, id) = trusted_named_layer_session();
-    let bytes = s.get(id).unwrap().bytes.clone();
+    let bytes = s.get(id).unwrap().working_bytes();
     let prepared = s.open_context().prepare_open("background.pdf", None, bytes, None).unwrap();
     s.set_signature_captions(StatusCaptions {
         valid: "Signatur gültig".into(),
@@ -7166,7 +7165,10 @@ fn non_win_ansi_captions_embed_inter_in_the_display_copy_only() {
     let exported = exported_text(&s, id);
     assert!(exported.contains("Подпись действительна"), "{exported}");
     let doc = s.get(id).unwrap();
-    assert!(bytes_has(&doc.display, b"/BaseFont /Inter") && !bytes_has(&doc.bytes, b"/BaseFont /Inter"), "Inter goes into the display copy only");
+    assert!(
+        bytes_has(&doc.display_bytes(), b"/BaseFont /Inter") && !bytes_has(&doc.working_bytes(), b"/BaseFont /Inter"),
+        "Inter goes into the display copy only"
+    );
 }
 
 #[test]
@@ -7980,7 +7982,7 @@ fn active_xfa_does_not_run_pdf_container_scripts_but_keeps_requested_alerts() {
     s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("3".into()) }).unwrap();
     assert_eq!(s.take_js_output(id).alerts, [js::Message::plain("Field message")]);
     // Saved XFA keeps its container scripts for inspection, but does not execute them.
-    let saved = s.get(id).unwrap().bytes.clone();
+    let saved = s.get(id).unwrap().working_bytes();
     let reopened = s.open("saved.pdf", None, saved, None).unwrap();
     assert!(s.run_javascript(reopened, "", None).unwrap().alerts.is_empty());
     // Making the form static restores the ordinary PDF context; undo restores XFA's.
@@ -8771,16 +8773,16 @@ fn measurement_edits_are_transactional_and_honour_annotation_permissions() {
         author: "Tester".into(),
     };
     session.apply(id, Edit::AddMeasurement(m.clone())).unwrap();
-    let before = session.get(id).unwrap().bytes.clone();
+    let before = session.get(id).unwrap().working_bytes();
     assert_eq!(session.get(id).unwrap().measurements().unwrap().measurements[0].reading.label, "5.00 m");
     let mut invalid = m.clone();
     invalid.points[1][0] = f64::INFINITY;
     assert!(session.apply(id, Edit::AddMeasurement(invalid)).is_err());
-    assert_eq!(session.get(id).unwrap().bytes, before);
+    assert_eq!(session.get(id).unwrap().working_bytes(), before);
     session.undo(id).unwrap();
     assert!(session.get(id).unwrap().measurements().unwrap().measurements.is_empty());
     session.redo(id).unwrap();
-    assert_eq!(session.get(id).unwrap().bytes, before);
+    assert_eq!(session.get(id).unwrap().working_bytes(), before);
     let p = pdfcraft_cos::Permissions { bits: 0, owner: false, revision: 3 };
     assert_eq!(check_permission(&Edit::AddMeasurement(m), &p), Err(EditError::NotPermitted("comments")));
     assert_eq!(
@@ -9067,7 +9069,7 @@ fn dynamic_xfa_forms_are_laid_out_on_open_filled_and_saved_incrementally() {
     assert_eq!(doc.info.pages.len(), 2, "the placeholder page is gone");
     assert_eq!(doc.info.xfa, Some(pdfcraft_render::Xfa::Dynamic), "still an XFA form for Adobe's viewers");
     assert!(!doc.dirty, "laying out is not an edit");
-    assert!(doc.bytes.starts_with(&original[..]), "the layout is an appended revision; the original bytes stay");
+    assert!(doc.working_bytes().starts_with(&original[..]), "the layout is an appended revision; the original bytes stay");
     let names: Vec<&str> = doc.form.iter().map(|f| f.name.as_str()).collect();
     assert!(names.contains(&"familyName") && names.contains(&"answer") && names.contains(&"what2"), "{names:?}");
     let family = doc.form.iter().find(|f| f.name == "familyName").unwrap();
@@ -9134,7 +9136,7 @@ fn a_signed_xfa_signature_box_shows_the_picture_the_file_holds() {
     let id = s.open("signed.pdf", None, Arc::new(pdfcraft_xfa::fixtures::signed_shell()), None).expect("opens");
     let doc = s.get(id).unwrap();
     assert_eq!(doc.xfa.as_ref().map(|x| (x.pages, x.fields)), Some((1, 2)));
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let out = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let at = |x: u32, y: u32| -> [u8; 4] {
@@ -9195,7 +9197,7 @@ fn a_form_saved_with_its_pages_that_requires_dynamic_rendering_is_laid_out_unles
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.xfa, Some(pdfcraft_render::Xfa::Static), "signed: as saved");
     assert!(doc.xfa.is_none(), "nothing was laid out");
-    assert_eq!(doc.bytes[..], signed[..], "no revision was appended on open");
+    assert_eq!(doc.working_bytes()[..], signed[..], "no revision was appended on open");
 }
 
 /// #3180: an XFA form with no fields whose configuration says `dynamicRender` is `forbidden` is a
@@ -9222,7 +9224,7 @@ fn an_xfa_form_without_fields_that_forbids_dynamic_rendering_keeps_its_pages() {
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.xfa, Some(pdfcraft_render::Xfa::Static));
     assert!(doc.xfa.is_none(), "nothing was laid out");
-    assert_eq!(doc.bytes[..], original[..], "no revision was appended on open");
+    assert_eq!(doc.working_bytes()[..], original[..], "no revision was appended on open");
     assert_eq!(doc.info.pages.len(), 1);
     // The same form without the config is still taken to be dynamic: laid out from the template
     // into an appended revision.
@@ -9230,7 +9232,7 @@ fn an_xfa_form_without_fields_that_forbids_dynamic_rendering_keeps_its_pages() {
     let id = s.open("dynamic.pdf", None, plain.clone(), None).expect("opens");
     let doc = s.get(id).unwrap();
     assert!(doc.xfa.is_some(), "laid out from the template");
-    assert!(doc.bytes.len() > plain.len() && doc.bytes.starts_with(&plain[..]), "the layout is a revision");
+    assert!(doc.working_bytes().len() > plain.len() && doc.working_bytes().starts_with(&plain[..]), "the layout is a revision");
 }
 
 /// A static XFA form's fields take their values from the datasets on opening, and edits are
@@ -9245,7 +9247,7 @@ fn static_xfa_forms_take_their_values_from_the_datasets_and_write_them_back() {
     assert!(doc.xfa.is_none(), "nothing was laid out");
     assert_eq!(doc.form.iter().find(|f| f.name == "form1[0].page1[0].name[0]").unwrap().value, vec!["Ada".to_string()]);
     assert_eq!(doc.form.iter().find(|f| f.name == "form1[0].page1[0].agree[0]").unwrap().value, vec!["1".to_string()]);
-    assert!(!doc.dirty && doc.bytes.starts_with(&original[..]), "the values are an appended revision");
+    assert!(!doc.dirty && doc.working_bytes().starts_with(&original[..]), "the values are an appended revision");
     // Rewriting the fields from the XFA data is recorded, not silent.
     let note = doc.info.warnings.iter().find(|w| w.contains("taken from this form's XFA data")).expect("a warning");
     assert!(note.starts_with("2 form field values") && note.contains("form1[0].page1[0].name[0]"), "{note}");
@@ -9429,7 +9431,7 @@ fn a_static_xfa_form_takes_many_data_values_as_one_by_one() {
     let id = s.open("many.pdf", None, original.clone(), None).expect("opens");
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.xfa, Some(pdfcraft_render::Xfa::Static));
-    assert!(!doc.dirty && doc.bytes.starts_with(&original[..]), "the values are an appended revision");
+    assert!(!doc.dirty && doc.working_bytes().starts_with(&original[..]), "the values are an appended revision");
     // The read-only first field keeps its own (empty) value, and is not named.
     let note = doc.info.warnings.iter().find(|w| w.contains("taken from this form's XFA data")).expect("a warning");
     assert!(note.starts_with("59 form field values") && note.contains("form1[0].page1[0].f1[0]") && note.ends_with("and 54 more"), "{note}");
@@ -10214,7 +10216,7 @@ fn a_new_layout_after_a_runaway_change_script_runs_no_layout_ready_scripts() {
 
 /// What the last edit (the top of the undo stack) said it changed.
 fn last_scope(s: &Session, id: DocId) -> crate::history::Scope {
-    s.get(id).unwrap().editor.as_ref().unwrap().undo.last().unwrap().3
+    s.get(id).unwrap().editor.as_ref().unwrap().undo.last().unwrap().scope
 }
 
 /// The view's entry for field `name`: its page index and first widget's rectangle.
@@ -10388,7 +10390,7 @@ fn xfa_relayout_keeps_bookmarks_and_named_destinations_on_the_pages_it_writes() 
 fn dest_pages(s: &Session, id: DocId) -> Vec<Option<usize>> {
     use pdfcraft_cos::{ObjRef, Object};
     let doc = s.get(id).unwrap();
-    let cos = pdfcraft_cos::Document::open(doc.bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(doc.working_bytes()).unwrap();
     let catalog = cos.get(cos.root().unwrap()).as_dict().cloned().unwrap();
     let pages = catalog
         .get(b"Pages")
@@ -10518,7 +10520,7 @@ fn xfa_structured_data_whitespace_edits_survive_without_stale_relayout() {
         let doc = s.get(id).unwrap();
         assert!(doc.dirty);
         assert!(doc.xfa_warnings.iter().any(|w| w.contains("structured content")), "{:?}", doc.xfa_warnings);
-        let cos = pdfcraft_cos::Document::open(doc.bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(doc.working_bytes()).unwrap();
         let xdp = pdfcraft_xfa::read_packets(&cos).unwrap().unwrap().xdp;
         assert!(xdp.contains("<ACTIVIDADES><nested>Short</nested></ACTIVIDADES>"));
         s.undo(id).unwrap();
@@ -10746,7 +10748,7 @@ fn xfa_rows_in_areas_are_laid_out_read_calculated_and_written_where_adobe_binds_
     assert_eq!(value(&s, "rest"), "29", "{:?}", s.take_js_output(id));
     assert!(s.take_js_output(id).errors.is_empty());
     // Written where Adobe reads it: no element for the area, the rows under the table.
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let d = pdfcraft_xfa::data_of(&cos).unwrap();
     let path = |som: &str| pdfcraft_xfa::som_to_path(som);
     assert_eq!(d.count(&path("form[0].page[0]"), "box"), 0, "an element for the area was written");
@@ -10755,7 +10757,7 @@ fn xfa_rows_in_areas_are_laid_out_read_calculated_and_written_where_adobe_binds_
     assert_eq!(d.text_at(&path("form[0].page[0].rest[0]")), Some("29"));
     // Reopened, the values come back from that data.
     let mut s2 = Session::new().with_clock(|| 1_700_000_000);
-    let id2 = s2.open("again.pdf", None, s.get(id).unwrap().bytes.clone(), None).expect("reopens");
+    let id2 = s2.open("again.pdf", None, s.get(id).unwrap().working_bytes(), None).expect("reopens");
     let v2 = |n: &str| s2.get(id2).unwrap().form.iter().find(|f| f.name == n).unwrap().value.first().cloned().unwrap_or_default();
     assert_eq!((v2("days_2"), v2("rest")), ("2".into(), "29".into()));
 }
@@ -10791,7 +10793,7 @@ fn a_value_a_script_sets_reaches_every_field_bound_to_the_same_data_node() {
     };
     assert_eq!(values(&s, id, "carried"), vec!["9".to_string(), "9".to_string()], "both fields show the node's value");
     assert_eq!(values(&s, id, "echo"), vec!["9".to_string()], "read in the same event the setter ran in");
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let d = pdfcraft_xfa::data_of(&cos).unwrap();
     assert_eq!(d.text_at(&pdfcraft_xfa::som_to_path("form[0].page[0].carried[0]")), Some("9"));
     assert_eq!(d.count(&pdfcraft_xfa::som_to_path("form[0].page[0]"), "carried"), 1, "one data node");
@@ -10805,7 +10807,7 @@ fn a_value_a_script_sets_reaches_every_field_bound_to_the_same_data_node() {
     assert_eq!(values(&s, id, "echo"), vec!["9".to_string()]);
     s.apply(id, Edit::SetFieldValue { name: "allowance".into(), value: FieldValue::Text("31".into()) }).unwrap();
     assert_eq!(values(&s, id, "carried"), vec!["9".to_string()]);
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     assert_eq!(pdfcraft_xfa::data_of(&cos).unwrap().text_at(&pdfcraft_xfa::som_to_path("form[0].page[0].carried[0]")), Some("9"));
     // A check box bound to the node a text field sets: checked by its own on state.
     let checkbox = Arc::new(pdfcraft_xfa::fixtures::shell(&tpl.replace(
@@ -11088,7 +11090,7 @@ fn xfa_scripts_can_remove_rows_twice_and_reset_fields_by_name() {
     // setInstances(1) removes two rows in one script: both go, nothing comes back.
     s.run_javascript(id, "", Some("removeRow")).unwrap();
     assert_eq!(rows(&s), 1, "{:?}", s.get(id).unwrap().form.iter().map(|f| &f.name).collect::<Vec<_>>());
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let data = pdfcraft_xfa::data_of(&cos).unwrap();
     assert_eq!(data.count(&pdfcraft_xfa::som_to_path("form[0].page1[0].table[0]"), "row"), 1);
     // resetData with names clears those fields (the row's amount too) and nothing else.
@@ -11140,7 +11142,7 @@ fn hostile_xfa_open_scripts_are_merged_capped_kept_from_printing_and_noted() {
     let doc = s.get(id).unwrap();
     assert_eq!(doc.form.iter().find(|f| f.name == "total").unwrap().value, vec!["19999".to_string()]);
     // One datasets stream for the scripts' revision, not one per value set.
-    assert!(datasets_streams(&doc.bytes) <= 3, "{} datasets streams", datasets_streams(&doc.bytes));
+    assert!(datasets_streams(&doc.working_bytes()) <= 3, "{} datasets streams", datasets_streams(&doc.working_bytes()));
     // What opening changed is noted with the form's other XFA notes.
     assert!(doc.xfa_warnings.iter().any(|w| w.contains("scripts changed it on opening")), "{:?}", doc.xfa_warnings);
     let out = s.take_js_output(id);
@@ -11489,19 +11491,11 @@ fn runaway_xfa_calculations_at_open_end_quickly_with_a_report() {
     assert!(s.get(id).unwrap().xfa_scripts_off());
 }
 
-/// The page view's raster of `page` at 1 px/pt (the document's own render pool).
+/// The page view's raster of `page` at 1 px/pt (through the session's shared render runtime).
 fn shown(s: &Session, id: DocId, page: usize) -> pdfcraft_render::RenderedPage {
-    let doc = s.get(id).unwrap();
-    doc.renderer.set_queue(vec![pdfcraft_render::RenderRequest { page, scale: 1.0, ..Default::default() }]);
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(p) = doc.renderer.try_recv() {
-            assert!(p.error.is_none(), "{:?}", p.error);
-            return p;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "no render");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let p = s.render_page(id, pdfcraft_render::RenderRequest { page, scale: 1.0, ..Default::default() }).unwrap();
+    assert!(p.error.is_none(), "{:?}", p.error);
+    p
 }
 
 /// #260 (page 7): comments without an appearance stream, here a FreeText box (`/C` background,
@@ -11543,8 +11537,11 @@ fn comments_without_appearances_are_drawn_but_not_saved() {
     };
     check(&s);
     let doc = s.get(id).unwrap();
-    assert!(Arc::ptr_eq(&doc.bytes, &original), "the working file is the file as opened");
-    assert!(!Arc::ptr_eq(&doc.display, &doc.bytes) && Arc::ptr_eq(&doc.export_source().bytes, &doc.display), "page images show it too");
+    assert!(Arc::ptr_eq(&doc.working_bytes(), &original), "the working file is the file as opened");
+    assert!(
+        !Arc::ptr_eq(&doc.display_bytes(), &doc.working_bytes()) && Arc::ptr_eq(&doc.export_source().bytes, &doc.display_bytes()),
+        "page images show it too"
+    );
     // After an edit (a scoped refresh) they are still drawn, and Save writes no appearances.
     s.apply(id, rect_comment(0, [150.0, 270.0, 190.0, 290.0])).unwrap();
     check(&s);
@@ -11987,12 +11984,12 @@ fn group_moves_preserve_rotated_added_content_raster_geometry() {
         let mut r = pdfcraft_render::PageRenderer::new(bytes, Default::default());
         r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() })
     };
-    let before = render(s.get(id).unwrap().bytes.clone());
+    let before = render(s.get(id).unwrap().working_bytes());
     let doc = s.get(id).unwrap();
     let offset = doc.object_move_offset(0, [24.0, 36.0]).unwrap();
     let objects = doc.editable_objects(0).unwrap().iter().map(|o| o.target).collect();
     s.apply(id, Edit::MoveObjects { page: 0, objects, offset }).unwrap();
-    let after = render(s.get(id).unwrap().bytes.clone());
+    let after = render(s.get(id).unwrap().working_bytes());
     assert_eq!((before.width, before.height), (after.width, after.height));
     let mut painted = 0;
     for y in 0..before.height as usize {
@@ -12148,7 +12145,7 @@ fn enhance_camera_page_straightens_the_sheet() {
     let p = &doc.info.pages[0];
     assert!((p.width - 310.0).abs() <= 1.0 && (p.height - 250.0).abs() <= 1.0, "{} × {}", p.width, p.height);
 
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     let shot = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(shot.error.is_none(), "{:?}", shot.error);
     let at = |x: u32, y: u32| {
@@ -12203,7 +12200,7 @@ fn enhance_camera_page_at_a_level_whitens_a_shadowed_sheet() {
         s.enhance_camera_page_at(id, 0, whole, camera_clean::Look::Colour, level).unwrap();
         assert_eq!(s.get(id).unwrap().can_undo(), Some("Enhance camera image"), "one step at level {level}");
         let doc = s.get(id).unwrap();
-        let shot = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone()).render(pdfcraft_render::RenderRequest {
+        let shot = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone()).render(pdfcraft_render::RenderRequest {
             page: 0,
             scale: 1.0,
             ..Default::default()
@@ -12242,7 +12239,7 @@ fn content_edit_keeps_pages_annotations_fields_and_links() {
     let links = format!("{:?}", before.links);
     let form = before.form.clone();
     let marks = before.marks().to_vec();
-    let bytes = before.bytes.clone();
+    let bytes = before.working_bytes();
     let text = AddedText {
         rect: [20.0, 20.0, 200.0, 60.0],
         text: "hello".into(),
@@ -12265,10 +12262,10 @@ fn content_edit_keeps_pages_annotations_fields_and_links() {
     assert_eq!(after.form, form, "no field was touched");
     assert_eq!(after.marks(), marks, "no mark was touched");
     assert!(after.added().iter().any(|a| a.page == 1), "the added text is listed");
-    assert_ne!(after.bytes, bytes, "the working file carries the edit");
-    assert_ne!(after.display, bytes, "the display copy carries the edit too");
+    assert_ne!(after.working_bytes(), bytes, "the working file carries the edit");
+    assert_ne!(after.display_bytes(), bytes, "the display copy carries the edit too");
     // The display bytes still open and render the edited page.
-    let mut renderer = pdfcraft_render::PageRenderer::new(after.display.clone(), after.config.clone());
+    let mut renderer = pdfcraft_render::PageRenderer::new(after.display_bytes(), after.config.clone());
     let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 1, scale: 1.0, ..Default::default() });
     assert!(rendered.error.is_none(), "{:?}", rendered.error);
     // Undo goes through the same narrow refresh without the edit at hand.
@@ -12346,7 +12343,7 @@ fn ocr_words_refresh_only_the_page_content_they_add() {
     assert_eq!((words_on(&s, 0), words_on(&s, 2)), others, "the other pages are untouched");
     s.refresh_fonts(id);
     let d = s.get(id).unwrap();
-    let full = pdfcraft_render::inspect(d.bytes.clone(), None).unwrap();
+    let full = pdfcraft_render::inspect(d.working_bytes(), None).unwrap();
     assert_eq!(format!("{:?}", d.info.fonts), format!("{:?}", full.fonts), "the font list is what a full inspection reads");
     assert_eq!(d.info.file_size, full.file_size);
     s.undo(id).unwrap();
@@ -12385,19 +12382,19 @@ fn fonts_added_by_a_content_edit_show_after_refresh_fonts() {
 fn the_working_file_is_let_go_of_before_the_next_is_written() {
     let (mut s, id) = session_with(2);
     s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
-    let doc = s.doc_mut(id).unwrap();
-    let (working, original) = (Arc::downgrade(&doc.bytes), doc.editor.as_ref().unwrap().cos.bytes().clone());
-    assert!(!Arc::ptr_eq(&doc.bytes, &original), "an edited working file is a buffer of its own");
-    Session::release_working(doc);
-    assert!(Arc::ptr_eq(&doc.bytes, &original) && Arc::ptr_eq(&doc.display, &original));
-    // The old renderer's workers let go of the file when they exit, just after.
+    let (doc, runtime) = s.doc_and_runtime_mut(id).unwrap();
+    let (working, original) = (Arc::downgrade(&doc.working_bytes()), doc.editor.as_ref().unwrap().cos.bytes().clone());
+    assert!(!Arc::ptr_eq(&doc.working_bytes(), &original), "an edited working file is a buffer of its own");
+    Session::release_working(runtime, doc);
+    assert!(Arc::ptr_eq(&doc.working_bytes(), &original) && Arc::ptr_eq(&doc.display_bytes(), &original));
+    // Evicting the old parsed handle releases the working file from any idle workers right away.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while working.upgrade().is_some() {
         assert!(std::time::Instant::now() < deadline, "the working file is still held");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     // The refresh that follows brings everything back.
-    Session::refresh(doc).unwrap();
+    Session::refresh(runtime, doc).unwrap();
     assert_eq!(s.get(id).unwrap().info.pages[1].rotation, 90);
     let _ = shown(&s, id, 1);
 }
@@ -12420,27 +12417,39 @@ fn edits_let_go_of_the_previous_working_file() {
     let watermark =
         || Edit::AddWatermark { pages: vec![0], settings: Watermark { text: "Draft".into(), ..Watermark::default() }, file: None, replace: false };
     s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
-    // A full refresh, a comment refresh, a content refresh, then undo and redo.
+    // A full refresh, a comment refresh (verifying base stays warm and materialized working bytes
+    // are dropped on the next comment edit), a content refresh, then undo and redo.
     type Step<'a> = Box<dyn Fn(&mut Session) + 'a>;
-    let steps: [(&str, Step<'_>); 5] = [
+    let steps: [(&str, Step<'_>); 4] = [
         ("rotate", Box::new(|s: &mut Session| s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap())),
-        ("comment", Box::new(move |s: &mut Session| s.apply(id, comment()).unwrap())),
         ("watermark", Box::new(move |s: &mut Session| s.apply(id, watermark()).unwrap())),
         ("undo", Box::new(|s: &mut Session| drop(s.undo(id).unwrap()))),
         ("redo", Box::new(|s: &mut Session| drop(s.redo(id).unwrap()))),
     ];
-    for (name, step) in steps {
+    let run_dropping_step = |s: &mut Session, name: &str, step: &dyn Fn(&mut Session)| {
         let (bytes, display) = {
             let doc = s.get(id).unwrap();
-            (Arc::downgrade(&doc.bytes), Arc::downgrade(&doc.display))
+            (Arc::downgrade(&doc.working_bytes()), Arc::downgrade(&doc.display_bytes()))
         };
-        step(&mut s);
+        step(s);
         // The old renderer's workers let go of the file when they exit, just after.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while bytes.upgrade().is_some() || display.upgrade().is_some() {
             assert!(std::time::Instant::now() < deadline, "{name}: the previous working file is still held");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    };
+    run_dropping_step(&mut s, steps[0].0, &*steps[0].1);
+    // Comment edit 1 keeps base_parsed warm; comment edit 2 drops comment 1's materialized buffers.
+    let base_before_comment = s.get(id).unwrap().base_parsed().id();
+    s.apply(id, comment()).unwrap();
+    assert_eq!(s.get(id).unwrap().base_parsed().id(), base_before_comment);
+    run_dropping_step(&mut s, "comment", &|s| {
+        s.apply(id, Edit::MoveAnnotation { page: 0, index: 0, dx: 5.0, dy: 0.0 }).unwrap();
+    });
+    assert_eq!(s.get(id).unwrap().base_parsed().id(), base_before_comment);
+    for (name, step) in &steps[1..] {
+        run_dropping_step(&mut s, name, &**step);
     }
     // What is shown is still the current state.
     let doc = s.get(id).unwrap();
@@ -12731,7 +12740,7 @@ fn a_signed_document_rebuilt_from_object_headers_refuses_edits() {
     s.mark_signed(id, signed, None).unwrap();
     // A broken startxref: the file opens only by rebuilding from object headers, and any save
     // of it is a full rewrite.
-    let mut bytes = s.get(id).unwrap().bytes.as_ref().clone();
+    let mut bytes = s.get(id).unwrap().working_bytes().as_ref().clone();
     let sx = bytes.windows(10).rposition(|w| w == b"startxref\n").unwrap() + 10;
     let end = sx + bytes[sx..].iter().position(|b| !b.is_ascii_digit()).unwrap();
     bytes.splice(sx..end, b"1".iter().copied());
@@ -13374,7 +13383,7 @@ fn certified_xfa_forms_open_unaltered() {
         let mut s = Session::new().with_clock(|| 1_800_000_000);
         let id = s.open("imm.pdf", None, certified.clone(), None).expect("opens");
         let doc = s.get(id).unwrap();
-        assert!(doc.bytes.len() > certified.len() && !doc.dirty, "{what}: opening wrote a working revision, not an edit");
+        assert!(doc.working_bytes().len() > certified.len() && !doc.dirty, "{what}: opening wrote a working revision, not an edit");
         let verdict = |s: &Session| {
             let sig = s.get(id).unwrap().signatures[0].clone();
             (sig.status, sig.modification)
@@ -13419,7 +13428,7 @@ fn converting_colours_recolours_pictures() {
     let id = s.open("p.pdf", None, pic, None).unwrap();
     // The picture's colour space and filter, read from the document's current bytes.
     let picture = |s: &Session| -> (String, String) {
-        let doc = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let doc = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         doc.scan_objects()
             .find_map(|(_, o)| match &*o {
                 pdfcraft_cos::Object::Stream(st) if st.dict.name(b"Subtype") == Some(b"Image") => Some((
@@ -13543,7 +13552,7 @@ fn undo_and_redo_roll_back_on_a_refresh_panic_or_error() {
     s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
     let (bytes_90, gen_90) = {
         let d = s.get(id).unwrap();
-        (d.bytes.clone(), d.generation)
+        (d.working_bytes(), d.generation)
     };
 
     // 1. A panic during undo's refresh catches the unwind and rolls back cos, undo/redo, info, and working bytes.
@@ -13554,7 +13563,7 @@ fn undo_and_redo_roll_back_on_a_refresh_panic_or_error() {
         let d = s.get(id).unwrap();
         let ed = d.editor.as_ref().unwrap();
         assert_eq!(d.info.pages[0].rotation, 90);
-        assert_eq!(d.bytes, bytes_90);
+        assert_eq!(d.working_bytes(), bytes_90);
         assert_eq!(d.generation, gen_90);
         assert!(d.dirty);
         assert!(ed.cos.is_modified());
@@ -13575,7 +13584,7 @@ fn undo_and_redo_roll_back_on_a_refresh_panic_or_error() {
         let d = s.get(id).unwrap();
         assert_eq!(d.info.pages[0].rotation, 0);
         assert!(!d.dirty);
-        (d.bytes.clone(), d.generation)
+        (d.working_bytes(), d.generation)
     };
 
     // 3. A panic during redo's refresh catches the unwind and rolls back to the undone state.
@@ -13586,7 +13595,7 @@ fn undo_and_redo_roll_back_on_a_refresh_panic_or_error() {
         let d = s.get(id).unwrap();
         let ed = d.editor.as_ref().unwrap();
         assert_eq!(d.info.pages[0].rotation, 0);
-        assert_eq!(d.bytes, bytes_0);
+        assert_eq!(d.working_bytes(), bytes_0);
         assert_eq!(d.generation, gen_0);
         assert!(!d.dirty);
         assert!(!ed.cos.is_modified());
@@ -13711,14 +13720,14 @@ fn fields_left_to_the_viewer_are_displayed_from_their_values() {
     };
     let red = |s: &Session, id: DocId| {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.display.clone(), doc.config.clone());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.display_bytes(), doc.config.clone());
         let page = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         page.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] < 80 && p[2] < 80).count()
     };
     // Dark pixels inside a field's box (user-space rectangle, page drawn at scale 1).
     let ink = |s: &Session, id: DocId, y0: u32, y1: u32| {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.display.clone(), doc.config.clone());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.display_bytes(), doc.config.clone());
         let page = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         let (px, _) = page.rgba.as_chunks::<4>();
         (200 - y1..200 - y0)
@@ -14873,7 +14882,7 @@ fn added_image_move_and_transform_on_rotated_and_user_unit_pages() {
             );
         }
 
-        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         let added = pdfcraft_edit::list_added(&cos);
         assert_eq!(added.len(), 1);
         let stream_obj = match &*cos.get(added[0].obj) {
@@ -14976,7 +14985,7 @@ fn mirroring_transform_on_added_image_flips_and_non_finite_is_refused() {
     let flipped_img = s.get(id).unwrap().page_images(0)[0].clone();
     assert!(flipped_img.matrix[0] < 0.0, "horizontal mirror flips matrix x-axis, got matrix: {:?}", flipped_img.matrix);
 
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let added = pdfcraft_edit::list_added(&cos);
     assert_eq!(added.len(), 1);
     let AddedContent::Image(ai) = &added[0].content else { panic!("expected added image") };
@@ -14986,7 +14995,7 @@ fn mirroring_transform_on_added_image_flips_and_non_finite_is_refused() {
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform([-1.0, 0.0, 0.0, 1.0, 80.0, 0.0]) }).unwrap();
     let unflipped_img = s.get(id).unwrap().page_images(0)[0].clone();
     assert!(unflipped_img.matrix[0] > 0.0, "double horizontal mirror restores positive x-axis");
-    let cos2 = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos2 = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let AddedContent::Image(ai2) = &pdfcraft_edit::list_added(&cos2)[0].content else { panic!("expected added image") };
     assert!(!ai2.flip_h, "PCAdded record must have flip_h = false");
 
@@ -14994,7 +15003,7 @@ fn mirroring_transform_on_added_image_flips_and_non_finite_is_refused() {
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform([1.0, 0.0, 0.0, -1.0, 0.0, 40.0]) }).unwrap();
     let v_flipped_img = s.get(id).unwrap().page_images(0)[0].clone();
     assert!(v_flipped_img.matrix[3] < 0.0, "vertical mirror flips matrix y-axis, got matrix: {:?}", v_flipped_img.matrix);
-    let cos3 = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos3 = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let AddedContent::Image(ai3) = &pdfcraft_edit::list_added(&cos3)[0].content else { panic!("expected added image") };
     assert!(ai3.flip_v, "PCAdded record must have flip_v = true");
 
@@ -15025,7 +15034,7 @@ fn transform_on_added_image_folds_quarter_turns_and_promotes_non_axis_aligned() 
     let rot_90_cw = pdfcraft_edit::turn_about_centre([100.0, 100.0, 200.0, 150.0], 1, false, false);
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform(rot_90_cw) }).unwrap();
 
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let added = pdfcraft_edit::list_added(&cos);
     assert_eq!(added.len(), 1, "stays as PCAdded image");
     let AddedContent::Image(ai) = &added[0].content else { panic!("expected added image") };
@@ -15040,7 +15049,7 @@ fn transform_on_added_image_folds_quarter_turns_and_promotes_non_axis_aligned() 
     let rot_90_ccw = pdfcraft_edit::turn_about_centre(ai.rect, 3, false, false);
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform(rot_90_ccw) }).unwrap();
 
-    let cos2 = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos2 = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     let AddedContent::Image(ai2) = &pdfcraft_edit::list_added(&cos2)[0].content else { panic!("expected added image") };
     assert_eq!(ai2.rotation, 0, "quarter turn counter-clockwise restores ai.rotation = 0");
     assert!((ai2.rect[0] - 100.0).abs() < 1e-4);
@@ -15052,14 +15061,14 @@ fn transform_on_added_image_folds_quarter_turns_and_promotes_non_axis_aligned() 
     let initial_matrix = s.get(id).unwrap().page_images(0)[0].matrix;
     let rot_45 = pdfcraft_edit::turn_by_degrees([100.0, 100.0, 200.0, 150.0], 45.0).unwrap();
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform(rot_45) }).unwrap();
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     assert!(pdfcraft_edit::list_added(&cos).is_empty(), "arbitrary transform promotes the image");
     assert_eq!(s.get(id).unwrap().page_images(0).len(), 1);
     let expected = pdfcraft_content::Matrix(initial_matrix).then(&pdfcraft_content::Matrix(rot_45)).0;
     let actual = s.get(id).unwrap().page_images(0)[0].matrix;
     assert!(actual.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "{actual:?} != {expected:?}");
     s.undo(id).unwrap();
-    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+    let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
     assert_eq!(pdfcraft_edit::list_added(&cos).len(), 1, "undo restores added-image editability");
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform([1.0, 0.5, 0.0, 1.0, 0.0, 0.0]) }).unwrap();
     assert_eq!(s.get(id).unwrap().page_images(0).len(), 1);
@@ -15086,7 +15095,7 @@ fn test_added_image_transform_reflections_with_rotation() {
 
     let colour_at = |s: &Session, id: DocId, x: u32, y_from_top: u32| -> [u8; 3] {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), Default::default());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), Default::default());
         let out = r.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         let i = ((y_from_top * out.width + x) * 4) as usize;
         [out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]]
@@ -15123,7 +15132,7 @@ fn test_added_image_transform_reflections_with_rotation() {
         check_quadrants(&s, id, is_blue, is_red, is_yellow, is_green, "90° CW");
 
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Flip { horizontal: true } }).unwrap();
-        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         let AddedContent::Image(ai) = &pdfcraft_edit::list_added(&cos)[0].content else { panic!() };
         assert_eq!(ai.rotation, 3);
         assert!(!ai.flip_h, "at 90° rotation, horizontal flip toggles flip_v, not flip_h");
@@ -15140,7 +15149,7 @@ fn test_added_image_transform_reflections_with_rotation() {
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Rotate(1) }).unwrap();
 
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Flip { horizontal: false } }).unwrap();
-        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         let AddedContent::Image(ai) = &pdfcraft_edit::list_added(&cos)[0].content else { panic!() };
         assert_eq!(ai.rotation, 3);
         assert!(ai.flip_h, "at 90° rotation, vertical flip toggles flip_h");
@@ -15161,7 +15170,7 @@ fn test_added_image_transform_reflections_with_rotation() {
         check_quadrants(&s, id, is_green, is_yellow, is_red, is_blue, "270° CW");
 
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Flip { horizontal: true } }).unwrap();
-        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         let AddedContent::Image(ai) = &pdfcraft_edit::list_added(&cos)[0].content else { panic!() };
         assert_eq!(ai.rotation, 1);
         assert!(!ai.flip_h, "at 270° rotation, horizontal flip toggles flip_v, not flip_h");
@@ -15178,7 +15187,7 @@ fn test_added_image_transform_reflections_with_rotation() {
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Rotate(3) }).unwrap();
 
         s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Flip { horizontal: false } }).unwrap();
-        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().bytes.clone()).unwrap();
+        let cos = pdfcraft_cos::Document::open(s.get(id).unwrap().working_bytes()).unwrap();
         let AddedContent::Image(ai) = &pdfcraft_edit::list_added(&cos)[0].content else { panic!() };
         assert_eq!(ai.rotation, 1);
         assert!(ai.flip_h, "at 270° rotation, vertical flip toggles flip_h");
@@ -15223,7 +15232,7 @@ fn buttons_and_combs_left_to_the_viewer_are_displayed() {
     let blue = |p: &[u8; 4]| p[2] > 200 && p[0] < 180 && p[1] < 180 && p[0] + 40 < p[2];
     let mut s = Session::new();
     let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
-    let shown = render(s.get(id).unwrap().display.clone());
+    let shown = render(s.get(id).unwrap().display_bytes());
     assert!(count(&shown, (24, 154, 56, 186), &red) > 60, "the check box's red cross");
     assert!(count(&shown, (104, 154, 216, 186), &grey) > 1000, "the push button's grey face");
     // The comb's three inner lines at x = 70, 120 and 170, between its cells.
@@ -15401,7 +15410,7 @@ fn need_appearances_buttons_are_displayed_from_their_captions() {
     let corner = |x: u32, y: u32| (x + 5, y + 5, x + 9, y + 9);
     let mut s = Session::new();
     let id = s.open("form.pdf", None, Arc::new(pdf(true)), None).unwrap();
-    let shown = render(s.get(id).unwrap().display.clone());
+    let shown = render(s.get(id).unwrap().display_bytes());
     let raster = pdfcraft_print::Raster { dpi: 72.0, grayscale: false, black_only: false, colour: None };
     let pictures = crate::print_raster::rasterize(s.get(id).unwrap(), &[0], &raster, pdfcraft_print::Content::Document).unwrap();
     let printed = render(Arc::new(pictures));
@@ -15419,7 +15428,7 @@ fn need_appearances_buttons_are_displayed_from_their_captions() {
 
     // Without /NeedAppearances the file's filled squares are shown.
     let id = s.open("plain.pdf", None, Arc::new(pdf(false)), None).unwrap();
-    let shown = render(s.get(id).unwrap().display.clone());
+    let shown = render(s.get(id).unwrap().display_bytes());
     for x in [20, 100, 180] {
         assert!(ink(&shown, inside(x, 100)) > 700, "the file's square at {x}");
     }
@@ -15485,7 +15494,7 @@ fn repeated_backdrop_artwork_survives_background_undo_redo_and_both_save_modes()
     let id = s.open("shared-backdrop.pdf", None, Arc::new(bytes), None).unwrap();
     let black = |s: &Session, id| {
         let doc = s.get(id).unwrap();
-        let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
         let out = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!((out.width, out.height), (100, 100));
@@ -16009,7 +16018,7 @@ fn a_lined_custom_stamp_keeps_its_layout_on_turned_pages() {
         };
         session.apply(id, edit).unwrap();
         let doc = session.get(id).unwrap();
-        let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+        let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
         let rendered = renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() });
         assert!(rendered.error.is_none(), "{:?}", rendered.error);
         let pixel = |x: f64, y: f64| {
@@ -16109,9 +16118,9 @@ fn image_transform_engine_refuses_singular_matrices_without_mutation() {
     let bytes = s.create_from_images(&[("pixel.png".into(), png)]).unwrap();
     let id = s.open("image.pdf", None, bytes, None).unwrap();
     for matrix in [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0 + 1e-12, 0.0, 0.0], [1e308, 0.0, 0.0, 1e308, 0.0, 0.0]] {
-        let before = s.get(id).unwrap().bytes.clone();
+        let before = s.get(id).unwrap().working_bytes();
         assert!(s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Transform(matrix) }).is_err());
-        assert_eq!(s.get(id).unwrap().bytes, before);
+        assert_eq!(s.get(id).unwrap().working_bytes(), before);
     }
 }
 
@@ -16206,11 +16215,11 @@ fn restricted_pdf_mark_sources_are_refused() {
         // Copying pages needs copying (bit 5) and assembly (bit 11); at this revision (6, AES-256)
         // the check reads no other bit, so each is withheld on its own.
         for withheld in [0b1_0000, 0b100_0000_0000] {
-            let before = s.get(id).unwrap().bytes.clone();
+            let before = s.get(id).unwrap().working_bytes();
             let err = s.apply(id, mark(kind, protected("", "owner", -1 ^ withheld))).unwrap_err();
             assert_eq!(err, EditError::Source("src.pdf: its security settings don't allow copying pages".into()), "{kind}");
             let doc = s.get(id).unwrap();
-            assert_eq!(doc.bytes, before, "{kind}: the document's bytes are unchanged");
+            assert_eq!(doc.working_bytes(), before, "{kind}: the document's bytes are unchanged");
             assert!(!doc.dirty, "{kind}: the document is not dirty");
             assert!(doc.info.outline.is_empty() && doc.can_undo().is_none(), "{kind}: nothing changed");
         }
@@ -16764,7 +16773,7 @@ fn invalidated_prompt_retains_the_documents_worker_until_completion() {
     let InteractiveEvent::Prompt(_, reply) = pending.receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap() else {
         panic!("expected prompt")
     };
-    let same_file = s.get(id).unwrap().bytes.clone();
+    let same_file = s.get(id).unwrap().working_bytes();
     assert!(matches!(s.reload(id, same_file), Err(OpenError::Invalid(reason)) if reason.contains("a script is still running")));
     for _ in 0..3 {
         s.invalidate_javascript(id);
@@ -18019,7 +18028,7 @@ fn optimize_refuses_a_copy_that_does_not_reopen() {
     let mut s = Session::new();
     let id = s.open("r4-aesv3.pdf", None, Arc::new(r4_aesv3_encrypted(20_000)), None).unwrap();
     assert_eq!(s.get(id).unwrap().info.pages.len(), 1, "the original opens");
-    let before = s.get(id).unwrap().bytes.len();
+    let before = s.get(id).unwrap().working_bytes().len();
     let (candidate, _, check) = s.optimized_candidate(id, &optimize::Settings::default(), &[]).unwrap();
     assert!(candidate.len() < before, "the copy is smaller, so Reduce would write it: {} >= {before}", candidate.len());
     assert!(matches!(check.check(&candidate, CopyOf::Optimize), Err(EditError::UnusableCopy(CopyOf::Optimize, _))));
@@ -18039,7 +18048,7 @@ fn optimize_refuses_a_copy_that_does_not_reopen() {
     // still refuses it.
     let small = s.open("r4-aesv3-small.pdf", None, Arc::new(r4_aesv3_encrypted(0)), None).unwrap();
     let (bytes, ..) = s.reduced_bytes(small).unwrap();
-    assert!(bytes.len() >= s.get(small).unwrap().bytes.len(), "{} bytes", bytes.len());
+    assert!(bytes.len() >= s.get(small).unwrap().working_bytes().len(), "{} bytes", bytes.len());
     assert!(matches!(s.optimized_bytes(small, &optimize::Settings::default(), &[]), Err(EditError::UnusableCopy(CopyOf::Optimize, _))));
     // Printing it to a PDF is a new, unencrypted file, which reopens.
     let settings = print::Settings { pages: vec![0], ..Default::default() };
@@ -18059,14 +18068,14 @@ fn an_optimized_copy_that_reopens_passes_its_check() {
         .build();
     let mut s = Session::new();
     let id = s.open("padded.pdf", None, Arc::new(padded), None).unwrap();
-    let before = s.get(id).unwrap().bytes.len();
+    let before = s.get(id).unwrap().working_bytes().len();
     let (reduced, ..) = s.reduced_bytes(id).unwrap();
     assert!(reduced.len() < before, "Reduce File Size kept a smaller copy, which passed its check");
     let (optimized, _, check) = s.optimized_candidate(id, &optimize::Settings::default(), &[]).unwrap();
     check.check(&optimized, CopyOf::Optimize).unwrap();
     assert_eq!(s.optimized_bytes(id, &optimize::Settings::default(), &[]).unwrap().0.len(), optimized.len());
     let (other, other_id) = session_with(3);
-    let three = other.get(other_id).unwrap().bytes.clone();
+    let three = other.get(other_id).unwrap().working_bytes();
     let e = check.check(&three, CopyOf::Optimize).unwrap_err().to_string();
     assert!(e.contains("3 pages") && e.contains("has 2"), "{e}");
 }
@@ -18142,4 +18151,107 @@ fn planning_untagged_artifacts_on_a_read_only_document_is_refused() {
     let planned = s.get(id).unwrap().untagged_artifacts(&[]);
     assert!(matches!(planned, Err(EditError::NotPermitted(_))), "{planned:?}");
     assert_eq!(planned.err(), s.apply(id, Edit::MarkUntaggedArtifact { pages: Vec::new() }).err(), "the plan is refused as the edit is");
+}
+
+#[test]
+fn comment_edit_and_undo_keep_base_parsed_warm_and_track_impacts() {
+    let (mut s, id) = session_with(3);
+    let base_id = s.get(id).unwrap().base_parsed().id();
+    assert!(s.get(id).unwrap().uses_layered_comments());
+    let gen0 = s.get(id).unwrap().edit_generation();
+
+    // Visual comment edit on page 1: base stays warm, no eager full-PDF serialization.
+    s.apply(id, rect_comment(1, [20.0, 20.0, 80.0, 80.0])).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), base_id);
+    assert!(doc.materialized_bytes.get().is_none(), "comment edit must not serialize working bytes eagerly");
+    assert!(doc.materialized_display.get().is_none(), "comment edit must not serialize display bytes eagerly");
+    assert_eq!(doc.last_edit_impact(), &crate::EditImpact::comment_visual(vec![1], false));
+    assert_eq!(doc.impacts_since(gen0), Some(crate::EditImpact::comment_visual(vec![1], false)));
+    assert_eq!(doc.impacts_since(doc.edit_generation()), Some(crate::EditImpact::none()));
+
+    // Non-visual reply on page 1: comment_visual_changed is false, still zero eager serialization.
+    let gen1 = doc.edit_generation();
+    let idx = doc.info.annotations[0].index;
+    s.apply(id, Edit::ReplyToAnnotation { page: 1, index: idx, text: "Looks good".into(), author: "Bob".into() }).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), base_id);
+    assert!(doc.materialized_bytes.get().is_none());
+    assert_eq!(doc.last_edit_impact(), &crate::EditImpact::comment_non_visual(vec![1]));
+    assert_eq!(doc.impacts_since(gen1), Some(crate::EditImpact::comment_non_visual(vec![1])));
+
+    // Delete records deleted_annotation; undo clears deleted_annotation and still avoids eager copy.
+    let gen2 = doc.edit_generation();
+    s.apply(id, Edit::DeleteAnnotation { page: 1, index: idx }).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), base_id);
+    assert!(doc.materialized_bytes.get().is_none());
+    assert_eq!(doc.last_edit_impact().deleted_annotation, Some((1, idx)));
+    assert_eq!(doc.impacts_since(gen2).and_then(|i| i.deleted_annotation), Some((1, idx)));
+
+    s.undo(id).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), base_id);
+    assert!(doc.materialized_bytes.get().is_none());
+    assert_eq!(doc.last_edit_impact().deleted_annotation, None);
+    assert_eq!(doc.info.annotations.len(), 2);
+
+    s.redo(id).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.base_parsed().id(), base_id);
+    assert!(doc.materialized_bytes.get().is_none());
+    assert!(doc.info.annotations.is_empty());
+
+    // Overflowing the 32-entry impact ring buffer returns None for stale generations.
+    for k in 0..34 {
+        s.apply(id, Edit::SetInfo { key: "Subject".into(), value: format!("v{k}") }).unwrap();
+    }
+    assert_eq!(s.get(id).unwrap().impacts_since(gen0), None);
+}
+
+#[test]
+fn async_save_job_commits_incrementally_and_handles_concurrent_edits() {
+    let (mut s, id) = session_with(2);
+    let base_id = s.get(id).unwrap().base_parsed().id();
+    s.apply(id, rect_comment(0, [10.0, 10.0, 50.0, 50.0])).unwrap();
+
+    // Incremental async save keeps base_parsed hot and skips view refresh.
+    let job = s.prepare_save_job(id, false).unwrap();
+    let prepared = Session::execute_save_job(job).unwrap();
+    assert!(prepared.preserves_objects);
+    let saved_bytes = prepared.bytes.clone();
+    let needs_refresh = s.commit_saved(id, prepared, Some("reviewed.pdf".into())).unwrap();
+    assert!(!needs_refresh, "incremental unsigned save needs no full refresh");
+    let doc = s.get(id).unwrap();
+    assert!(!doc.dirty);
+    assert_eq!(doc.name, "reviewed.pdf");
+    assert_eq!(doc.base_parsed().id(), base_id, "incremental save keeps base_parsed hot");
+    assert_eq!(doc.working_bytes(), saved_bytes);
+
+    // Concurrent edit during save: commit preserves the newer edit and keeps doc dirty.
+    s.apply(id, rect_comment(1, [20.0, 20.0, 60.0, 60.0])).unwrap();
+    let in_flight = s.prepare_save_job(id, false).unwrap();
+    let prepared = Session::execute_save_job(in_flight).unwrap();
+    s.apply(id, rect_comment(1, [70.0, 70.0, 100.0, 100.0])).unwrap();
+    let needs_refresh = s.commit_saved(id, prepared, None).unwrap();
+    assert!(!needs_refresh);
+    let doc = s.get(id).unwrap();
+    assert!(doc.dirty, "newer concurrent edit remains unsaved");
+    assert_eq!(doc.info.annotations.len(), 3, "concurrent edit was not discarded");
+}
+
+#[test]
+fn recovery_job_serializes_detached_and_strips_password_values() {
+    let fixture = String::from_utf8(form_fixture()).unwrap().replace("/T (name)", "/T (name) /Ff 8192");
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("pw.pdf", None, Arc::new(fixture.into_bytes()), None).unwrap();
+    assert!(s.prepare_recovery_job(id).is_none(), "clean doc needs no recovery job");
+    s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("secret42".into()) }).unwrap();
+    s.apply(id, rect_comment(0, [10.0, 10.0, 40.0, 40.0])).unwrap();
+    let job = s.prepare_recovery_job(id).expect("dirty doc produces a recovery job");
+    assert!(s.get(id).unwrap().materialized_bytes.get().is_none(), "prepare_recovery_job must not serialize on UI thread");
+    let snap = Session::execute_recovery_job(job).expect("recovery job serializes cleanly");
+    assert!(!appears_in_pdf(&snap.bytes, "secret42"), "password value stripped from recovery snapshot");
+    let reopened = pdfcraft_cos::Document::open(snap.bytes).unwrap();
+    assert_eq!(pdfcraft_annot::summaries(&reopened).len(), 1, "comment edit is included in recovery snapshot");
 }

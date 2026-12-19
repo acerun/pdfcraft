@@ -142,6 +142,134 @@ pub fn is_group_subordinate(d: &Dict) -> bool {
     d.name(b"RT") == Some(b"Group") && d.reference(b"IRT").is_some()
 }
 
+/// Record each indirect annotation's first `(page, index)` slot so `/IRT` links resolve by ref.
+fn record_slots(doc: &Document, page: usize, list: &[Object], slots: &mut std::collections::HashMap<ObjRef, (usize, usize)>) {
+    for (index, entry) in list.iter().enumerate() {
+        if let Some(r) = entry.as_ref() {
+            slots.entry(final_ref(doc, r)).or_insert((page, index));
+        }
+    }
+}
+
+/// Parse one `/Annots` entry at `(page, index)` into a [`Summary`], returning `None` for
+/// non-comment subtypes or unreadable entries.
+fn parse_summary(
+    doc: &Document,
+    page: usize,
+    index: usize,
+    entry: &Object,
+    slots: &std::collections::HashMap<ObjRef, (usize, usize)>,
+) -> Option<Summary> {
+    let obj = entry.as_ref().map_or_else(|| doc.resolve(entry), |r| doc.get(final_ref(doc, r)));
+    let d = obj.as_dict()?;
+    let subtype = d.name(b"Subtype").map(|s| String::from_utf8_lossy(s).into_owned())?;
+    if !is_comment_subtype(&subtype) {
+        return None;
+    }
+    let nums = |k: &[u8]| -> Vec<f32> {
+        d.get(k)
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_array().map(|a| a.iter().map(|x| doc.resolve(x).as_f64().unwrap_or(0.0) as f32).collect()))
+            .unwrap_or_default()
+    };
+    let r = nums(b"Rect");
+    let rect = if r.len() == 4 { [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])] } else { [0.0; 4] };
+    let c = nums(b"C");
+    let rgb = (c.len() == 3).then(|| [c[0], c[1], c[2]]);
+    // Other comments report the stroke colour as it is drawn (grey, CMYK, a null entry
+    // read as 0), like `props`; three numbers, some given by reference, are still read.
+    let mut color = if subtype == "FreeText" { rgb } else { summary_color(doc, d).or(rgb) };
+    if subtype == "FreeText"
+        && let Some(da) = text_value(doc, d, b"DA")
+    {
+        let t: Vec<&str> = da.split_whitespace().collect();
+        if let Some(i) = t.iter().position(|x| *x == "rg")
+            && i >= 3
+        {
+            let f = |k: usize| t[k].parse::<f32>().unwrap_or(0.0);
+            color = Some([f(i - 3), f(i - 2), f(i - 1)]);
+        }
+    }
+    // Only usable quads, by the rule redaction apply reads them with, so a mark's outline
+    // is the area apply removes (and with none, the `/Rect` both fall back to).
+    let quads: Vec<[f32; 8]> = d
+        .get(b"QuadPoints")
+        .map(|o| doc.resolve(o))
+        .map(|a| {
+            let entries = a.as_array().into_iter().flatten().map(|x| doc.resolve(x).as_f64());
+            pdfcraft_geom::quad_points::usable_quads(entries).into_iter().map(|q| q.map(|v| v as f32)).collect()
+        })
+        .unwrap_or_default();
+    // Keep in step with `pdfcraft_render::inspect`: a callout gives its points only with a
+    // readable text box, without which they can't be changed either.
+    let callout = (subtype == "FreeText").then(|| callout_line(doc, d).zip(callout_text_box(doc, d))).flatten();
+    let points = match subtype.as_str() {
+        "Line" => Some(nums(b"L")).filter(|l| l.len() == 4).map(|l| l.as_chunks::<2>().0.to_vec()).unwrap_or_default(),
+        "PolyLine" | "Polygon" => nums(b"Vertices").as_chunks::<2>().0.to_vec(),
+        "FreeText" => callout
+            .as_ref()
+            .and_then(|(line, _)| line.split_last())
+            .map(|(_, lead)| lead.iter().map(|p| [p[0] as f32, p[1] as f32]).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let text_box = callout.map(|(_, t)| t.map(|v| v as f32));
+    let irt = d.get(b"IRT").map(|o| o.as_ref().map_or_else(|| doc.resolve(o), |r| doc.get(final_ref(doc, r))));
+    let in_reply_to = irt.and_then(|o| o.as_dict().cloned()).and_then(|p| text_value(doc, &p, b"NM"));
+    let parent = d.get(b"IRT").and_then(Object::as_ref).and_then(|r| slots.get(&final_ref(doc, r)).copied());
+    // A group is one page's, as Acrobat reads it: a subordinate whose primary is on
+    // another page is a comment of its own (keep in step with
+    // `pdfcraft_render::link_replies`).
+    let grouped = d.name(b"RT") == Some(b"Group");
+    let cross_page = grouped && parent.is_some_and(|(p, _)| p != page);
+    let (parent, in_reply_to) = if cross_page { (None, None) } else { (parent, in_reply_to) };
+    Some(Summary {
+        page,
+        index,
+        subtype,
+        author: text_value(doc, d, b"T"),
+        // Acrobat ends lines with CR, which the interface would draw as nothing (keep in
+        // step with `pdfcraft_render::inspect`).
+        contents: text_value(doc, d, b"Contents").map(|s| s.replace("\r\n", "\n").replace('\r', "\n")),
+        modified: text_value(doc, d, b"M"),
+        name: text_value(doc, d, b"NM"),
+        in_reply_to,
+        parent,
+        grouped,
+        rect,
+        color,
+        // A reply that gives only `/StateModel` has the model's default state (ISO 32000-2
+        // Table 175), as `last_state_reply` and the inspector read it.
+        state: text_value(doc, d, b"State").or_else(|| match text_value(doc, d, b"StateModel").as_deref() {
+            Some("Marked") => Some("Unmarked".into()),
+            Some("Review") => Some("None".into()),
+            _ => None,
+        }),
+        quads,
+        locked: annotation_flags(doc, d) & FLAG_LOCKED != 0,
+        intent: d.get(b"IT").and_then(|o| doc.resolve(o).as_name().map(|n| String::from_utf8_lossy(n).into_owned())),
+        fill_sign: is_fill_sign(doc, d),
+        no_rotate: drawn_upright(doc, d),
+        points,
+        text_box,
+        popup: popup_info(doc, entry.as_ref().map(|r| final_ref(doc, r)), d),
+    })
+}
+
+fn collect_page_summaries(
+    doc: &Document,
+    page: usize,
+    list: &[Object],
+    slots: &std::collections::HashMap<ObjRef, (usize, usize)>,
+    out: &mut Vec<Summary>,
+) {
+    for (index, entry) in list.iter().enumerate() {
+        if let Some(summary) = parse_summary(doc, page, index, entry, slots) {
+            out.push(summary);
+        }
+    }
+}
+
 /// Every comment (see [`is_comment_subtype`]), ordered by page and then top edge.
 pub fn summaries(doc: &Document) -> Vec<Summary> {
     let mut out = Vec::new();
@@ -150,110 +278,26 @@ pub fn summaries(doc: &Document) -> Vec<Summary> {
     // Where each annotation is first listed, so a reply's `/IRT` finds its parent by reference.
     let mut slots: std::collections::HashMap<ObjRef, (usize, usize)> = std::collections::HashMap::new();
     for (page, list) in lists.iter().enumerate() {
-        for (index, entry) in list.iter().enumerate() {
-            if let Some(r) = entry.as_ref() {
-                slots.entry(final_ref(doc, r)).or_insert((page, index));
-            }
-        }
+        record_slots(doc, page, list, &mut slots);
     }
     for (page, list) in lists.iter().enumerate() {
-        for (index, entry) in list.iter().enumerate() {
-            let obj = entry.as_ref().map_or_else(|| doc.resolve(entry), |r| doc.get(final_ref(doc, r)));
-            let Some(d) = obj.as_dict() else { continue };
-            let Some(subtype) = d.name(b"Subtype").map(|s| String::from_utf8_lossy(s).into_owned()) else { continue };
-            if !is_comment_subtype(&subtype) {
-                continue;
-            }
-            let nums = |k: &[u8]| -> Vec<f32> {
-                d.get(k)
-                    .map(|o| doc.resolve(o))
-                    .and_then(|o| o.as_array().map(|a| a.iter().map(|x| doc.resolve(x).as_f64().unwrap_or(0.0) as f32).collect()))
-                    .unwrap_or_default()
-            };
-            let r = nums(b"Rect");
-            let rect = if r.len() == 4 { [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])] } else { [0.0; 4] };
-            let c = nums(b"C");
-            let rgb = (c.len() == 3).then(|| [c[0], c[1], c[2]]);
-            // Other comments report the stroke colour as it is drawn (grey, CMYK, a null entry
-            // read as 0), like `props`; three numbers, some given by reference, are still read.
-            let mut color = if subtype == "FreeText" { rgb } else { summary_color(doc, d).or(rgb) };
-            if subtype == "FreeText"
-                && let Some(da) = text_value(doc, d, b"DA")
-            {
-                let t: Vec<&str> = da.split_whitespace().collect();
-                if let Some(i) = t.iter().position(|x| *x == "rg")
-                    && i >= 3
-                {
-                    let f = |k: usize| t[k].parse::<f32>().unwrap_or(0.0);
-                    color = Some([f(i - 3), f(i - 2), f(i - 1)]);
-                }
-            }
-            // Only usable quads, by the rule redaction apply reads them with, so a mark's outline
-            // is the area apply removes (and with none, the `/Rect` both fall back to).
-            let quads: Vec<[f32; 8]> = d
-                .get(b"QuadPoints")
-                .map(|o| doc.resolve(o))
-                .map(|a| {
-                    let entries = a.as_array().into_iter().flatten().map(|x| doc.resolve(x).as_f64());
-                    pdfcraft_geom::quad_points::usable_quads(entries).into_iter().map(|q| q.map(|v| v as f32)).collect()
-                })
-                .unwrap_or_default();
-            // Keep in step with `pdfcraft_render::inspect`: a callout gives its points only with a
-            // readable text box, without which they can't be changed either.
-            let callout = (subtype == "FreeText").then(|| callout_line(doc, d).zip(callout_text_box(doc, d))).flatten();
-            let points = match subtype.as_str() {
-                "Line" => Some(nums(b"L")).filter(|l| l.len() == 4).map(|l| l.as_chunks::<2>().0.to_vec()).unwrap_or_default(),
-                "PolyLine" | "Polygon" => nums(b"Vertices").as_chunks::<2>().0.to_vec(),
-                "FreeText" => callout
-                    .as_ref()
-                    .and_then(|(line, _)| line.split_last())
-                    .map(|(_, lead)| lead.iter().map(|p| [p[0] as f32, p[1] as f32]).collect())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let text_box = callout.map(|(_, t)| t.map(|v| v as f32));
-            let irt = d.get(b"IRT").map(|o| o.as_ref().map_or_else(|| doc.resolve(o), |r| doc.get(final_ref(doc, r))));
-            let in_reply_to = irt.and_then(|o| o.as_dict().cloned()).and_then(|p| text_value(doc, &p, b"NM"));
-            let parent = d.get(b"IRT").and_then(Object::as_ref).and_then(|r| slots.get(&final_ref(doc, r)).copied());
-            // A group is one page's, as Acrobat reads it: a subordinate whose primary is on
-            // another page is a comment of its own (keep in step with
-            // `pdfcraft_render::link_replies`).
-            let grouped = d.name(b"RT") == Some(b"Group");
-            let cross_page = grouped && parent.is_some_and(|(p, _)| p != page);
-            let (parent, in_reply_to) = if cross_page { (None, None) } else { (parent, in_reply_to) };
-            out.push(Summary {
-                page,
-                index,
-                subtype,
-                author: text_value(doc, d, b"T"),
-                // Acrobat ends lines with CR, which the interface would draw as nothing (keep in
-                // step with `pdfcraft_render::inspect`).
-                contents: text_value(doc, d, b"Contents").map(|s| s.replace("\r\n", "\n").replace('\r', "\n")),
-                modified: text_value(doc, d, b"M"),
-                name: text_value(doc, d, b"NM"),
-                in_reply_to,
-                parent,
-                grouped,
-                rect,
-                color,
-                // A reply that gives only `/StateModel` has the model's default state (ISO 32000-2
-                // Table 175), as `last_state_reply` and the inspector read it.
-                state: text_value(doc, d, b"State").or_else(|| match text_value(doc, d, b"StateModel").as_deref() {
-                    Some("Marked") => Some("Unmarked".into()),
-                    Some("Review") => Some("None".into()),
-                    _ => None,
-                }),
-                quads,
-                locked: annotation_flags(doc, d) & FLAG_LOCKED != 0,
-                intent: d.get(b"IT").and_then(|o| doc.resolve(o).as_name().map(|n| String::from_utf8_lossy(n).into_owned())),
-                fill_sign: is_fill_sign(doc, d),
-                no_rotate: drawn_upright(doc, d),
-                points,
-                text_box,
-                popup: popup_info(doc, entry.as_ref().map(|r| final_ref(doc, r)), d),
-            });
-        }
+        collect_page_summaries(doc, page, list, &slots, &mut out);
     }
+    out.sort_by(|a, b| a.page.cmp(&b.page).then(b.rect[3].total_cmp(&a.rect[3])));
+    out
+}
+
+/// Every comment on a single page (see [`summaries`]), ordered by top edge.
+///
+/// Same-page `/IRT` links resolve directly into [`Summary::parent`]; cross-page `/IRT` references
+/// leave `parent: None` while keeping [`Summary::in_reply_to`] for downstream cross-page reply
+/// linking.
+pub fn summaries_for_page(doc: &Document, page: usize, page_ref: ObjRef) -> Vec<Summary> {
+    let list = annots(doc, page_ref);
+    let mut slots: std::collections::HashMap<ObjRef, (usize, usize)> = std::collections::HashMap::new();
+    record_slots(doc, page, &list, &mut slots);
+    let mut out = Vec::new();
+    collect_page_summaries(doc, page, &list, &slots, &mut out);
     out.sort_by(|a, b| a.page.cmp(&b.page).then(b.rect[3].total_cmp(&a.rect[3])));
     out
 }
@@ -417,5 +461,99 @@ pub(crate) fn line_endings_of(d: &Dict) -> Option<Vec<LineEnding>> {
         },
         b"FreeText" if d.contains(b"CL") => Some(vec![parse(d.name(b"LE").unwrap_or(b"None"))?]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+
+    use super::{summaries, summaries_for_page};
+    use crate::{Markup, Meta, NewAnnotation, NoteIcon, Shape, Style, add_annotation, add_reply, page_ref, rect_quad, set_annots};
+
+    fn two_page_doc() -> (Document, ObjRef, ObjRef) {
+        let mut doc = Document::new_empty();
+        let root = doc.root().expect("catalog");
+        let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).expect("pages");
+        let mut make_page = || {
+            let mut p = Dict::new();
+            p.set(b"Type".to_vec(), Object::name("Page"));
+            p.set(b"Parent".to_vec(), Object::Ref(pages));
+            p.set(b"MediaBox".to_vec(), Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(612.0), Object::Real(792.0)]));
+            doc.add(Object::Dict(p))
+        };
+        let p0 = make_page();
+        let p1 = make_page();
+        doc.update_dict(pages, |d| {
+            d.set(b"Count".to_vec(), Object::Int(2));
+            d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(p0), Object::Ref(p1)]));
+        })
+        .expect("pages");
+        (doc, p0, p1)
+    }
+
+    #[test]
+    fn summaries_for_page_matches_summaries_and_handles_cross_page_irt() {
+        let (mut doc, p0, p1) = two_page_doc();
+        let meta = |id: &str| Meta { date: Some("D:20261001120000Z".into()), id: id.into() };
+
+        // Lower note added first, higher highlight added second: sort puts top-most first.
+        let note_idx = add_annotation(
+            &mut doc,
+            &NewAnnotation {
+                page: 0,
+                shape: Shape::Note { at: [50.0, 300.0], icon: NoteIcon::Comment },
+                style: Style::default(),
+                contents: "Lower note".into(),
+                author: "Ada".into(),
+            },
+            &meta("n0"),
+        )
+        .expect("note");
+        add_annotation(
+            &mut doc,
+            &NewAnnotation {
+                page: 0,
+                shape: Shape::TextMarkup { kind: Markup::Highlight, quads: vec![rect_quad([40.0, 600.0, 200.0, 620.0])] },
+                style: Style::default(),
+                contents: "Upper highlight".into(),
+                author: "Ada".into(),
+            },
+            &meta("h0"),
+        )
+        .expect("highlight");
+        add_reply(&mut doc, 0, note_idx, "Same-page reply", "Bob", &meta("r0")).expect("reply");
+
+        // Add a non-comment widget and a cross-page reply on page 1 pointing to page 0's note.
+        let p0_note_ref = super::annots(&doc, p0)[note_idx].as_ref().expect("note ref");
+        let mut widget = Dict::new();
+        widget.set(b"Type".to_vec(), Object::name("Annot"));
+        widget.set(b"Subtype".to_vec(), Object::name("Widget"));
+        widget.set(b"Rect".to_vec(), Object::Array(vec![Object::Real(10.0), Object::Real(10.0), Object::Real(50.0), Object::Real(30.0)]));
+        let widget_ref = doc.add(Object::Dict(widget));
+
+        let mut xreply = Dict::new();
+        xreply.set(b"Type".to_vec(), Object::name("Annot"));
+        xreply.set(b"Subtype".to_vec(), Object::name("Text"));
+        xreply.set(b"Rect".to_vec(), Object::Array(vec![Object::Real(100.0), Object::Real(500.0), Object::Real(120.0), Object::Real(520.0)]));
+        xreply.set(b"Contents".to_vec(), PdfString::text("Cross-page reply"));
+        xreply.set(b"NM".to_vec(), PdfString::text("xr1"));
+        xreply.set(b"IRT".to_vec(), Object::Ref(p0_note_ref));
+        let xreply_ref = doc.add(Object::Dict(xreply));
+        set_annots(&mut doc, p1, vec![Object::Ref(widget_ref), Object::Ref(xreply_ref)]).expect("set p1 annots");
+
+        let all = summaries(&doc);
+        let all_p0: Vec<_> = all.iter().filter(|s| s.page == 0).cloned().collect();
+        let single_p0 = summaries_for_page(&doc, 0, page_ref(&doc, 0).expect("p0"));
+        assert_eq!(single_p0, all_p0);
+        assert_eq!(single_p0.len(), 3);
+        assert_eq!(single_p0[0].subtype, "Highlight");
+        assert!(single_p0.iter().any(|s| s.name.as_deref() == Some("r0") && s.parent == Some((0, note_idx))));
+
+        let single_p1 = summaries_for_page(&doc, 1, p1);
+        assert_eq!(single_p1.len(), 1);
+        assert_eq!(single_p1[0].name.as_deref(), Some("xr1"));
+        assert_eq!(single_p1[0].parent, None);
+        assert_eq!(single_p1[0].in_reply_to.as_deref(), Some("n0"));
     }
 }

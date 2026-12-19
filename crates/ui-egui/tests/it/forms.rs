@@ -1546,7 +1546,7 @@ fn flattening_while_typing_flattens_the_typed_text() {
     let s = h.state();
     let doc = s.session.get(s.views[0].id).unwrap();
     assert!(doc.form.iter().all(|f| f.name != "name"), "the field is flattened");
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), Default::default());
     let text = r
         .render(pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() })
         .text

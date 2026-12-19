@@ -1461,7 +1461,7 @@ pub(crate) fn words_with(text: &pdfcraft_render::PageText, map: impl Fn(f32, f32
                 r[3] = r[3].max(g.rect[3]);
             }
             _ => {
-                words.push((g.text.clone(), g.rect));
+                words.push((g.text.to_string(), g.rect));
                 last_under = under;
             }
         }
@@ -1489,7 +1489,7 @@ impl Session {
         let Some(doc) = self.get(id) else { return Vec::new() };
         let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Vec::new() };
         let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), config);
+        let mut r = doc.page_renderer_for_bytes(config);
         let mut taken: Vec<String> = doc.form.iter().map(|f| f.name.clone()).collect();
         let all = doc.info.pages.len();
         let list: Vec<usize> = if pages.is_empty() { (0..all).collect() } else { pages.iter().copied().filter(|p| *p < all).collect() };
@@ -1644,7 +1644,7 @@ mod review_tests {
         let mut glyphs: Vec<_> = (0..n).map(|i| glyph(i, "_")).collect();
         glyphs.push(glyph(n, "x"));
         // Built by hand, not read from a page the renderer cut short, so the text is complete.
-        let text = pdfcraft_render::PageText { line_of: vec![0; glyphs.len()], space_before: vec![false; glyphs.len()], glyphs, truncated: false };
+        let text = pdfcraft_render::PageText::new(glyphs, vec![0; n + 1], vec![false; n + 1], false);
         UNDERSCORE_CHARS_READ.with(|c| c.set(0));
         let words = words_with(&text, |x, y| [x, y]);
         assert_eq!(words.iter().map(|(w, _)| w.len()).collect::<Vec<_>>(), [n, 1]);
@@ -1819,7 +1819,7 @@ impl Session {
         // to commit, as an edit there does, while its requests (go to a page, say) still apply.
         let cos = match &doc.editor {
             Some(editor) => editor.cos.clone(),
-            None => pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref())
+            None => pdfcraft_cos::Document::open_with_password(doc.working_bytes(), doc.password.as_deref())
                 .map_err(|e| EditError::Invalid(e.to_string()))?,
         };
         let cos = &cos;

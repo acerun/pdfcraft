@@ -5,7 +5,7 @@
 pub(crate) mod multi_threaded;
 pub(crate) mod single_threaded;
 
-use crate::RenderMode;
+use crate::{CachedGlyphStrips, RenderMode};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use core::fmt::Debug;
@@ -56,6 +56,27 @@ pub(crate) trait Dispatcher: Debug + Send + Sync {
         aliasing_threshold: Option<u8>,
     );
     fn pop_clip_path(&mut self);
+    fn has_clip_path(&self) -> bool;
+    fn fill_cached_strips(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+        paint: Paint,
+        blend_mode: BlendMode,
+        mask: Option<Mask>,
+        encoded_paints: &[EncodedPaint],
+    ) -> bool;
+    fn fill_cached_strips_with_clip(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+        paint: Paint,
+        blend_mode: BlendMode,
+        mask: Option<Mask>,
+        encoded_paints: &[EncodedPaint],
+    ) -> bool;
     fn push_layer(
         &mut self,
         clip_path: Option<&BezPath>,

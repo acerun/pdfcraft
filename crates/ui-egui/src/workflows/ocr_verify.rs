@@ -1667,7 +1667,7 @@ mod tests {
     /// The text the document's page `page` carries now, as the renderer extracts it.
     fn page_text(s: &Session, id: DocId, page: usize) -> String {
         let doc = s.get(id).expect("open");
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), pdfcraft_render::RenderConfig::default());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), pdfcraft_render::RenderConfig::default());
         let request = pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() };
         r.render(request).text.map(|t| t.plain_text()).unwrap_or_default()
     }
@@ -1990,10 +1990,10 @@ mod tests {
     fn editable_output_refuses_zero_words_and_never_touches_the_source() {
         let mut s = Session::new();
         let (id, mut v) = loaded(&mut s, &[Some(95.0)]);
-        let before = s.get(id).expect("open").bytes.clone();
+        let before = s.get(id).expect("open").working_bytes();
         let (bytes, name) = v.editable_output(&s).expect("the output builds");
         assert!(name.ends_with("_ocr.pdf"), "{name}");
-        assert!(std::sync::Arc::ptr_eq(&s.get(id).expect("open").bytes, &before), "the source is untouched");
+        assert!(std::sync::Arc::ptr_eq(&s.get(id).expect("open").working_bytes(), &before), "the source is untouched");
         assert!(!bytes.is_empty());
         v.set_removed((0, 0), true);
         assert!(v.editable_output(&s).is_err(), "zero words: refused");

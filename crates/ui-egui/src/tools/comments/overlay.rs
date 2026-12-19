@@ -17,9 +17,10 @@ use super::state::Settling;
 use super::tool::PastePlacement;
 use super::{CommentPrefs, DocInfo, QuickTool, color32};
 use crate::canvas::PageSession;
+use crate::canvas::ui_index::DocUiIndex;
 
 /// What the overlay needs besides the document: what the pointer is over.
-pub(crate) struct Hover {
+pub(crate) struct Hover<'a> {
     /// The pointer on screen, when it is over the pages with no button down.
     pub pointer: Option<Pos2>,
     /// The user's Redaction Tool Properties fill and opacity.
@@ -28,6 +29,8 @@ pub(crate) struct Hover {
     pub pick: (f64, f64),
     /// The document allows commenting.
     pub allowed: bool,
+    /// Precomputed annotation index for O(1) visible-page overlay queries.
+    pub(crate) ui_index: Option<&'a DocUiIndex>,
 }
 
 /// Paints the page's comments: the annotation overlay over the pages `body` places, the outline of the comment a
@@ -42,12 +45,14 @@ pub(crate) fn show(
     info: &DocInfo,
     prefs: &CommentPrefs,
     tool: QuickTool,
-    hover: Hover,
+    hover: Hover<'_>,
 ) {
-    let map = PageMap::new(info, body.pages, rotation, body.view);
+    let mut map = PageMap::new(info, body.pages, rotation, body.view);
+    if let Some(ui_index) = hover.ui_index {
+        map = map.with_ui_index(ui_index);
+    }
     let all = bridge::annotations(info, &map, QuickTool::Select, hover.allowed);
-    let reached = bridge::annotations(info, &map, tool, hover.allowed);
-    let markers = bridge::markers(info, &map, hover.pick.1);
+    let markers = bridge::markers_from(&map, &all, hover.pick.1);
     let in_flight = session.comments.tool.in_flight();
     let selected: Vec<AnnotationId> = session
         .comments
@@ -84,12 +89,17 @@ pub(crate) fn show(
         let under = pick_at(&on_page, at, tolerance, icon_side, &markers).and_then(|id| on_page.iter().find(|a| a.id == id));
         if let Some(a) = under
             && let (page_of, index) = bridge::key_of(a.id)
-            && info.annotations.iter().any(|e| e.page == page_of && e.index == index && e.subtype == "Redact")
+            && map.annotation(page_of, index).is_some_and(|e| e.subtype == "Redact")
         {
-            RedactionHover::new(redact_areas(&map, info, page_of, index), redaction_fill(hover.redact)).show_at(ui, body.rect);
+            RedactionHover::new(redact_areas(&map, page_of, index), redaction_fill(hover.redact)).show_at(ui, body.rect);
         }
         let shape = under
-            .filter(|a| !selected.contains(&a.id) && matches!(tool, QuickTool::Select | QuickTool::Fill(_)) && reached.iter().any(|r| r.id == a.id))
+            .filter(|a| {
+                !selected.contains(&a.id)
+                    && matches!(tool, QuickTool::Select | QuickTool::Fill(_))
+                    && !settling_ids.contains(&a.id)
+                    && bridge::reaches(&map, tool, a.id)
+            })
             .map(|a| hover_shape(a, &markers, icon_side));
         HoverOutline::new(tl!("Comment under the pointer"), shape).show(ui);
     }
@@ -222,9 +232,9 @@ impl Component for RedactionHover {
 }
 
 /// A redaction mark's areas on screen: one per marked quad, or its rectangle.
-fn redact_areas(map: &PageMap<'_>, info: &DocInfo, page: usize, index: usize) -> Vec<Rect> {
-    let Some(a) = info.annotations.iter().find(|a| a.page == page && a.index == index) else { return Vec::new() };
-    let Some(p) = info.pages.get(page) else { return Vec::new() };
+fn redact_areas(map: &PageMap<'_>, page: usize, index: usize) -> Vec<Rect> {
+    let Some(a) = map.annotation(page, index) else { return Vec::new() };
+    let Some(p) = map.info.pages.get(page) else { return Vec::new() };
     let boxes: Vec<[f32; 4]> = if a.quads.is_empty() {
         vec![a.shown_rect(p.rotation)]
     } else {

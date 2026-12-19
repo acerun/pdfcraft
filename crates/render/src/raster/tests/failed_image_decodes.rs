@@ -173,9 +173,8 @@ fn a_picture_that_decodes_is_still_decoded_once_and_drawn_every_time() {
 #[test]
 fn a_picture_left_out_for_the_pages_allowance_draws_on_the_next_page() {
     use super::{RenderWarning, black_jbig2_page, jbig2_segment};
-    use crate::raster::{parse, render_page, take_warnings, warning_settings};
+    use crate::raster::{VariantCaches, parse, render_page, take_warnings, warning_settings};
     use crate::{RenderConfig, RenderRequest, RequestKind};
-    use hayro::RenderCache;
 
     let image = |number: u8, id: u8| {
         let mut stream = black_jbig2_page();
@@ -215,7 +214,7 @@ fn a_picture_left_out_for_the_pages_allowance_draws_on_the_next_page() {
     // Both pages, or the first alone, through one cache, as a render worker keeps it.
     let pages = |work: u64, count: usize| {
         let config = RenderConfig { jbig2_work: Some(work), ..RenderConfig::default() };
-        let cache = RenderCache::new();
+        let cache = VariantCaches::new();
         (0..count)
             .map(|page| {
                 let warnings = Arc::new(Mutex::new(Vec::new()));

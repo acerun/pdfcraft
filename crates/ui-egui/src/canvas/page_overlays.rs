@@ -16,11 +16,12 @@ use craft::ui::contract::{Access, Animate as _, Common, Component, Cx, MeasureCx
 use craft::ui::primitives::{Draw, IconSpec, PaintShape, StrokeWidth, TextRun};
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, TypeRole};
 use egui::{Color32, CornerRadius, Rect, Response, Vec2, pos2};
-use pdfcraft_engine::{Document, FormFieldKind, LinkItem};
+use pdfcraft_engine::{Document, FormField, FormFieldKind, FormWidget, LinkItem};
 use pdfcraft_render::{DocInfo, Link, LinkTarget};
 
 use super::area::{MARK_ICON_SHARE, SignTab, mark_anchor, sign_tab_on_page, sign_tabs, signature_badges, verdict_mark_rect};
 use super::page_parts::{Owner, PageLayer, PagePart, PagePress};
+use super::ui_index::DocUiIndex;
 use super::{DocView, PageSession, PageXform};
 use crate::link_ui::{LINK_TOOL_MARGIN, target_label};
 use crate::sign_ui::status_tone;
@@ -87,6 +88,7 @@ pub(crate) struct PageLinks<'a> {
     sizes: &'a [(f32, f32)],
     text_links: bool,
     unobstructed: bool,
+    ui_index: Option<&'a DocUiIndex>,
 }
 
 /// One page's link family: what [`PageLinks`] builds the parts and reads the presses of a page with.
@@ -97,6 +99,7 @@ struct LinksOnPage<'a> {
     engine: &'a [LinkItem],
     text_links: bool,
     unobstructed: bool,
+    ui_index: Option<&'a DocUiIndex>,
     /// The page's place on screen.
     xf: PageXform,
     page: usize,
@@ -115,7 +118,7 @@ impl<'a> PageLinks<'a> {
         rotation: u16,
         sizes: &'a [(f32, f32)],
     ) -> Self {
-        Self { mode, session, info, engine, pages, rotation, sizes, text_links: false, unobstructed: false }
+        Self { mode, session, info, engine, pages, rotation, sizes, text_links: false, unobstructed: false, ui_index: None }
     }
 
     /// Whether addresses written as page text open too (Preferences).
@@ -130,6 +133,12 @@ impl<'a> PageLinks<'a> {
         self
     }
 
+    /// Per-page UI index for O(1) link lookup on each visible page.
+    pub(crate) fn ui_index(mut self, idx: &'a DocUiIndex) -> Self {
+        self.ui_index = Some(idx);
+        self
+    }
+
     fn on_page(&self, placed: &PlacedPage) -> LinksOnPage<'a> {
         let size = self.sizes.get(placed.page).copied().unwrap_or_default();
         LinksOnPage {
@@ -139,6 +148,7 @@ impl<'a> PageLinks<'a> {
             engine: self.engine,
             text_links: self.text_links,
             unobstructed: self.unobstructed,
+            ui_index: self.ui_index,
             xf: PageXform::of(placed, self.rotation, size),
             page: placed.page,
         }
@@ -179,21 +189,45 @@ impl LinksOnPage<'_> {
         }
     }
 
+    /// Visits every link annotation on `self.page` in document order, using the per-page index when present.
+    fn for_each_page_link(&self, mut f: impl FnMut(&Link)) {
+        if let Some(idx) = self.ui_index {
+            for &link_idx in idx.page_links(self.page) {
+                if let Some(link) = self.info.links.get(link_idx).filter(|l| l.page == self.page) {
+                    f(link);
+                }
+            }
+        } else {
+            for link in self.info.links.iter().filter(|l| l.page == self.page) {
+                f(link);
+            }
+        }
+    }
+
+    /// Finds the first link annotation on `self.page` matching `predicate`, using the per-page index when present.
+    fn find_page_link(&self, mut predicate: impl FnMut(&Link) -> bool) -> Option<&Link> {
+        if let Some(idx) = self.ui_index {
+            idx.page_links(self.page).iter().filter_map(|&i| self.info.links.get(i).filter(|l| l.page == self.page)).find(|l| predicate(l))
+        } else {
+            self.info.links.iter().find(|l| l.page == self.page && predicate(l))
+        }
+    }
+
     /// The links a click follows, each a Tab stop so Enter follows it from the keyboard too.
     fn follow_parts(&self, out: &mut Vec<PagePart>) {
-        for link in self.info.links.iter().filter(|l| l.page == self.page) {
+        self.for_each_page_link(|link| {
             let tip = self.unobstructed.then(|| target_label(self.info, &link.target));
             for shape in self.link_shapes(link) {
                 out.push(link_part(Owner::Link { index: link.index }, self.page, shape, tip.clone()).focusable());
             }
-        }
+        });
         if !self.text_links {
             return;
         }
         let (Some((_, found)), Some(page_info)) = (self.session.text_links.get(&self.page), self.info.pages.get(self.page)) else { return };
         for (index, link) in found.iter().enumerate() {
             // The annotation over an address is what the document asks for there.
-            if self.info.links.iter().any(|l| l.page == self.page && link.covered_by(page_info, l.rect)) {
+            if self.find_page_link(|l| link.covered_by(page_info, l.rect)).is_some() {
                 continue;
             }
             let tip = self.unobstructed.then(|| link.uri.clone());
@@ -217,11 +251,8 @@ impl LinksOnPage<'_> {
             if !rect.is_finite() || !rect.is_positive() {
                 continue;
             }
-            let tip = self
-                .unobstructed
-                .then(|| self.info.links.iter().find(|l| l.page == self.page && l.index == item.index))
-                .flatten()
-                .map(|l| target_label(self.info, &l.target));
+            let tip =
+                if self.unobstructed { self.find_page_link(|l| l.index == item.index).map(|l| target_label(self.info, &l.target)) } else { None };
             out.push(link_part(Owner::Link { index: item.index }, self.page, HitShape::Rect(rect), tip).focusable());
         }
     }
@@ -280,7 +311,7 @@ impl LinksOnPage<'_> {
         }
         match owner {
             Owner::Link { index } => {
-                let link = self.info.links.iter().find(|l| l.page == self.page && l.index == index)?;
+                let link = self.find_page_link(|l| l.index == index)?;
                 let javascript = matches!(link.target, LinkTarget::JavaScript(_)).then_some((link.page, link.index));
                 Some(LinkEvent::Follow { target: link.target.clone(), javascript })
             }
@@ -513,6 +544,9 @@ pub(crate) struct PageOverlays<'a> {
     /// The selected picture on this page (user space): tinted like production's selection.
     #[prop]
     picked: Option<[f64; 4]>,
+    /// Per-page UI index for O(1) widget lookup when painting field highlights.
+    #[prop(vis = "pub(crate)")]
+    ui_index: Option<&'a DocUiIndex>,
 }
 
 impl<'a> PageOverlays<'a> {
@@ -539,6 +573,7 @@ impl<'a> PageOverlays<'a> {
             signature_badges: true,
             kept_area: None,
             picked: None,
+            ui_index: None,
         }
     }
 }
@@ -626,30 +661,39 @@ impl PageOverlays<'_> {
     /// is marked: a push button holds no value (the frames and controls of a LaTeX `animate` animation are
     /// push buttons), and a read-only widget is left as it is drawn.
     fn paint_field_highlights(&self, draw: &Draw<'_>, style: &PageOverlaysStyle) {
+        if let Some(idx) = self.ui_index {
+            for &(fi, wi) in idx.page_widgets(self.page) {
+                let Some(field) = self.doc.form.get(fi).filter(|f| f.kind != FormFieldKind::PushButton) else { continue };
+                let Some(widget) = field.widgets.get(wi).filter(|w| w.page == Some(self.page) && !w.hidden && !w.read_only) else { continue };
+                self.paint_widget_highlight(draw, style, field, widget);
+            }
+            return;
+        }
         for field in self.doc.form.iter().filter(|f| f.kind != FormFieldKind::PushButton) {
-            let required = field.has(pdfcraft_engine::field_flags::REQUIRED);
-            let (width, line, edge) = if required {
-                (StrokeWidth::Thick, style.outline, style.required_edge)
-            } else {
-                (StrokeWidth::Thin, style.field_line, style.field_edge)
-            };
             for widget in field.widgets.iter().filter(|w| w.page == Some(self.page) && !w.hidden && !w.read_only) {
-                let rect = self.xf.user_rect_f64(&self.doc.info, self.page, widget.rect);
-                // The page transform can turn a finite widget into one the screen cannot place.
-                if !rect.is_finite() {
-                    continue;
-                }
-                // The outline lies inside the widget: a rectangle strokes inside its edge, a circle on its radius.
-                let radius = rect.width().min(rect.height()) / 2.0;
-                let (shape, outline) = if widget.round {
-                    (PaintShape::Circle(rect.center(), radius), PaintShape::Circle(rect.center(), radius - line / 2.0))
-                } else {
-                    (PaintShape::Rect(rect, CornerRadius::ZERO), PaintShape::Rect(rect, CornerRadius::ZERO))
-                };
-                draw.faded(48.0 / 255.0, |draw| draw.fill(&shape, style.field_fill));
-                draw.stroke(&outline, width, edge);
+                self.paint_widget_highlight(draw, style, field, widget);
             }
         }
+    }
+
+    fn paint_widget_highlight(&self, draw: &Draw<'_>, style: &PageOverlaysStyle, field: &FormField, widget: &FormWidget) {
+        let rect = self.xf.user_rect_f64(&self.doc.info, self.page, widget.rect);
+        // The page transform can turn a finite widget into one the screen cannot place.
+        if !rect.is_finite() {
+            return;
+        }
+        let required = field.has(pdfcraft_engine::field_flags::REQUIRED);
+        let (width, line, edge) =
+            if required { (StrokeWidth::Thick, style.outline, style.required_edge) } else { (StrokeWidth::Thin, style.field_line, style.field_edge) };
+        // The outline lies inside the widget: a rectangle strokes inside its edge, a circle on its radius.
+        let radius = rect.width().min(rect.height()) / 2.0;
+        let (shape, outline) = if widget.round {
+            (PaintShape::Circle(rect.center(), radius), PaintShape::Circle(rect.center(), radius - line / 2.0))
+        } else {
+            (PaintShape::Rect(rect, CornerRadius::ZERO), PaintShape::Rect(rect, CornerRadius::ZERO))
+        };
+        draw.faded(48.0 / 255.0, |draw| draw.fill(&shape, style.field_fill));
+        draw.stroke(&outline, width, edge);
     }
 
     /// The compare marks on this page, each in its own colour (data, not a theme role).
@@ -688,7 +732,7 @@ impl PageOverlays<'_> {
     }
 
     /// The validation badges: an outline round each signed signature widget and, where there is room, the
-    /// verdict's mark in its corner. The verdict's tip is the field part's (`forms_ui::field_parts`).
+    /// verdict's mark in its corner. The verdict's tip is the field part's (`forms_ui::field_parts_indexed`).
     fn paint_badges(&self, draw: &Draw<'_>, style: &PageOverlaysStyle) {
         let info = &self.doc.info;
         for badge in signature_badges(&self.doc.signatures, self.page) {

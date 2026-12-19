@@ -1176,7 +1176,7 @@ pub(crate) fn place(doc: &mut Document, page_ref: ObjRef, mut d: Dict) -> Result
     };
     // Otherwise our own appearance where we can draw one; others keep none (viewers draw a default).
     if !keep_appearance {
-        let drawn = pdfcraft_annot::set_appearance(doc, r);
+        let drawn = pdfcraft_annot::set_appearance_on_page(doc, r, page_ref);
         // A redaction mark that removes something but shows nothing is refused: applying it
         // would remove content the reviewer never saw marked.
         if let Err(why) = drawn

@@ -30,25 +30,45 @@ fn main() {
     }
     src.push_str("];\n");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_fonts.rs");
-    if let Err(e) = std::fs::write(&out, src) {
+    if let Err(e) = write_if_changed(&out, &src) {
         println!("cargo::error=writing {}: {e}", out.display());
     }
+}
+
+/// Write `content` to `path` only when the existing file differs (or does not exist yet), so
+/// repeated build-script runs with identical output preserve mtime and avoid recompiling
+/// downstream crates.
+fn write_if_changed(path: &std::path::Path, content: &str) -> std::io::Result<bool> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    std::fs::write(path, content)?;
+    Ok(true)
 }
 
 /// The main manifest, plus the native-only Simplified Chinese manifest. The latter is optional
 /// for ordinary builds and required when `CRAFT_FONTS_REQUIRED` is set, so a required build can
 /// never pass the Chinese UI tests only by skipping them.
 fn craft_fonts(dir: &std::path::Path, required: bool) -> Result<String, String> {
+    match dir.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Err(format!("{}: directory does not exist", dir.display())),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     let mut out = manifest(dir, &dir.join("fonts/manifest.txt"), wasm, false)?;
     if !wasm {
         let chinese = dir.join("fonts/simplified-chinese-manifest.txt");
-        println!("cargo::rerun-if-changed={}", chinese.display());
         match chinese.try_exists() {
             Ok(false) if required => {
                 return Err(format!("{}: CRAFT_FONTS_REQUIRED is set but the simplified-Chinese font manifest is missing", chinese.display()));
             }
-            Ok(false) => {}
+            Ok(false) => {
+                let fonts_dir = dir.join("fonts");
+                if fonts_dir.try_exists().is_ok_and(|exists| exists) {
+                    println!("cargo::rerun-if-changed={}", fonts_dir.display());
+                }
+            }
             Ok(true) => match manifest(dir, &chinese, false, required) {
                 Ok(entries) => out.push_str(&entries),
                 // A broken optional addition must never discard the main Japanese/symbol/RTL faces.
@@ -68,8 +88,8 @@ fn craft_fonts(dir: &std::path::Path, required: bool) -> Result<String, String> 
 /// fit its cap must fail the build rather than be silently left out, so a required build cannot
 /// pass without the Chinese face it promises.
 fn manifest(dir: &std::path::Path, manifest: &std::path::Path, wasm: bool, strict_cap: bool) -> Result<String, String> {
-    println!("cargo::rerun-if-changed={}", manifest.display());
     let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    println!("cargo::rerun-if-changed={}", manifest.display());
     let entries = craft_fonts_build::parse_manifest(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
     let mut out = String::new();
     // A required native Chinese manifest must add the Hans face itself, not merely some other
@@ -146,6 +166,22 @@ mod manifest_tests {
         assert!(manifest(&root, &path, false, true).unwrap().contains("EmbeddedFace {"));
         std::fs::remove_file(root.join("face.ttf")).unwrap();
         assert!(manifest(&root, &path, false, true).is_err(), "a missing Hans asset cannot satisfy required input");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_dir_errors_and_write_if_changed_skips_identical_content() {
+        let root = std::env::temp_dir().join(format!("pdfcraft-fonts-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("nonexistent-craft-fonts");
+        assert!(craft_fonts(&missing, false).is_err());
+
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("craft_fonts.rs");
+        let empty = "pub static CRAFT_FONTS: &[EmbeddedFace] = &[\n];\n";
+        assert!(write_if_changed(&file, empty).unwrap());
+        assert!(!write_if_changed(&file, empty).unwrap());
+        assert!(write_if_changed(&file, "pub static CRAFT_FONTS: &[EmbeddedFace] = &[];\n").unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

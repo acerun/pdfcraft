@@ -243,25 +243,22 @@ impl PdfCraftApp {
                 let form_edit = form_before
                     .filter(|_| doc.info.pages.len() == page_count_before && doc.xfa.is_some() == had_xfa && doc.xfa.is_none() && is_form_edit(&edit))
                     .map(|before| form_edit_pages(&before, &doc.form));
-                let one_page = comment_page(&edit).or_else(|| content_page(&edit));
+                let impact = doc.last_edit_impact();
                 if signatures_before.is_some_and(|before| crate::canvas::signature_states_changed(&before, &doc.signatures)) {
-                    signatures_changed_after_edit(ctx, view, &edit, info, &annots_before, form_edit.map(|(_, u)| u), one_page);
-                } else if let Some(page) = one_page {
-                    // Comment and content edits change one page: keep every other raster.
-                    one_page_changed(view, &edit, page, &annots_before, info);
-                } else if let Some(pages) = annotated_pages(&edit) {
-                    // Markup on a selection across pages adds one comment on each of them: those
-                    // pages' rasters, then the comments once, however many pages.
-                    pages.into_iter().for_each(|page| view.page_changed(page));
-                    view.session.comments.document_changed(info);
-                } else if let Some((changed_pages, unbaked)) = form_edit {
+                    signatures_changed_after_edit(ctx, view, &edit, info, &annots_before, form_edit.map(|(_, u)| u), !impact.structure_changed);
+                } else if let Some((changed_pages, unbaked)) = form_edit.filter(|_| !impact.structure_changed) {
                     view.session.forms.unbaked.extend(unbaked);
-                    for page in changed_pages {
-                        view.page_changed(page);
-                    }
-                    view.session.comments.document_changed(info);
+                    let form_impact = pdfcraft_engine::EditImpact {
+                        touched: pdfcraft_engine::TouchedPages::Pages(changed_pages.into_iter().collect()),
+                        base_visual_changed: true,
+                        comment_visual_changed: impact.comment_visual_changed,
+                        text_layer_changed: impact.text_layer_changed,
+                        structure_changed: false,
+                        deleted_annotation: impact.deleted_annotation,
+                    };
+                    view.apply_edit_impact(ctx, info, &form_impact, Some(&annots_before));
                 } else {
-                    view.document_changed(ctx, info);
+                    view.apply_edit_impact(ctx, info, impact, Some(&annots_before));
                 }
                 if let Some(selection) = view.session.image_selection.as_mut()
                     && selection.settled.is_some()
@@ -443,7 +440,9 @@ impl PdfCraftApp {
                 if let Some(doc) = self.session.get(id)
                     && let Some(view) = self.views.get_mut(i)
                 {
-                    view.document_changed(ctx, &doc.info);
+                    view.session.comments.settling.clear();
+                    view.session.forms.unbaked.clear();
+                    view.apply_edit_impact(ctx, &doc.info, doc.last_edit_impact(), None);
                     view.session.picked_image = None;
                     if let Some((page, target, ambiguous_before)) = target_image {
                         let page_images = doc.page_images(page);
@@ -659,9 +658,14 @@ impl PdfCraftApp {
         if generation(self) != before
             && let Some(doc) = self.session.get(id)
         {
+            let impact = before.and_then(|g| doc.impacts_since(g));
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != k && v.id == id {
-                    v.document_changed(ctx, &doc.info);
+                    if let Some(impact) = &impact {
+                        v.apply_edit_impact(ctx, &doc.info, impact, None);
+                    } else {
+                        v.document_changed(ctx, &doc.info);
+                    }
                 }
             }
         }
@@ -839,7 +843,7 @@ impl PdfCraftApp {
         self.page_clipboard = Some(crate::PageClip {
             from: id,
             name: doc.name.clone(),
-            bytes: doc.bytes.clone(),
+            bytes: doc.working_bytes(),
             password: doc.password.clone(),
             pages: pages.clone(),
             system_clip_at_copy,
@@ -1285,25 +1289,6 @@ fn re_resolve_image_selection(
     }
 }
 
-/// The single page a content edit changes (`None` for other edits). Like comment edits,
-/// these leave every other page's bytes, geometry and text alone, so their rasters stay valid.
-fn content_page(edit: &Edit) -> Option<usize> {
-    match edit {
-        Edit::MoveObjects { page, .. }
-        | Edit::DeleteObjects { page, .. }
-        | Edit::EditTextLine { page, .. }
-        | Edit::EditTextBlock { page, .. }
-        | Edit::EditPageImage { page, .. }
-        | Edit::AddText { page, .. }
-        | Edit::AddImage { page, .. }
-        | Edit::UpdateContent { page, .. }
-        | Edit::DeleteContent { page, .. }
-        | Edit::ReplaceImage { page, .. }
-        | Edit::PasteObjects { page, .. } => Some(*page),
-        _ => None,
-    }
-}
-
 /// A signature shows its state on its own page, which an edit elsewhere can change (a
 /// certification forbidding it, say): every page redraws. An edit that moves no page (a form edit,
 /// or one to a page's comments or content) keeps the values typed, in it and before it, showing
@@ -1315,9 +1300,9 @@ fn signatures_changed_after_edit(
     info: &pdfcraft_render::DocInfo,
     annots_before: &[pdfcraft_render::Annotation],
     form_unbaked: Option<Vec<(String, usize)>>,
-    one_page: Option<usize>,
+    keep_unbaked: bool,
 ) {
-    let waiting = (form_unbaked.is_some() || one_page.is_some()).then(|| std::mem::take(&mut view.session.forms.unbaked));
+    let waiting = (form_unbaked.is_some() || keep_unbaked).then(|| std::mem::take(&mut view.session.forms.unbaked));
     if let Edit::DeleteAnnotation { page, index } = edit {
         // Remap surviving comments before generic slot pruning loses their state.
         view.session.comments.annotation_deleted(annots_before, info, (*page, *index));
@@ -1328,27 +1313,6 @@ fn signatures_changed_after_edit(
     }
     if let Some(unbaked) = form_unbaked {
         view.session.forms.unbaked.extend(unbaked);
-    }
-}
-
-/// A comment or content edit changes one page, `page`: keep every other raster. Opening, closing
-/// or moving a pop-up changes none: the window is drawn over the page, and a /Popup annotation
-/// paints nothing in the raster (ISO 32000-2 §12.5.6.14).
-fn one_page_changed(
-    view: &mut crate::DocView,
-    edit: &Edit,
-    page: usize,
-    annots_before: &[pdfcraft_render::Annotation],
-    info: &pdfcraft_render::DocInfo,
-) {
-    if !matches!(edit, Edit::SetAnnotationPopup { .. }) {
-        view.page_changed(page);
-    }
-    if let Edit::DeleteAnnotation { page, index } = edit {
-        // Remap surviving comments before generic slot pruning loses their state.
-        view.session.comments.annotation_deleted(annots_before, info, (*page, *index));
-    } else {
-        view.session.comments.document_changed(info);
     }
 }
 
@@ -1363,29 +1327,6 @@ fn places_fill_text(edit: &Edit, draft: &crate::fill_sign::TypeBox) -> bool {
         matches!(edit, Edit::AddAnnotation(a)
             if a.page == draft.page && a.contents == draft.text && matches!(a.shape, pdfcraft_engine::Shape::Typewriter { .. }))
     })
-}
-
-fn comment_page(edit: &Edit) -> Option<usize> {
-    match edit {
-        Edit::AddAnnotation(a) => Some(a.page),
-        Edit::DeleteAnnotation { page, .. }
-        | Edit::SetAnnotationContents { page, .. }
-        | Edit::ReplyToAnnotation { page, .. }
-        | Edit::SetAnnotationStatus { page, .. }
-        | Edit::MoveAnnotation { page, .. }
-        | Edit::ReshapeAnnotation { page, .. }
-        | Edit::SetAnnotationPopup { page, .. }
-        | Edit::SetMarkupRange { page, .. }
-        | Edit::ResizeAnnotation { page, .. }
-        | Edit::StyleAnnotation { page, .. }
-        | Edit::FillAnnotation { page, .. }
-        | Edit::PartOpacity { page, .. }
-        | Edit::FontSizeAnnotation { page, .. }
-        | Edit::BorderColorAnnotation { page, .. }
-        | Edit::BorderShapeAnnotation { page, .. }
-        | Edit::SetAnnotationInfo { page, .. } => Some(*page),
-        _ => None,
-    }
 }
 
 /// The pages of a batch that only adds annotations (markup on a text selection across pages),
@@ -1901,7 +1842,7 @@ mod revert_draft_tests {
             ));
             queue_draft(&mut app, 1, "Other queued draft");
             app.views[1].session.forms.focus = Some(focus("Other focused draft"));
-            let other_bytes = app.session.get(other).unwrap().bytes.clone();
+            let other_bytes = app.session.get(other).unwrap().working_bytes();
             let other_generation = app.session.get(other).unwrap().edit_generation();
             let source_generation = app.session.get(source).unwrap().edit_generation();
             app.active = Some(0);
@@ -1922,7 +1863,7 @@ mod revert_draft_tests {
                 matches!(&app.views[1].session.pending_edit, Some(Edit::SetFieldValue { name, value: FieldValue::Text(text) }) if name == "name" && text == "Other queued draft")
             );
             let untouched = app.session.get(other).unwrap();
-            assert_eq!(untouched.bytes, other_bytes);
+            assert_eq!(untouched.working_bytes(), other_bytes);
             assert_eq!(untouched.edit_generation(), other_generation);
             assert!(untouched.dirty && app.has_unsaved_work(1));
             assert_eq!(app.active_ids(), Some((0, source)));
@@ -1950,17 +1891,77 @@ mod revert_draft_tests {
 }
 
 #[cfg(test)]
-mod content_page_tests {
-    use super::content_page;
-    use pdfcraft_engine::{Edit, ObjectKind, ObjectTarget};
+mod edit_impact_tests {
+    use pdfcraft_engine::{EditImpact, TouchedPages};
 
-    /// Single-page content edits keep every other page's rasters; anything else still
-    /// invalidates the whole document.
+    /// Single-page content edits bump only their page; comment-only edits keep base rasters hot;
+    /// non-visual edits bump nothing; structural edits invalidate every page.
     #[test]
     fn single_page_content_edits_map_to_their_page() {
-        let moved = Edit::MoveObjects { page: 3, objects: vec![ObjectTarget { kind: ObjectKind::Text, index: 0 }], offset: [1.0, 0.0] };
-        assert_eq!(content_page(&moved), Some(3));
-        assert_eq!(content_page(&Edit::RotatePages { pages: vec![0], degrees: 90 }), None);
-        assert_eq!(content_page(&Edit::SetInfo { key: "Title".into(), value: "x".into() }), None);
+        let mut session = pdfcraft_engine::Session::new();
+        let blank = session.create_blank(200.0, 300.0, 4).expect("four blank pages");
+        let id = session.open_new("four.pdf", blank).expect("open");
+        let info = session.get(id).expect("doc").info.clone();
+        let ctx = egui::Context::default();
+        let mut view = crate::DocView::new(id, &info, crate::canvas::ViewDefaults::default(), false);
+        let base_before: Vec<_> = (0..4).map(|p| view.revisions.base_of(p)).collect();
+        let rev_before: Vec<_> = (0..4).map(|p| view.revisions.of(p)).collect();
+
+        let moved = EditImpact {
+            touched: TouchedPages::Pages(vec![3]),
+            base_visual_changed: true,
+            comment_visual_changed: false,
+            text_layer_changed: true,
+            structure_changed: false,
+            deleted_annotation: None,
+        };
+        view.apply_edit_impact(&ctx, &info, &moved, None);
+        assert_ne!(view.revisions.of(3), rev_before[3]);
+        assert_ne!(view.revisions.base_of(3), base_before[3]);
+        for p in 0..3 {
+            assert_eq!(view.revisions.of(p), rev_before[p], "page {p} keeps its picture");
+        }
+
+        let base_1 = view.revisions.base_of(1);
+        let rev_1 = view.revisions.of(1);
+        let comment = EditImpact {
+            touched: TouchedPages::Pages(vec![1]),
+            base_visual_changed: false,
+            comment_visual_changed: true,
+            text_layer_changed: false,
+            structure_changed: false,
+            deleted_annotation: None,
+        };
+        view.apply_edit_impact(&ctx, &info, &comment, None);
+        assert_eq!(view.revisions.base_of(1), base_1, "comment edit keeps base raster hot");
+        assert_ne!(view.revisions.of(1), rev_1, "comment edit advances composite revision");
+        assert_eq!(view.revisions.of(0), rev_before[0], "untouched page keeps its picture");
+
+        let rev_after_comment: Vec<_> = (0..4).map(|p| view.revisions.of(p)).collect();
+        let non_visual = EditImpact {
+            touched: TouchedPages::None,
+            base_visual_changed: false,
+            comment_visual_changed: false,
+            text_layer_changed: false,
+            structure_changed: false,
+            deleted_annotation: None,
+        };
+        view.apply_edit_impact(&ctx, &info, &non_visual, None);
+        for p in 0..4 {
+            assert_eq!(view.revisions.of(p), rev_after_comment[p], "non-visual edit leaves page {p} untouched");
+        }
+
+        let structural = EditImpact {
+            touched: TouchedPages::All,
+            base_visual_changed: true,
+            comment_visual_changed: false,
+            text_layer_changed: true,
+            structure_changed: true,
+            deleted_annotation: None,
+        };
+        view.apply_edit_impact(&ctx, &info, &structural, None);
+        for p in 0..4 {
+            assert_ne!(view.revisions.of(p), rev_after_comment[p], "structural edit bumps page {p}");
+        }
     }
 }

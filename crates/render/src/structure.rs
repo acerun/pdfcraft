@@ -33,6 +33,13 @@ pub(crate) trait Structure {
         self.get_object(id).and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_dict())
     }
 
+    /// Read a stream object's dictionary and raw (stored) byte length without copying the stream
+    /// payload when backed by the lazy COS reader.
+    fn stream_meta(&self, id: ObjectId) -> Result<(Dictionary, usize)> {
+        let s = self.get_object(id).and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_stream())?;
+        Ok((s.dict.clone(), s.content.len()))
+    }
+
     fn catalog(&self) -> Result<&Dictionary> {
         self.trailer().get(b"Root").and_then(Object::as_reference).and_then(|id| self.get_dictionary(id))
     }
@@ -144,9 +151,14 @@ pub(crate) struct LazyStructure {
 impl LazyStructure {
     pub(crate) fn new(bytes: Arc<Vec<u8>>, password: Option<&str>) -> std::result::Result<Self, String> {
         let source = Document::open_with_stream_limit(bytes, password, 256 << 20).map_err(|e| e.to_string())?;
+        Self::from_cos(source)
+    }
+
+    pub(crate) fn from_cos(cos: Document) -> std::result::Result<Self, String> {
+        let source = cos.with_stream_limit(256 << 20);
         // A file rebuilt because its last update has no `/Prev` is read here as rebuilt: the
         // renderer rebuilds it too, and the fallback reader would follow the cut-off chain.
-        if source.structure_repaired() && !source.rebuilt_unlinked_update() {
+        if source.base_structure_repaired() && !source.rebuilt_unlinked_update() {
             return Err("the structure requires compatibility repair".into());
         }
         let trailer = convert_dict(source.trailer(), 0).map_err(|e| e.to_string())?;
@@ -156,6 +168,11 @@ impl LazyStructure {
 
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_object_count(&self) -> usize {
+        self.objects.iter().filter(|(_, slot)| slot.get().is_some()).count()
     }
 }
 
@@ -171,7 +188,7 @@ impl Structure for LazyStructure {
     fn get_object(&self, id: ObjectId) -> Result<&Object> {
         let missing = || Error::ObjectNotFound(id);
         let slot = self.objects.binary_search_by_key(&id.0, |(n, _)| *n).ok().and_then(|i| self.objects.get(i)).ok_or_else(missing)?;
-        if self.source.generation(id.0) != id.1 {
+        if !self.source.reference_matches(id.0, id.1) {
             return Err(missing());
         }
         slot.1
@@ -184,6 +201,34 @@ impl Structure for LazyStructure {
             })
             .as_deref()
             .ok_or_else(missing)
+    }
+
+    /// Read a stream's dictionary and raw stored byte length directly from COS without
+    /// materializing a `lopdf::Stream` copy of `s.raw`.
+    fn stream_meta(&self, mut id: ObjectId) -> Result<(Dictionary, usize)> {
+        for _ in 0..128 {
+            let missing = || Error::ObjectNotFound(id);
+            if !self.source.reference_matches(id.0, id.1) {
+                return Err(missing());
+            }
+            match self.source.try_get(id.0).as_deref() {
+                Ok(CosObject::Stream(s)) => {
+                    let dict = convert_dict(&s.dict, 0).inspect_err(|_| {
+                        self.failed.store(true, Ordering::Relaxed);
+                    })?;
+                    return Ok((dict, s.raw.len()));
+                }
+                Ok(CosObject::Ref(next)) => {
+                    id = (next.num, next.generation);
+                }
+                Ok(_) => return Err(Error::ObjectType { expected: "Stream", found: "Other" }),
+                Err(_) => {
+                    self.failed.store(true, Ordering::Relaxed);
+                    return Err(missing());
+                }
+            }
+        }
+        Err(Error::ReferenceLimit)
     }
 }
 
@@ -237,6 +282,7 @@ fn convert(object: &CosObject, depth: usize) -> Result<Object> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::dictionary;
 
     /// A hostile page-tree /Count must not abort the process: lopdf's own `get_pages`
     /// pre-allocates by it (fuzz finding: /Count 4294967295 -> a 48 GiB allocation),
@@ -344,5 +390,76 @@ trailer
         let unused = view.catalog().unwrap().get(b"Uninspected").unwrap().as_array().unwrap();
         let last = unused.last().unwrap().as_reference().unwrap();
         assert!(matches!(view.get_dictionary(last).unwrap().get(b"Unused"), Ok(Object::Integer(299))));
+    }
+
+    #[test]
+    fn from_cos_reuses_document_and_matches_new() {
+        let mut source = nested_sparse_page_tree(false);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+        let shared = Arc::new(bytes);
+
+        let cos = Document::open(shared.clone()).unwrap();
+        let via_cos = LazyStructure::from_cos(cos).unwrap();
+        let via_new = LazyStructure::new(shared, None).unwrap();
+
+        assert_eq!(via_cos.page_ids(), via_new.page_ids());
+        assert_eq!(via_cos.trailer(), via_new.trailer());
+        assert_eq!(via_cos.encrypted(), via_new.encrypted());
+        for pid in via_cos.page_ids() {
+            assert_eq!(via_cos.get_dictionary(pid).unwrap(), via_new.get_dictionary(pid).unwrap());
+        }
+        assert!(!via_cos.failed());
+        assert!(!via_new.failed());
+    }
+
+    #[test]
+    fn stream_meta_avoids_copying_large_stream_payload() {
+        let mut source = lopdf::Document::with_version("1.7");
+        let payload = vec![b'Z'; 512 << 10];
+        let stream_id = source.add_object(lopdf::Stream::new(
+            lopdf::dictionary! {
+                "Type" => "EmbeddedFile",
+                "Subtype" => "application/octet-stream",
+                "Params" => lopdf::dictionary! { "Size" => payload.len() as i64 },
+            },
+            payload.clone(),
+        ));
+        let pages = source.new_object_id();
+        let page = source.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        source.objects.insert(pages, lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+        let catalog = source.add_object(lopdf::dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "ExtraStream" => stream_id,
+        });
+        source.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+
+        let eager = lopdf::Document::load_mem(&bytes).unwrap();
+        let cos = Document::open(Arc::new(bytes)).unwrap();
+        let lazy = LazyStructure::from_cos(cos).unwrap();
+
+        let (lazy_dict, lazy_len) = lazy.stream_meta(stream_id).unwrap();
+        let (eager_dict, eager_len) = eager.stream_meta(stream_id).unwrap();
+        assert_eq!(lazy_len, payload.len());
+        assert_eq!(lazy_len, eager_len);
+        assert_eq!(lazy_dict.get(b"Type").unwrap(), eager_dict.get(b"Type").unwrap());
+        assert_eq!(lazy_dict.get(b"Params").unwrap(), eager_dict.get(b"Params").unwrap());
+        assert!(!lazy.failed());
+
+        // The stream object slot must remain unmaterialized (no Vec<u8> copy of `s.raw`).
+        let slot = lazy.objects.binary_search_by_key(&stream_id.0, |(n, _)| *n).unwrap();
+        assert!(lazy.objects[slot].1.get().is_none(), "stream_meta must not materialize the lopdf::Stream copy");
+
+        // Non-stream and wrong-generation queries fail cleanly without marking the structure failed.
+        assert!(matches!(lazy.stream_meta(catalog), Err(Error::ObjectType { .. })));
+        assert!(matches!(lazy.stream_meta((stream_id.0, stream_id.1 + 1)), Err(Error::ObjectNotFound(_))));
+        assert!(!lazy.failed());
     }
 }

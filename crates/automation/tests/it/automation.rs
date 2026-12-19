@@ -1341,7 +1341,7 @@ fn destination_graph_fixture(depth: usize, count: usize) -> Vec<u8> {
 /// exactly `depth` single-child nodes, so this checks its leaf without a second general walker.
 fn assert_destination_state(a: &Automation, doc: u64, depth: usize, count: usize, deleted: bool) {
     use pdfcraft_cos::{Document, Object};
-    let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+    let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
     let parsed = Document::open(bytes).unwrap();
     let pages = pdfcraft_organize::pages(&parsed).unwrap();
     assert_eq!(pages.len(), if deleted { 2 } else { 3 });
@@ -2982,7 +2982,7 @@ fn comment_edit_rejects_zero_area_quads_without_changing_the_document() {
         .unwrap()
         .to_owned();
     let before = ok(&mut a, "comment_list", json!({ "doc": doc }));
-    let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+    let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
     let undo = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().can_undo().map(str::to_owned);
     let valid = json!([20, 140, 60, 140, 20, 156, 60, 156]);
     // Quarter-page coordinates keep the diagonal exactly collinear through the view's f32 transform.
@@ -2991,7 +2991,7 @@ fn comment_edit_rejects_zero_area_quads_without_changing_the_document() {
         assert!(result.is_err(), "zero-area range was accepted: {quads}: {result:?}");
         assert_eq!(ok(&mut a, "comment_list", json!({ "doc": doc })), before);
         let current = a.session().get(pdfcraft_engine::DocId(doc)).unwrap();
-        assert_eq!(current.bytes.as_ref(), bytes.as_ref(), "the entire compound edit was refused");
+        assert_eq!(current.working_bytes().as_ref(), bytes.as_ref(), "the entire compound edit was refused");
         assert_eq!(current.can_undo().map(str::to_owned), undo, "no undo step was added");
     }
     ok(&mut a, "comment_edit", json!({ "doc": doc, "id": id, "find": "Page" }));
@@ -6297,7 +6297,7 @@ fn image_signature_preview_layers_are_read_only_and_survive_encrypted_save() {
         let before = ok(&mut a, "doc_info", json!({ "doc": doc }));
         let d = a.session().docs().iter().find(|d| d.id.0 == doc).unwrap();
         let generation = d.edit_generation();
-        let bytes = d.bytes.clone();
+        let bytes = d.working_bytes();
         let output = a.call("comment_image_preview", &json!({ "doc": doc, "page": 1, "index": 2, "dpi": 72 })).unwrap();
         let [Content::Json(meta), Content::Png { data: background, .. }] = output.as_slice() else { panic!("labeled background layer") };
         let image = a.call("comment_image_preview", &json!({ "doc": doc, "page": 1, "index": 2, "layer": "image" })).unwrap();
@@ -6315,7 +6315,7 @@ fn image_signature_preview_layers_are_read_only_and_survive_encrypted_save() {
         assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), before);
         let d = a.session().docs().iter().find(|d| d.id.0 == doc).unwrap();
         assert_eq!(d.edit_generation(), generation);
-        assert!(std::sync::Arc::ptr_eq(&bytes, &d.bytes));
+        assert!(std::sync::Arc::ptr_eq(&bytes, &d.working_bytes()));
         assert!(d.image_signature_preview(0, 1).unwrap().unwrap().render_background(f32::NAN).is_err());
         assert!(d.image_signature_preview(0, 999).is_err());
     }
@@ -6906,7 +6906,7 @@ fn redact_apply_refuses_unreadable_annotations_then_recovers_through_tools() {
             ok(&mut a, "doc_save", json!({ "doc": doc, "path": "pending.pdf", "full": true }));
             let state = |a: &Automation| {
                 let d = a.session().get(pdfcraft_engine::DocId(doc)).unwrap();
-                (d.bytes.clone(), d.dirty, d.edit_generation(), d.can_undo().map(str::to_owned), d.can_redo().map(str::to_owned))
+                (d.working_bytes(), d.dirty, d.edit_generation(), d.can_undo().map(str::to_owned), d.can_redo().map(str::to_owned))
             };
             let before = state(&a);
             let pending = std::fs::read(dir.join("pending.pdf")).unwrap();
@@ -7761,7 +7761,7 @@ fn large_added_image_rotations_keep_orientation_and_undo() {
         ok(&mut a, "doc_save", json!({ "doc": doc, "path": format!("initial-{initial}.pdf") }));
         let state = |a: &Automation| {
             let d = a.session().get(pdfcraft_engine::DocId(doc)).unwrap();
-            (d.bytes.clone(), d.dirty, d.edit_generation(), d.can_undo().map(str::to_owned), d.can_redo().map(str::to_owned))
+            (d.working_bytes(), d.dirty, d.edit_generation(), d.can_undo().map(str::to_owned), d.can_redo().map(str::to_owned))
         };
         let saved = state(&a);
         assert!(!saved.1 && saved.4.is_some(), "a clean document with a redo step");
@@ -13265,7 +13265,7 @@ mod close_argument_tests {
             let list = ok(&mut a, "doc_list", json!({}));
             let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
             let text = ok(&mut a, "text_extract", json!({ "doc": doc }));
-            let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+            let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
             for invalid in [json!("false"), json!(0), json!([]), json!({})] {
                 let error = a.call("doc_close", &json!({ "doc": doc, "discard_changes": invalid })).unwrap_err();
                 assert!(matches!(error, ToolError::InvalidArgs(ref message) if message == "discard_changes must be true or false"));
@@ -13273,7 +13273,7 @@ mod close_argument_tests {
                 assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), info);
                 assert_eq!(ok(&mut a, "text_extract", json!({ "doc": doc })), text);
                 let current = a.session().get(pdfcraft_engine::DocId(doc)).unwrap();
-                assert_eq!(current.bytes, bytes);
+                assert_eq!(current.working_bytes(), bytes);
                 assert_eq!(current.dirty, dirty);
                 assert_eq!(std::fs::read(dir.0.join("a.pdf")).unwrap(), source);
                 assert_eq!(std::fs::read(dir.0.join("b.pdf")).unwrap(), other_source);
@@ -13304,13 +13304,13 @@ mod close_argument_tests {
         ok(&mut a, "doc_set_info", json!({ "doc": doc, "key": "Title", "value": "Unsaved title" }));
         let before = ok(&mut a, "doc_list", json!({}));
         let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
-        let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+        let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
         for args in [json!({ "doc": doc }), json!({ "doc": doc, "discard_changes": null }), json!({ "doc": doc, "discard_changes": false })] {
             let error = a.call("doc_close", &args).unwrap_err();
             assert!(matches!(error, ToolError::Failed(ref message) if message.contains("unsaved changes")));
             assert_eq!(ok(&mut a, "doc_list", json!({})), before);
             assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), info);
-            assert_eq!(a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes, bytes);
+            assert_eq!(a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes(), bytes);
         }
         assert_eq!(ok(&mut a, "doc_close", json!({ "doc": doc, "discard_changes": true }))["closed"], doc);
         assert!(a.session().get(pdfcraft_engine::DocId(doc)).is_none());
@@ -13368,7 +13368,7 @@ mod combine_argument_tests {
         let list = ok(&mut a, "doc_list", json!({}));
         let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
         let text = page_text(&mut a, doc);
-        let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+        let bytes = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
         for invalid in [json!(1), json!(true), json!({ "page": 1 }), json!(["1"])] {
             for (index, pages) in [json!([invalid, null]), json!([null, invalid])].into_iter().enumerate() {
                 for out in ["combined.pdf", "not-created.pdf"] {
@@ -13381,7 +13381,7 @@ mod combine_argument_tests {
                     assert_eq!(ok(&mut a, "doc_list", json!({})), list);
                     assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), info);
                     assert_eq!(page_text(&mut a, doc), text);
-                    assert_eq!(a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes, bytes);
+                    assert_eq!(a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes(), bytes);
                     assert_eq!(std::fs::read(dir.0.join("a.pdf")).unwrap(), first);
                     assert_eq!(std::fs::read(dir.0.join("b.pdf")).unwrap(), second);
                 }
@@ -16792,7 +16792,7 @@ fn mixed_script_tools_normalize_but_undo_restores_the_exact_mixture() {
         let paragraph =
             |a: &mut Automation| ok(a, "text_paragraphs", json!({"doc":doc,"page":1}))["paragraphs"][0]["editor_text"].as_str().unwrap().to_owned();
         assert_eq!(paragraph(&mut a), mixed);
-        let before = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.clone();
+        let before = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes();
         let args = json!({"doc":doc,"page":1,"paragraph":1,"script":script});
         let once = ok(&mut a, "text_script", args.clone());
         assert_eq!(once["paragraph"]["text"], uniform);
@@ -16805,7 +16805,7 @@ fn mixed_script_tools_normalize_but_undo_restores_the_exact_mixture() {
         ok(&mut a, "edit_undo", json!({"doc":doc}));
         assert_eq!(paragraph(&mut a), mixed, "Undo restores the exact initial Unicode mixture");
         assert_eq!(
-            a.session().get(pdfcraft_engine::DocId(doc)).unwrap().bytes.as_ref(),
+            a.session().get(pdfcraft_engine::DocId(doc)).unwrap().working_bytes().as_ref(),
             before.as_ref(),
             "Undo also restores the exact prior document bytes"
         );

@@ -14,7 +14,7 @@
 //!   monotonically, enforcing cross-user reply protection on deletion, and validating XML before
 //!   returning bytes to write.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
@@ -23,7 +23,7 @@ use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 
 use crate::DataError;
 use crate::common::{check_form_xml_depth, csv, el_text, esc, hex, n, nums_of, parse_form_xml, parse_hex, text_of};
-use crate::xfdf::{LOCKED, add_popup, annot_from_xml, annotation_names, find_by_name, format_attrs, is_field, place};
+use crate::xfdf::{LOCKED, add_popup, annot_from_xml, format_attrs, is_field, place};
 
 /// XML namespace used by `<m:reviewInfo>` channel headers.
 pub const REVIEW_NS: &str = "http://ns.adobe.com/Acrobat/RSS/Reviews/";
@@ -212,12 +212,16 @@ impl SyncTracker {
     /// Snapshot the document's pre-existing annotation `/NM` -> `/T` map at open time.
     pub fn from_document(doc: &Document) -> Self {
         let mut initial_embedded = HashMap::new();
-        for p in pdfcraft_model::pages(doc) {
-            let annots = p.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+        for page_ref in pdfcraft_annot::page_refs(doc).unwrap_or_default() {
+            let page_obj = doc.get(page_ref);
+            let Some(annots_val) = page_obj.as_dict().and_then(|d| d.get(b"Annots")) else { continue };
+            let annots_obj = doc.resolve(annots_val);
+            let Some(annots) = annots_obj.as_array() else { continue };
             for a in annots {
-                let Some(d) = doc.resolve(&a).as_dict().cloned() else { continue };
-                if let Some(nm) = text_of(doc, &d, b"NM").filter(|s| !s.is_empty()) {
-                    let author = text_of(doc, &d, b"T").unwrap_or_default();
+                let obj = doc.resolve(a);
+                let Some(d) = obj.as_dict() else { continue };
+                if let Some(nm) = text_of(doc, d, b"NM").filter(|s| !s.is_empty()) {
+                    let author = text_of(doc, d, b"T").unwrap_or_default();
                     initial_embedded.insert(nm, author);
                 }
             }
@@ -244,6 +248,10 @@ pub struct SyncPullReport {
     pub remote_mine: HashSet<String>,
     pub mine_fingerprints: HashMap<String, String>,
     pub warnings: Vec<String>,
+    /// 0-based page indices where at least one annotation was added, updated, or removed.
+    pub touched_pages: BTreeSet<usize>,
+    /// 0-based page indices where a glyph-bearing (`FreeText`) annotation was added, updated, or removed.
+    pub glyph_bearing_pages: BTreeSet<usize>,
 }
 
 /// Pending local comment changes relative to the last synced/published state.
@@ -1217,15 +1225,22 @@ fn parse_review_files(files: &[ReviewFileInput], report: &mut SyncPullReport) ->
     (parsed_trees, any_file_error)
 }
 
+fn item_uuid(item_el: &craft_xml::El) -> Option<String> {
+    let (annot_el, _, _) = find_annot_element(item_el)?;
+    if let Some(name) = annot_el.attr("name").filter(|s| !s.is_empty()) {
+        return Some(name.to_owned());
+    }
+    let guid = item_el.child(craft_xml::Local("guid")).map(|e| e.text().trim().to_owned()).unwrap_or_default();
+    guid_fallback_uuid(&guid)
+}
+
 fn collect_server_uuids(parsed_trees: &[(String, bool, craft_xml::El)]) -> HashSet<String> {
     let mut seen = HashSet::new();
-    for (filename, is_mine, root) in parsed_trees {
+    for (_, _, root) in parsed_trees {
         let Some(channel) = root.child(craft_xml::Local("channel")) else { continue };
         for item_el in channel.children(craft_xml::Local("item")) {
-            if let Some(parsed) = parse_item_element(item_el, filename, *is_mine)
-                && !parsed.uuid.is_empty()
-            {
-                seen.insert(parsed.uuid);
+            if let Some(uuid) = item_uuid(item_el) {
+                seen.insert(uuid);
             }
         }
     }
@@ -1264,6 +1279,7 @@ fn maybe_remove_before_replace(
     uuid: &str,
     target_page: usize,
     existing_fp: &HashMap<String, (ObjRef, usize, String)>,
+    report: &mut SyncPullReport,
 ) -> Result<Option<ObjRef>, DataError> {
     if uuid.is_empty() {
         return Ok(None);
@@ -1277,7 +1293,13 @@ fn maybe_remove_before_replace(
     if old_page != target_page || is_annot_locked(doc, old_ref) {
         let mut single = HashSet::new();
         single.insert(uuid.to_owned());
-        let _ = remove_annotations_by_nm(doc, pages, &single)?;
+        let removed = match pages.get(old_page).copied() {
+            Some(old_page_ref) => remove_annotations_on_page(doc, old_page_ref, old_page, &single, report)?,
+            None => 0,
+        };
+        if removed == 0 {
+            let _ = remove_annotations_by_nm(doc, pages, &single, report)?;
+        }
         return Ok(Some(old_ref));
     }
     Ok(None)
@@ -1356,6 +1378,13 @@ fn build_annot_dict_for_item(doc: &mut Document, item: &ItemPlacement<'_>, appea
     Some(dict)
 }
 
+fn is_existing_freetext_on_page(doc: &Document, existing_fp: &HashMap<String, (ObjRef, usize, String)>, uuid: &str, page: usize) -> bool {
+    !uuid.is_empty()
+        && existing_fp.get(uuid).is_some_and(|(r, old_page, _)| {
+            *old_page == page && doc.get(*r).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"FreeText".as_slice()))
+        })
+}
+
 fn sync_single_item(
     doc: &mut Document,
     item_el: &craft_xml::El,
@@ -1383,7 +1412,8 @@ fn sync_single_item(
     let Some(dict) = build_annot_dict_for_item(doc, &placement, &mut state.appearance_budget) else { return Ok(()) };
 
     let existed_before = !parsed.uuid.is_empty() && state.existing_fp.contains_key(&parsed.uuid);
-    let replaced_old_ref = maybe_remove_before_replace(doc, state.pages, &parsed.uuid, parsed.page, &state.existing_fp)?;
+    let old_was_freetext_same_page = is_existing_freetext_on_page(doc, &state.existing_fp, &parsed.uuid, parsed.page);
+    let replaced_old_ref = maybe_remove_before_replace(doc, state.pages, &parsed.uuid, parsed.page, &state.existing_fp, &mut state.report)?;
 
     let obj_ref = place(doc, page_ref, dict)?;
     state.later_irt.remove(&obj_ref);
@@ -1402,6 +1432,10 @@ fn sync_single_item(
         add_popup(doc, page_ref, obj_ref, &rect, pop.attr("open") == Some("yes"))?;
     }
 
+    state.report.touched_pages.insert(parsed.page);
+    if subtype == "FreeText" || old_was_freetext_same_page {
+        state.report.glyph_bearing_pages.insert(parsed.page);
+    }
     if !parsed.uuid.is_empty() {
         if is_mine {
             state.placed_mine.push((parsed.uuid, obj_ref, parsed.page, item_fp));
@@ -1417,52 +1451,71 @@ fn sync_single_item(
     Ok(())
 }
 
-fn relink_replaced_irt(doc: &mut Document, pages: &[ObjRef], replaced_refs: &HashMap<ObjRef, ObjRef>) -> Result<(), DataError> {
+fn relink_replaced_irt(
+    doc: &mut Document,
+    pages: &[ObjRef],
+    replaced_refs: &HashMap<ObjRef, ObjRef>,
+    report: &mut SyncPullReport,
+) -> Result<(), DataError> {
     if replaced_refs.is_empty() {
         return Ok(());
     }
-    let mut updates: Vec<(ObjRef, ObjRef)> = Vec::new();
-    for &page_ref in pages {
-        let annots: Vec<Object> = doc
-            .get(page_ref)
-            .as_dict()
-            .and_then(|p| p.get(b"Annots").cloned())
-            .map(|a| doc.resolve(&a))
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default();
+    let mut updates: Vec<(usize, ObjRef, ObjRef)> = Vec::new();
+    for (pi, &page_ref) in pages.iter().enumerate() {
+        let page_obj = doc.get(page_ref);
+        let Some(annots_val) = page_obj.as_dict().and_then(|p| p.get(b"Annots")) else { continue };
+        let annots_obj = doc.resolve(annots_val);
+        let Some(annots) = annots_obj.as_array() else { continue };
         for a in annots {
             let Some(annot_ref) = a.as_ref() else { continue };
             let obj = doc.get(annot_ref);
             let Some(irt_ref) = obj.as_dict().and_then(|d| d.get(b"IRT")).and_then(Object::as_ref) else { continue };
             if let Some(&new_parent) = replaced_refs.get(&irt_ref) {
-                updates.push((annot_ref, new_parent));
+                updates.push((pi, annot_ref, new_parent));
             }
         }
     }
-    for (annot_ref, new_parent) in updates {
+    for (pi, annot_ref, new_parent) in updates {
         doc.update_dict(annot_ref, |d| d.set(b"IRT".to_vec(), Object::Ref(new_parent)))?;
+        report.touched_pages.insert(pi);
     }
     Ok(())
 }
 
-fn record_placed_mine_fingerprints(doc: &Document, placed_mine: Vec<(String, ObjRef, usize, String)>, report: &mut SyncPullReport) {
+fn record_placed_mine_fingerprints(
+    doc: &Document,
+    placed_mine: Vec<(String, ObjRef, usize, String)>,
+    existing_fp: &HashMap<String, (ObjRef, usize, String)>,
+    by_name: &HashMap<String, ObjRef>,
+    report: &mut SyncPullReport,
+) {
     if placed_mine.is_empty() {
         return;
     }
-    let pages = pdfcraft_model::pages(doc);
-    let names = annotation_names(doc, &pages, None);
+    let mut ref_to_nm: HashMap<ObjRef, &str> = HashMap::with_capacity(existing_fp.len() + by_name.len());
+    for (nm, (obj_ref, _, _)) in existing_fp {
+        ref_to_nm.insert(*obj_ref, nm.as_str());
+    }
+    for (nm, &obj_ref) in by_name {
+        ref_to_nm.insert(obj_ref, nm.as_str());
+    }
     for (uuid, obj_ref, page, fallback_fp) in placed_mine {
         let obj = doc.get(obj_ref);
         let fp = obj.as_dict().map_or(fallback_fp, |d| {
-            let irt_nm = d.get(b"IRT").and_then(Object::as_ref).and_then(|p| names.get(&p)).map(String::as_str);
-            annot_fingerprint_from_dict(doc, page, d, irt_nm)
+            let irt_ref = d.get(b"IRT").and_then(Object::as_ref);
+            if let Some(irt_nm) = irt_ref.and_then(|p| ref_to_nm.get(&p).copied()) {
+                annot_fingerprint_from_dict(doc, page, d, Some(irt_nm))
+            } else {
+                let fallback = irt_ref.and_then(|p| doc.get(p).as_dict().and_then(|pd| text_of(doc, pd, b"NM"))).filter(|s| !s.is_empty());
+                annot_fingerprint_from_dict(doc, page, d, fallback.as_deref())
+            }
         });
         record_tracked_item(report, &uuid, true, fp);
     }
 }
 
 fn sync_from_review_files_into(doc: &mut Document, files: &[ReviewFileInput], tracker: &SyncTracker) -> Result<SyncPullReport, DataError> {
-    let pages: Vec<ObjRef> = pdfcraft_model::pages(doc).iter().map(|p| p.obj).collect();
+    let pages: Vec<ObjRef> = pdfcraft_annot::page_refs(doc).unwrap_or_default();
     let mut report = SyncPullReport::default();
 
     let (parsed_trees, any_file_error) = parse_review_files(files, &mut report);
@@ -1471,18 +1524,18 @@ fn sync_from_review_files_into(doc: &mut Document, files: &[ReviewFileInput], tr
         report.remote_others = tracker.remote_others.clone();
         report.remote_mine = tracker.remote_mine.clone();
         report.mine_fingerprints = tracker.mine_fingerprints.clone();
-    } else {
+    } else if !tracker.remote_others.is_empty() || !tracker.remote_mine.is_empty() {
         let seen_server_uuids = collect_server_uuids(&parsed_trees);
         let to_remove: HashSet<String> = tracker.previously_synced().difference(&seen_server_uuids).cloned().collect();
         if !to_remove.is_empty() {
-            report.removed = remove_annotations_by_nm(doc, &pages, &to_remove)?;
+            report.removed = remove_annotations_by_nm(doc, &pages, &to_remove, &mut report)?;
         }
     }
 
     let mut state = SyncPassState {
         pages: &pages,
         tracker,
-        existing_fp: existing_annotation_fingerprints(doc),
+        existing_fp: existing_annotation_fingerprints(doc, &pages),
         by_name: HashMap::new(),
         later_irt: HashMap::new(),
         replaced_refs: HashMap::new(),
@@ -1501,62 +1554,88 @@ fn sync_from_review_files_into(doc: &mut Document, files: &[ReviewFileInput], tr
     }
 
     // Wire cross-reviewer `/IRT` references after every annotation is placed.
+    // `state.by_name` and `state.existing_fp` together cover every indirect annotation with a
+    // non-empty `/NM` in `doc`, avoiding O(R * pages) rescans even for orphaned replies.
     for (r, irt) in state.later_irt {
-        if let Some(parent) = state.by_name.get(&irt).copied().or_else(|| find_by_name(doc, &irt)) {
+        if let Some(parent) = state.by_name.get(&irt).copied().or_else(|| state.existing_fp.get(&irt).map(|(obj_ref, _, _)| *obj_ref)) {
             doc.update_dict(r, |d| d.set(b"IRT".to_vec(), Object::Ref(parent)))?;
         }
     }
-    relink_replaced_irt(doc, &pages, &state.replaced_refs)?;
-    record_placed_mine_fingerprints(doc, state.placed_mine, &mut state.report);
+    relink_replaced_irt(doc, &pages, &state.replaced_refs, &mut state.report)?;
+    record_placed_mine_fingerprints(doc, state.placed_mine, &state.existing_fp, &state.by_name, &mut state.report);
 
     Ok(state.report)
 }
 
-fn existing_annotation_fingerprints(doc: &Document) -> HashMap<String, (ObjRef, usize, String)> {
-    let pages = pdfcraft_model::pages(doc);
-    let names = annotation_names(doc, &pages, None);
+fn existing_annotation_fingerprints(doc: &Document, pages: &[ObjRef]) -> HashMap<String, (ObjRef, usize, String)> {
     let mut out = HashMap::new();
-    for (pi, p) in pages.iter().enumerate() {
-        let annots = p.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    for (pi, &page_ref) in pages.iter().enumerate() {
+        let page_obj = doc.get(page_ref);
+        let Some(annots_val) = page_obj.as_dict().and_then(|p| p.get(b"Annots")) else { continue };
+        let annots_obj = doc.resolve(annots_val);
+        let Some(annots) = annots_obj.as_array() else { continue };
         for a in annots {
             let Some(r) = a.as_ref() else { continue };
-            let Some(d) = doc.get(r).as_dict().cloned() else { continue };
-            let Some(nm) = text_of(doc, &d, b"NM").filter(|s| !s.is_empty()) else { continue };
-            let irt_nm = d.get(b"IRT").and_then(Object::as_ref).and_then(|p| names.get(&p)).map(String::as_str);
-            let fp = annot_fingerprint_from_dict(doc, pi, &d, irt_nm);
+            let obj = doc.get(r);
+            let Some(d) = obj.as_dict() else { continue };
+            let Some(nm) = text_of(doc, d, b"NM").filter(|s| !s.is_empty()) else { continue };
+            let irt_nm = d
+                .get(b"IRT")
+                .and_then(Object::as_ref)
+                .and_then(|p| doc.get(p).as_dict().and_then(|pd| text_of(doc, pd, b"NM")))
+                .filter(|s| !s.is_empty());
+            let fp = annot_fingerprint_from_dict(doc, pi, d, irt_nm.as_deref());
             out.insert(nm, (r, pi, fp));
         }
     }
     out
 }
 
-fn remove_annotations_by_nm(doc: &mut Document, pages: &[ObjRef], target_nms: &HashSet<String>) -> Result<usize, DataError> {
-    let mut removed_count = 0usize;
-    for &page_ref in pages {
-        let annots: Vec<Object> = doc
-            .get(page_ref)
-            .as_dict()
-            .and_then(|p| p.get(b"Annots").cloned())
-            .map(|a| doc.resolve(&a))
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default();
-        if annots.is_empty() {
-            continue;
+fn remove_annotations_on_page(
+    doc: &mut Document,
+    page_ref: ObjRef,
+    page_idx: usize,
+    target_nms: &HashSet<String>,
+    report: &mut SyncPullReport,
+) -> Result<usize, DataError> {
+    let annots: Vec<Object> = {
+        let page_obj = doc.get(page_ref);
+        let Some(annots_val) = page_obj.as_dict().and_then(|p| p.get(b"Annots")) else {
+            return Ok(0);
+        };
+        let annots_obj = doc.resolve(annots_val);
+        let Some(arr) = annots_obj.as_array() else {
+            return Ok(0);
+        };
+        if arr.is_empty() {
+            return Ok(0);
         }
-        let mut removed_refs: HashSet<ObjRef> = HashSet::new();
-        let mut kept: Vec<Object> = Vec::with_capacity(annots.len());
-        for a in annots {
-            let held = a.as_ref().map(|r| doc.get(r));
-            let dict = held.as_deref().and_then(Object::as_dict);
-            let matched = dict.and_then(|d| text_of(doc, d, b"NM")).is_some_and(|nm| target_nms.contains(&nm));
-            if matched {
-                if let Some(r) = a.as_ref() {
-                    removed_refs.insert(r);
-                }
-                removed_count += 1;
-            } else {
-                kept.push(a);
+        arr.clone()
+    };
+    let mut removed_count = 0usize;
+    let mut removed_refs: HashSet<ObjRef> = HashSet::new();
+    let mut removed_glyph_bearing = false;
+    let mut kept: Vec<Object> = Vec::with_capacity(annots.len());
+    for a in annots {
+        let held = a.as_ref().map(|r| doc.get(r));
+        let dict = held.as_deref().and_then(Object::as_dict);
+        let matched = dict.and_then(|d| text_of(doc, d, b"NM")).is_some_and(|nm| target_nms.contains(&nm));
+        if matched {
+            if dict.is_some_and(|d| d.name(b"Subtype") == Some(b"FreeText".as_slice())) {
+                removed_glyph_bearing = true;
             }
+            if let Some(r) = a.as_ref() {
+                removed_refs.insert(r);
+            }
+            removed_count += 1;
+        } else {
+            kept.push(a);
+        }
+    }
+    if removed_count > 0 {
+        report.touched_pages.insert(page_idx);
+        if removed_glyph_bearing {
+            report.glyph_bearing_pages.insert(page_idx);
         }
         if !removed_refs.is_empty() {
             // Also drop Popups whose `/Parent` was removed.
@@ -1565,8 +1644,21 @@ fn remove_annotations_by_nm(doc: &mut Document, pages: &[ObjRef], target_nms: &H
                 let Some(d) = held.as_dict() else { return true };
                 d.name(b"Subtype") != Some(b"Popup".as_slice()) || d.reference(b"Parent").is_none_or(|p| !removed_refs.contains(&p))
             });
-            doc.update_dict(page_ref, |p| p.set(b"Annots".to_vec(), Object::Array(kept)))?;
         }
+        doc.update_dict(page_ref, |p| p.set(b"Annots".to_vec(), Object::Array(kept)))?;
+    }
+    Ok(removed_count)
+}
+
+fn remove_annotations_by_nm(
+    doc: &mut Document,
+    pages: &[ObjRef],
+    target_nms: &HashSet<String>,
+    report: &mut SyncPullReport,
+) -> Result<usize, DataError> {
+    let mut removed_count = 0usize;
+    for (pi, &page_ref) in pages.iter().enumerate() {
+        removed_count += remove_annotations_on_page(doc, page_ref, pi, target_nms, report)?;
     }
     Ok(removed_count)
 }
@@ -1615,27 +1707,41 @@ fn collect_owned_annotations(
     tracker: &SyncTracker,
     existing_server_mine: Option<&HashSet<String>>,
 ) -> Vec<OwnedAnnot> {
-    let pages = pdfcraft_model::pages(doc);
-    let names = annotation_names(doc, &pages, None);
+    let pages = pdfcraft_annot::page_refs(doc).unwrap_or_default();
     let mut out = Vec::new();
-    for (pi, p) in pages.iter().enumerate() {
-        let mb = nums_of(doc, p.dict.get(b"MediaBox"));
-        let page_width = if mb.len() == 4 { (mb[2] - mb[0]).abs().max(1.0) } else { 612.0 };
-        let annots = p.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    for (pi, &page_ref) in pages.iter().enumerate() {
+        let page_obj = doc.get(page_ref);
+        let Some(page_dict) = page_obj.as_dict() else { continue };
+        let Some(annots_val) = page_dict.get(b"Annots") else { continue };
+        let annots_obj = doc.resolve(annots_val);
+        let Some(annots) = annots_obj.as_array() else { continue };
+        if annots.is_empty() {
+            continue;
+        }
+        let mut page_width: Option<f64> = None;
         for a in annots {
-            let Some(d) = doc.resolve(&a).as_dict().cloned() else { continue };
+            let held = a.as_ref().map(|r| doc.get(r));
+            let Some(d) = held.as_deref().unwrap_or(a).as_dict() else { continue };
             let Some(sub) = d.name(b"Subtype") else { continue };
             let Some((_, tag)) = SUBTYPES.iter().find(|(s, _)| s.as_bytes() == sub) else { continue };
-            let Some(nm) = a.as_ref().and_then(|r| names.get(&r)).cloned().or_else(|| text_of(doc, &d, b"NM")).filter(|s| !s.is_empty()) else {
+            let Some(nm) = text_of(doc, d, b"NM").filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let author = text_of(doc, &d, b"T").unwrap_or_default();
+            let author = text_of(doc, d, b"T").unwrap_or_default();
             if !is_owned_by_me(&nm, &author, identity, tracker, existing_server_mine) {
                 continue;
             }
-            let in_reply_to = d.get(b"IRT").and_then(Object::as_ref).and_then(|r| names.get(&r)).cloned();
-            let fingerprint = annot_fingerprint_from_dict(doc, pi, &d, in_reply_to.as_deref());
-            out.push(OwnedAnnot { uuid: nm, page: pi, page_width, tag, subtype: sub.to_vec(), dict: d, in_reply_to, fingerprint });
+            let width = *page_width.get_or_insert_with(|| {
+                let mb = nums_of(doc, page_dict.get(b"MediaBox"));
+                if mb.len() == 4 { (mb[2] - mb[0]).abs().max(1.0) } else { 612.0 }
+            });
+            let in_reply_to = d
+                .get(b"IRT")
+                .and_then(Object::as_ref)
+                .and_then(|r| doc.get(r).as_dict().and_then(|pd| text_of(doc, pd, b"NM")))
+                .filter(|s| !s.is_empty());
+            let fingerprint = annot_fingerprint_from_dict(doc, pi, d, in_reply_to.as_deref());
+            out.push(OwnedAnnot { uuid: nm, page: pi, page_width: width, tag, subtype: sub.to_vec(), dict: d.clone(), in_reply_to, fingerprint });
         }
     }
     out
@@ -2421,6 +2527,7 @@ mod tests {
     use pdfcraft_cos::{SaveOptions, write_full};
 
     use super::*;
+    use crate::xfdf::find_by_name;
 
     fn blank_pdf_with_review(js: Option<&str>) -> Document {
         let mut doc = Document::new_empty();
@@ -3220,5 +3327,68 @@ mod tests {
         let xml = plan.xml.expect("must emit XML");
         assert!(xml.contains("<m:contents>Callout box text</m:contents>"), "FreeText must emit <m:contents>: {xml}");
         assert!(xml.contains(r#"<m:popup open="yes" rect="#), "open popup must emit open=\"yes\": {xml}");
+    }
+
+    #[test]
+    fn pull_tracks_touched_and_glyph_bearing_pages_and_links_existing_parents() {
+        let mut doc = blank_pdf_with_review(None);
+        // Embed an existing parent on page 0 directly in the PDF (absent from the XML files).
+        let note = Shape::Note { at: [40.0, 500.0], icon: NoteIcon::Comment };
+        add_annotation(
+            &mut doc,
+            &NewAnnotation { page: 0, style: Style::default_for(&note), shape: note, contents: "Embedded parent".into(), author: "Lead".into() },
+            &Meta { date: Some("D:20261218100000+08'00'".into()), id: "embedded-parent".into() },
+        )
+        .unwrap();
+
+        let xml_v1 = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Alice</title>
+<item><guid>0-reply-to-embedded</guid><author>Alice</author><description>Reply to embedded</description><pubDate>Fri, 18 Dec 2026 10:01:00 +08:00</pubDate>
+<m:text inreplyto="embedded-parent" name="reply-to-embedded" page="0" rect="40,500,64,524" reftype="R" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+<item><guid>1-ft-1</guid><author>Alice</author><description>Box text</description><pubDate>Fri, 18 Dec 2026 10:02:00 +08:00</pubDate>
+<m:freetext name="ft-1" page="1" rect="50,600,200,660" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"><m:contents>Box text</m:contents></m:freetext></item>
+</channel></rss>"##;
+        let rep1 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: xml_v1.into(), is_mine: false }],
+            &SyncTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(rep1.added, 2);
+        assert_eq!(rep1.touched_pages, BTreeSet::from([0, 1]));
+        assert_eq!(rep1.glyph_bearing_pages, BTreeSet::from([1]));
+        let list = summaries(&doc);
+        let parent = list.iter().find(|s| s.name.as_deref() == Some("embedded-parent")).unwrap();
+        let reply = list.iter().find(|s| s.name.as_deref() == Some("reply-to-embedded")).unwrap();
+        assert_eq!(reply.parent, Some((parent.page, parent.index)));
+
+        // Move `ft-1` from page 1 to page 0: both old page (1) and new page (0) are touched & glyph-bearing.
+        let tracker = SyncTracker { remote_others: rep1.remote_others.clone(), ..Default::default() };
+        let xml_v2 = xml_v1.replace(r#"name="ft-1" page="1""#, r#"name="ft-1" page="0""#);
+        let rep2 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: xml_v2, is_mine: false }],
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(rep2.updated, 1);
+        assert_eq!(rep2.touched_pages, BTreeSet::from([0, 1]));
+        assert_eq!(rep2.glyph_bearing_pages, BTreeSet::from([0, 1]));
+
+        // Remove `ft-1` on the server: page 0 is touched & glyph-bearing.
+        let xml_v3 = r##"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>Alice</title>
+<item><guid>0-reply-to-embedded</guid><author>Alice</author><description>Reply to embedded</description><pubDate>Fri, 18 Dec 2026 10:01:00 +08:00</pubDate>
+<m:text inreplyto="embedded-parent" name="reply-to-embedded" page="0" rect="40,500,64,524" reftype="R" title="Alice" xmlns:m="http://ns.adobe.com/xfdf/"/></item>
+</channel></rss>"##;
+        let rep3 = sync_from_review_files_with_tracker(
+            &mut doc,
+            &[ReviewFileInput { filename: "alice.at.example.com.xml".into(), xml: xml_v3.into(), is_mine: false }],
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(rep3.removed, 1);
+        assert_eq!(rep3.touched_pages, BTreeSet::from([0]));
+        assert_eq!(rep3.glyph_bearing_pages, BTreeSet::from([0]));
     }
 }

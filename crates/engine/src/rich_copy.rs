@@ -228,7 +228,7 @@ mod tests {
 
     fn page_text(s: &Session, id: crate::DocId) -> Arc<pdfcraft_render::PageText> {
         let doc = s.get(id).unwrap();
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), Default::default());
+        let mut r = pdfcraft_render::PageRenderer::new(doc.working_bytes(), Default::default());
         let request = pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() };
         r.render(request).text.unwrap()
     }
@@ -382,7 +382,7 @@ mod tests {
         let bytes = Arc::new(pdfcraft_cos::write_full(&cos, &Default::default()).unwrap());
         let mut s = Session::new();
         let id = s.open("locked.pdf", None, bytes, None).unwrap();
-        let text = pdfcraft_render::PageText { glyphs: Vec::new(), line_of: Vec::new(), space_before: Vec::new(), truncated: false };
+        let text = pdfcraft_render::PageText::default();
         let err = s.get(id).unwrap().rich_copy(0, &text, &[]).unwrap_err();
         assert!(matches!(err, crate::EditError::NotPermitted(_)), "{err:?}");
     }

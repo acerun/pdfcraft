@@ -83,7 +83,7 @@ pub(crate) fn answer(rx: &Receiver<ControlResponse>) -> Reply {
 /// The text each page shows, in order, as the app's session holds it.
 fn page_texts(app: &PdfCraftApp) -> Vec<String> {
     let doc = app.session.get(app.views[0].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
@@ -2045,7 +2045,7 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
         ok(&mut h, &c, "ui.key", json!({"key": key, "modifiers": {"command": true}}));
         assert!(crate::support::shown_notice(&h).is_none(), "an unavailable history action must not ask to open the already-open document");
     }
-    let before = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
+    let before = h.state().session.get(h.state().views[0].id).unwrap().working_bytes();
     ok(&mut h, &c, "ui.set", json!({"key": "page", "value": "4"}));
     assert!(enabled(ok(&mut h, &c, "ui.commands", json!({})), "view.previous_view"));
     // The real rail button is accessible and invokes the same history, not the adjacent page.
@@ -2074,7 +2074,7 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
     h.state_mut().active = Some(0);
     ok(&mut h, &c, "ui.command", json!({"id": "view.previous_view"}));
     assert_eq!(h.state().views[0].current(), 0);
-    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes, before);
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().working_bytes(), before);
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
     let ctx_h = h.ctx.clone();
     h.state_mut().open_bytes(&ctx_h, "reopened.pdf", None, before.as_ref().clone()).unwrap();

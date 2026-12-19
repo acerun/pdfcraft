@@ -123,17 +123,22 @@ impl crate::Document {
     /// selected are skipped before any text is extracted from them.
     pub fn words_on_pages(&self, pages: &[usize]) -> Vec<pdfcraft_compare::Word> {
         let config = pdfcraft_render::RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() };
-        let mut r = pdfcraft_render::PageRenderer::new(self.bytes.clone(), config);
+        let mut r = self.page_renderer_for_bytes(config);
         let mut out = Vec::new();
-        for (page, info) in self.info.pages.iter().enumerate() {
-            if !pages.is_empty() && !pages.contains(&page) {
-                continue;
+        let _ = r.with_session(|session| {
+            for (page, info) in self.info.pages.iter().enumerate() {
+                if !pages.is_empty() && !pages.contains(&page) {
+                    continue;
+                }
+                let res = session.render(
+                    pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() },
+                    None,
+                );
+                if let Some(t) = res.text {
+                    out.extend(crate::js::page_words(&t, info).into_iter().map(|(text, rect)| pdfcraft_compare::Word { text, page, rect }));
+                }
             }
-            let res = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
-            if let Some(t) = res.text {
-                out.extend(crate::js::page_words(&t, info).into_iter().map(|(text, rect)| pdfcraft_compare::Word { text, page, rect }));
-            }
-        }
+        });
         out
     }
 }
@@ -202,32 +207,40 @@ impl Session {
         let a = self.get(old).ok_or(EditError::NoDocument)?;
         let b = self.get(new).ok_or(EditError::NoDocument)?;
         let renderer = |d: &crate::Document| {
-            pdfcraft_render::PageRenderer::new(
-                d.bytes.clone(),
-                pdfcraft_render::RenderConfig { password: d.password.as_deref().map(Arc::from), ..Default::default() },
-            )
+            d.page_renderer_for_bytes(pdfcraft_render::RenderConfig { password: d.password.as_deref().map(Arc::from), ..Default::default() })
         };
         let (mut ra, mut rb) = (renderer(a), renderer(b));
         let scale = dpi.clamp(18.0, 150.0) / 72.0;
         let mut out = Vec::new();
-        for (page, info) in b.info.pages.iter().enumerate().take(a.info.pages.len()) {
-            if !pages.is_empty() && !pages.contains(&page) {
-                continue;
-            }
-            let req = pdfcraft_render::RenderRequest { page, scale, ..Default::default() };
-            let (x, y) = (ra.render(req), rb.render(req));
-            let mut entry = VisualPage { page, regions: Vec::new(), similarity: None };
-            if x.error.is_none() && y.error.is_none() {
-                let (x, y) = ((&x.rgba[..], x.width, x.height), (&y.rgba[..], y.width, y.height));
-                entry.similarity = if score { pdfcraft_compare::structural_similarity(x, y) } else { None };
-                let s = y.1 as f32 / info.width.max(1e-3);
-                for r in pdfcraft_compare::visual_regions(y, x, 24) {
-                    let p = info.view_to_user(r[0] as f32 / s, r[1] as f32 / s);
-                    let q = info.view_to_user(r[2] as f32 / s, r[3] as f32 / s);
-                    entry.regions.push([p[0].min(q[0]) as f64, p[1].min(q[1]) as f64, p[0].max(q[0]) as f64, p[1].max(q[1]) as f64]);
+        let mut ran = false;
+        let _ = ra.with_session(|sa| {
+            let _ = rb.with_session(|sb| {
+                ran = true;
+                for (page, info) in b.info.pages.iter().enumerate().take(a.info.pages.len()) {
+                    if !pages.is_empty() && !pages.contains(&page) {
+                        continue;
+                    }
+                    let req = pdfcraft_render::RenderRequest { page, scale, ..Default::default() };
+                    let (x, y) = (sa.render(req, None), sb.render(req, None));
+                    let mut entry = VisualPage { page, regions: Vec::new(), similarity: None };
+                    if x.error.is_none() && y.error.is_none() {
+                        let (x, y) = ((&x.rgba[..], x.width, x.height), (&y.rgba[..], y.width, y.height));
+                        entry.similarity = if score { pdfcraft_compare::structural_similarity(x, y) } else { None };
+                        let s = y.1 as f32 / info.width.max(1e-3);
+                        for r in pdfcraft_compare::visual_regions(y, x, 24) {
+                            let p = info.view_to_user(r[0] as f32 / s, r[1] as f32 / s);
+                            let q = info.view_to_user(r[2] as f32 / s, r[3] as f32 / s);
+                            entry.regions.push([p[0].min(q[0]) as f64, p[1].min(q[1]) as f64, p[0].max(q[0]) as f64, p[1].max(q[1]) as f64]);
+                        }
+                    }
+                    out.push(entry);
                 }
+            });
+        });
+        if !ran {
+            for page in (0..a.info.pages.len().min(b.info.pages.len())).filter(|p| pages.is_empty() || pages.contains(p)) {
+                out.push(VisualPage { page, regions: Vec::new(), similarity: None });
             }
-            out.push(entry);
         }
         Ok(out)
     }

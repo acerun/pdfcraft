@@ -57,7 +57,7 @@ fn checkbox_and_multiple_documents_do_not_edit_pdf_state() {
         .map(|v| {
             let d = h.state().session.get(v.id).unwrap();
             (
-                d.bytes.clone(),
+                d.working_bytes(),
                 d.dirty,
                 d.can_undo().map(str::to_owned),
                 d.can_redo().map(str::to_owned),
@@ -88,7 +88,7 @@ fn checkbox_and_multiple_documents_do_not_edit_pdf_state() {
         h.run_steps(2);
         let d = h.state().session.get(h.state().views[tab].id).unwrap();
         assert_eq!(
-            (&d.bytes, d.dirty, d.can_undo(), d.can_redo()),
+            (&d.working_bytes(), d.dirty, d.can_undo(), d.can_redo()),
             (&before[tab].0, before[tab].1, before[tab].2.as_deref(), before[tab].3.as_deref())
         );
         assert_eq!(d.info.pages.iter().map(|p| (p.width, p.height, p.rotation)).collect::<Vec<_>>(), before[tab].4);

@@ -186,7 +186,7 @@ fn text_tool_deleting_a_draft_hides_the_old_added_glyphs_and_cancel_restores_the
             text: pdfcraft_engine::AddedText { rect: [40.0, 195.0, 240.0, 220.0], text: "Original glyphs".into(), size: 18.0, ..Default::default() },
         }
     ));
-    let bytes = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
+    let bytes = h.state().session.get(h.state().views[0].id).unwrap().working_bytes();
     assert!(h.execute("edit.edit_text"));
     h.run_steps(3);
     let point = at(&h, 45.0, 185.0);
@@ -206,7 +206,7 @@ fn text_tool_deleting_a_draft_hides_the_old_added_glyphs_and_cancel_restores_the
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOTS") {
         shot.save(format!("{dir}/cleared-added-text.png")).unwrap();
     }
-    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes, bytes, "previewing does not edit the document");
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().working_bytes(), bytes, "previewing does not edit the document");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     assert_eq!(texts(&h), ["Original glyphs"]);

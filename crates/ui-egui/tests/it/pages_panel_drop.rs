@@ -68,7 +68,7 @@ fn fixture(n: usize) -> Vec<u8> {
 
 fn texts_of(app: &PdfCraftApp, tab: usize) -> Vec<String> {
     let doc = app.session.get(app.views[tab].id).unwrap();
-    let mut r = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..r.page_count())
         .map(|p| {
             let out = r.render(RenderRequest { page: p, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
@@ -189,7 +189,7 @@ fn native_pages_panel_drop_outside_or_over_a_restricted_document_still_opens() {
                 "the Pages panel cannot insert into this document"
             );
         }
-        let before = h.state().session.get(h.state().views[original].id).unwrap().bytes.clone();
+        let before = h.state().session.get(h.state().views[original].id).unwrap().working_bytes();
         let thumb = panel_thumb_rect(&h, "Page 2");
         let target = if restricted { thumb.center() } else { egui::pos2(thumb.left() - 300.0, thumb.center().y) };
         h.hover_at(target);
@@ -197,7 +197,7 @@ fn native_pages_panel_drop_outside_or_over_a_restricted_document_still_opens() {
         support::input::drop_files(&mut h, [file]);
         support::wait_until(&mut h, "native PDF opened rather than inserted", |app| app.views.len() == count + 1 && app.password_prompt.is_none());
         assert_eq!(texts_of(h.state(), original), ["Page 1", "Page 2", "Page 3"]);
-        assert_eq!(h.state().session.get(h.state().views[original].id).unwrap().bytes.as_slice(), before.as_slice());
+        assert_eq!(h.state().session.get(h.state().views[original].id).unwrap().working_bytes().as_slice(), before.as_slice());
         assert_eq!(texts_of(h.state(), count), ["Inserted from disk"]);
     }
 }

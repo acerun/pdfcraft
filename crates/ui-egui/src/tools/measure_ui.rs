@@ -269,7 +269,7 @@ fn load_paths(state: &mut MeasureView, doc: &Document, page: usize) -> bool {
 /// What the window itself reads of `page`: a small file's page, if it is within what a frame can
 /// afford. A small file can still hold millions of segments.
 fn read_on_the_spot(doc: &Document, page: usize) -> Option<Result<measure::snap::Geometry, String>> {
-    if doc.bytes.len() >= SNAP_SMALL_FILE {
+    if doc.approx_file_size() >= SNAP_SMALL_FILE {
         return None;
     }
     let read = doc.measurement_paths_within(page, measure::snap::Limits::WITHIN_A_FRAME);

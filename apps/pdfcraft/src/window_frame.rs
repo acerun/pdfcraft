@@ -21,23 +21,56 @@ use std::sync::Weak;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winsafe::{HWND, HwndPlace, POINT, SIZE, co};
 
+/// Cached window flags and physical size that can cause winit to re-apply Win32 frame styles.
+type WindowFrameState = (bool, bool, bool, (u32, u32));
+
+/// Initial frames after creation during which the style is re-verified even if state looks unchanged.
+const INITIAL_SETTLE_FRAMES: u8 = 2;
+
+/// Locate the window's [`HWND`] once among the UI thread's windows without `unsafe`, stopping
+/// enumeration as soon as the matching handle is found.
+fn find_hwnd(target: isize) -> Option<HWND> {
+    let mut found = None;
+    let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
+        if hwnd.ptr() as isize == target {
+            found = Some(hwnd);
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Returns whether [`strip`] should run this frame and updates the cached state and settle counter.
+fn should_strip(last_state: &mut Option<WindowFrameState>, settle_frames: &mut u8, state: WindowFrameState) -> bool {
+    if *last_state != Some(state) {
+        *last_state = Some(state);
+        *settle_frames = (*settle_frames).max(1);
+        return true;
+    }
+    if *settle_frames > 0 {
+        *settle_frames = settle_frames.saturating_sub(1);
+        return true;
+    }
+    false
+}
+
 /// A guard that keeps `window` borderless; call it once per frame on the UI thread. `None` when
-/// the window's handle is not a Win32 one.
+/// the window's handle is not a Win32 one or cannot be located on the UI thread.
 pub(super) fn guard(window: &std::sync::Arc<winit::window::Window>) -> Option<Box<dyn FnMut()>> {
     let RawWindowHandle::Win32(raw) = window.window_handle().ok()?.as_raw() else { return None };
-    let target = raw.hwnd.get();
+    let hwnd = find_hwnd(raw.hwnd.get())?;
     let root: Weak<winit::window::Window> = std::sync::Arc::downgrade(window);
-    let guard = move || {
+    let mut last_state: Option<WindowFrameState> = None;
+    let mut settle_frames: u8 = INITIAL_SETTLE_FRAMES;
+    let mut guard = move || {
         // The window is gone once the app is closing.
-        if root.upgrade().is_none() {
-            return;
+        let Some(window) = root.upgrade() else { return };
+        let size = window.inner_size();
+        let state = (window.is_maximized(), window.fullscreen().is_some(), window.is_decorated(), (size.width, size.height));
+        if should_strip(&mut last_state, &mut settle_frames, state) {
+            strip(&hwnd);
         }
-        let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
-            if hwnd.ptr() as isize == target {
-                strip(&hwnd);
-            }
-            true
-        });
     };
     guard();
     Some(Box::new(guard))
@@ -68,7 +101,7 @@ fn borderless(style: co::WS) -> co::WS {
 
 #[cfg(test)]
 mod tests {
-    use super::borderless;
+    use super::{INITIAL_SETTLE_FRAMES, borderless, should_strip};
     use winsafe::co;
 
     #[test]
@@ -82,5 +115,23 @@ mod tests {
         assert!(bare.has(co::WS::MAXIMIZEBOX) && bare.has(co::WS::SYSMENU), "window buttons kept");
         // Already borderless: unchanged, so the per-frame call does nothing.
         assert_eq!(bare.raw(), borderless(bare).raw());
+    }
+
+    #[test]
+    fn steady_state_skips_strip_after_settle_and_retriggers_on_state_change() {
+        let mut last = None;
+        let mut settle = INITIAL_SETTLE_FRAMES;
+        let normal = (false, false, false, (1440, 920));
+        // Creation plus two settle frames strip, then steady-state frames skip.
+        assert!(should_strip(&mut last, &mut settle, normal));
+        assert!(should_strip(&mut last, &mut settle, normal));
+        assert!(should_strip(&mut last, &mut settle, normal));
+        assert!(!should_strip(&mut last, &mut settle, normal));
+        assert!(!should_strip(&mut last, &mut settle, normal));
+        // Maximizing retriggers immediately plus one settle frame, then returns to steady state.
+        let maximized = (true, false, false, (1920, 1040));
+        assert!(should_strip(&mut last, &mut settle, maximized));
+        assert!(should_strip(&mut last, &mut settle, maximized));
+        assert!(!should_strip(&mut last, &mut settle, maximized));
     }
 }

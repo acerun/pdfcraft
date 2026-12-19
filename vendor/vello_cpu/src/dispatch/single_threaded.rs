@@ -1,24 +1,31 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::RenderMode;
+use crate::{CachedGlyphStrips, RenderMode};
 use crate::dispatch::Dispatcher;
 use crate::fine::{Fine, FineKernel};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::layer_manager::LayerManager;
 use crate::peniko::{BlendMode, Fill};
 use crate::region::Regions;
-use vello_common::clip::ClipContext;
+use alloc::vec::Vec;
+use vello_common::clip::{ClipContext, PathDataRef, intersect};
 use vello_common::coarse::{Cmd, LayerKind, MODE_CPU, Wide, WideTilesBbox};
 use vello_common::color::palette::css::TRANSPARENT;
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd};
 use vello_common::filter_effects::Filter;
+use vello_common::geometry::RectU16;
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageResolver, Paint, PremulColor};
 use vello_common::pixmap::Pixmap;
 use vello_common::render_graph::{RenderGraph, RenderNodeKind};
+use vello_common::strip::Strip;
 use vello_common::strip_generator::{StripGenerator, StripStorage};
+use vello_common::tile::Tile;
+
+/// Exclusive upper bound on strip `alpha_idx` (bit 31 is reserved for `fill_gap`).
+const MAX_STRIP_ALPHA_INDEX: usize = 1_usize << 31;
 
 /// Single-threaded implementation of the rendering dispatcher.
 ///
@@ -47,6 +54,8 @@ pub(crate) struct SingleThreadedDispatcher {
     /// PdfCraft patch (1): the most coverage values the scene keeps
     /// ([`Dispatcher::set_max_coverage`]).
     max_coverage: usize,
+    /// Scratch buffer for translated cached glyph strips when intersecting with a clip path.
+    cached_strip_scratch: Vec<Strip>,
 }
 
 impl SingleThreadedDispatcher {
@@ -86,6 +95,7 @@ impl SingleThreadedDispatcher {
             render_graph,
             coverage_full: false,
             max_coverage: usize::MAX,
+            cached_strip_scratch: Vec::new(),
         }
     }
 
@@ -101,6 +111,121 @@ impl SingleThreadedDispatcher {
             self.coverage_full = true;
         }
         room
+    }
+
+    fn shift_cached_strips_into(
+        dst: &mut Vec<Strip>,
+        src: &[Strip],
+        offset_x: u16,
+        offset_y_tile: u16,
+        alpha_base: u32,
+    ) {
+        dst.clear();
+        dst.reserve(src.len());
+        for strip in src {
+            let x = if strip.is_sentinel() {
+                u16::MAX
+            } else {
+                strip.x + offset_x
+            };
+            let y = strip.y + offset_y_tile;
+            let alpha_idx = strip.alpha_idx() + alpha_base;
+            dst.push(Strip::new(x, y, alpha_idx, strip.fill_gap()));
+        }
+    }
+
+    fn fill_cached_strips_inner(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+        paint: Paint,
+        blend_mode: BlendMode,
+        mask: Option<Mask>,
+        encoded_paints: &[EncodedPaint],
+        allow_clip: bool,
+    ) -> bool {
+        let has_clip = self.clip_context.get().is_some();
+        if has_clip && !allow_clip {
+            return false;
+        }
+        let tile_area = usize::from(Tile::WIDTH) * usize::from(Tile::HEIGHT);
+        if cached.has_unbounded_fill
+            || !offset_x.is_multiple_of(Tile::WIDTH)
+            || !offset_y_tile.is_multiple_of(Tile::HEIGHT)
+            || !self.strip_storage.alphas.len().is_multiple_of(tile_area)
+            || !cached.alphas.len().is_multiple_of(tile_area)
+        {
+            return false;
+        }
+        if offset_x
+            .checked_add(cached.max_x)
+            .is_none_or(|x| x > self.strip_generator.width())
+            || offset_y_tile
+                .checked_add(cached.max_y)
+                .is_none_or(|y| y > self.strip_generator.height())
+        {
+            return false;
+        }
+
+        if !self.room_for_path() {
+            return true;
+        }
+        if cached.strips.len() < 2 {
+            return true;
+        }
+
+        if let Some(clip_path) = self.clip_context.get() {
+            Self::shift_cached_strips_into(
+                &mut self.cached_strip_scratch,
+                &cached.strips,
+                offset_x,
+                offset_y_tile,
+                0,
+            );
+            self.strip_storage.strips.clear();
+            let path_data = PathDataRef {
+                strips: &self.cached_strip_scratch,
+                alphas: &cached.alphas,
+                bbox: RectU16::new(
+                    offset_x,
+                    offset_y_tile,
+                    offset_x + cached.max_x,
+                    offset_y_tile + cached.max_y,
+                ),
+            };
+            intersect(self.level, clip_path, path_data, &mut self.strip_storage);
+        } else {
+            let alpha_base = self.strip_storage.alphas.len();
+            let Some(alpha_end) = alpha_base.checked_add(cached.alphas.len()) else {
+                return false;
+            };
+            if alpha_end >= MAX_STRIP_ALPHA_INDEX {
+                return false;
+            }
+            let Ok(alpha_base_u32) = u32::try_from(alpha_base) else {
+                return false;
+            };
+
+            self.strip_storage.alphas.extend_from_slice(&cached.alphas);
+            Self::shift_cached_strips_into(
+                &mut self.strip_storage.strips,
+                &cached.strips,
+                offset_x,
+                offset_y_tile,
+                alpha_base_u32,
+            );
+        }
+
+        self.wide.generate(
+            &self.strip_storage.strips,
+            paint,
+            blend_mode,
+            0,
+            mask,
+            encoded_paints,
+        );
+        true
     }
 
     /// Rasterizes the scene using f32 precision (high quality).
@@ -710,6 +835,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         self.clip_context.reset();
         self.strip_generator.reset();
         self.strip_storage.clear();
+        self.cached_strip_scratch.clear();
         self.render_graph.clear();
         self.layer_id_next = 0;
         self.coverage_full = false;
@@ -898,6 +1024,54 @@ impl Dispatcher for SingleThreadedDispatcher {
 
     fn pop_clip_path(&mut self) {
         self.clip_context.pop_clip();
+    }
+
+    fn has_clip_path(&self) -> bool {
+        self.clip_context.get().is_some()
+    }
+
+    fn fill_cached_strips(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+        paint: Paint,
+        blend_mode: BlendMode,
+        mask: Option<Mask>,
+        encoded_paints: &[EncodedPaint],
+    ) -> bool {
+        self.fill_cached_strips_inner(
+            cached,
+            offset_x,
+            offset_y_tile,
+            paint,
+            blend_mode,
+            mask,
+            encoded_paints,
+            false,
+        )
+    }
+
+    fn fill_cached_strips_with_clip(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+        paint: Paint,
+        blend_mode: BlendMode,
+        mask: Option<Mask>,
+        encoded_paints: &[EncodedPaint],
+    ) -> bool {
+        self.fill_cached_strips_inner(
+            cached,
+            offset_x,
+            offset_y_tile,
+            paint,
+            blend_mode,
+            mask,
+            encoded_paints,
+            true,
+        )
     }
 }
 

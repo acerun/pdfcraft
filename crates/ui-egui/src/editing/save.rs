@@ -4,13 +4,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft::dialogs::save::{SaveDocument, SaveStep};
+use craft::dialogs::save::{Compare, SaveDocument, SaveStep, WriteId};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::host::queue::Priority;
 use craft::host::{FileFilter, WriteIntent};
 #[cfg(target_arch = "wasm32")]
 use craft::host::{PickId, PickRequest, Picked};
 #[cfg(not(target_arch = "wasm32"))]
+use craft::platform::watch::{FileStamp, content_digest};
+#[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::{DialogId, PromptChoice, StandardPrompt};
 use pdfcraft_engine::DocId;
+#[cfg(not(target_arch = "wasm32"))]
+use pdfcraft_engine::{PreparedSave, SaveJobInput, Session};
 
 use super::PdfCraftApp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,6 +57,77 @@ struct DeliverySnapshot {
 
 /// What runs once a save has ended one way or the other, given the context of the pass it ends on.
 type SaveThen = Box<dyn FnOnce(&mut PdfCraftApp, &egui::Context)>;
+
+/// The background save currently writing on [`PdfCraftApp::save_jobs`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct InFlightSave {
+    id: DocId,
+    write_id: Option<WriteId>,
+    dest: PathBuf,
+    dest_text: String,
+    target: SaveTarget,
+    name: String,
+    after: Option<SaveThen>,
+    failed: Option<SaveThen>,
+    base_saved: Arc<Vec<u8>>,
+    redactions: usize,
+    redaction_lineage: Arc<Vec<u64>>,
+}
+
+/// Successful serialization and disk write delivered from [`PdfCraftApp::save_jobs`].
+#[cfg(not(target_arch = "wasm32"))]
+struct SaveJobOk {
+    prepared: PreparedSave,
+    to_page: bool,
+    stamp: Option<FileStamp>,
+    digest: [u8; 32],
+}
+
+/// Why a background save failed before the UI thread committed it.
+#[cfg(not(target_arch = "wasm32"))]
+enum SaveJobError {
+    /// Serializing or validating the PDF bytes failed (`Session::execute_save_job`).
+    Engine(String),
+    /// Writing the file through the host's file service failed.
+    Write(String),
+}
+
+/// Result delivered by [`PdfCraftApp::save_jobs`] back to the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SaveJobOutcome {
+    write_id: Option<WriteId>,
+    result: Result<SaveJobOk, SaveJobError>,
+}
+
+/// Inputs moved onto a worker lane (or run inline in headless tests) for one native save write.
+#[cfg(not(target_arch = "wasm32"))]
+struct SaveWorkerTask {
+    input: SaveJobInput,
+    host: Arc<craft::host::Host>,
+    guard: Option<crate::agent_scope::Guard>,
+    dest: PathBuf,
+    intent: WriteIntent,
+    write_id: Option<WriteId>,
+}
+
+/// Serializes, checks, writes and stamps one native save off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_save_job(task: SaveWorkerTask) -> SaveJobOutcome {
+    let SaveWorkerTask { input, host, guard, dest, intent, write_id } = task;
+    let prepared = match Session::execute_save_job(input) {
+        Ok(prepared) => prepared,
+        Err(e) => return SaveJobOutcome { write_id, result: Err(SaveJobError::Engine(e.to_string())) },
+    };
+    let to_page = match crate::agent_scope::confine(guard.as_ref(), || host.files().write(&dest, &prepared.bytes, intent)) {
+        Ok(to_page) => to_page,
+        Err(e) => return SaveJobOutcome { write_id, result: Err(SaveJobError::Write(e.to_string())) },
+    };
+    // Take the file's stamp and bytes digest off the UI thread so `FileWatch` never re-reads a
+    // large PDF from disk on the main thread after our own write.
+    let stamp = if to_page { None } else { FileStamp::at(&dest) };
+    let digest = content_digest(&prepared.bytes);
+    SaveJobOutcome { write_id, result: Ok(SaveJobOk { prepared, to_page, stamp, digest }) }
+}
 
 /// A save held back by [`Dialog::LockSignatures`](crate::Dialog::LockSignatures) (#2149).
 pub struct PendingLock {
@@ -344,6 +421,7 @@ impl PdfCraftApp {
     /// nothing the first took, and no answer is applied twice.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_flow_pass(&mut self, ctx: &egui::Context) {
+        self.poll_save_jobs(ctx);
         if let Some(step) = self.save_flow.take_pick(self.host.files(), &self.watch) {
             self.run_save_step(ctx, step);
         }
@@ -401,7 +479,8 @@ impl PdfCraftApp {
         }
     }
 
-    /// The flow's Write step: write document `id` to `path`, then run what waited on the save.
+    /// The flow's Write step: prepare document `id`, write it to `path` (off the UI thread on the
+    /// desktop app, inline in headless `with_host` tests), then run what waited on the save.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_step(&mut self, ctx: &egui::Context, id: DocId, path: &Path, target: SaveTarget) -> bool {
         // An Apply redactions or an Undo of one while the picker was open makes the name it
@@ -414,7 +493,11 @@ impl PdfCraftApp {
                 .position(|v| v.id == id && (v.redactions_applied > 0, restores_saved_redactions(v, self.session.get(v.id))) != asked)
         {
             let (after, failed) = self.pending_save.take().map(|p| (p.after, p.failed)).unwrap_or_default();
+            let write_id = self.save_flow.running_write();
             let _ = self.save_flow.cancel(self.host.files());
+            if let Some(write_id) = write_id {
+                self.save_flow.abandoned(write_id);
+            }
             return self.save_then(
                 ctx,
                 index,
@@ -431,19 +514,236 @@ impl PdfCraftApp {
                 },
             );
         }
-        let saved = self.save_doc_to(ctx, id, path, target);
-        if !saved {
+        let pending = self.pending_save.take_if(|p| p.key == id);
+        let (after, failed) = pending.map(|p| (p.after, p.failed)).unwrap_or_default();
+        let write_id = self.save_flow.running_write();
+        let Some((input, name, base_saved, redactions, redaction_lineage)) = self.prepare_save_write(ctx, id, path, target) else {
+            self.fail_save_flow(id, write_id);
+            if let Some(failed) = failed {
+                failed(self, ctx);
+            }
+            return false;
+        };
+        let dest = path.to_path_buf();
+        let dest_text = dest.to_string_lossy().into_owned();
+        let intent = if target == SaveTarget::InPlace { WriteIntent::Save } else { WriteIntent::SaveAs };
+        let task = SaveWorkerTask { input, host: self.host.clone(), guard: self.agent_scope(), dest: dest.clone(), intent, write_id };
+        let in_flight = InFlightSave { id, write_id, dest, dest_text, target, name, after, failed, base_saved, redactions, redaction_lineage };
+        if !self.async_saves {
+            let outcome = run_save_job(task);
+            return self.complete_save_job(ctx, in_flight, outcome);
+        }
+        self.in_flight_save = Some(in_flight);
+        self.save_jobs.submit(id, Priority::VISIBLE, move |_| run_save_job(task));
+        // Poll once immediately so `InlineJobs` completes synchronously inside `save_view`.
+        self.poll_save_jobs(ctx)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type PreparedSaveWrite = (SaveJobInput, String, Arc<Vec<u8>>, usize, Arc<Vec<u64>>);
+
+impl PdfCraftApp {
+    /// UI-thread pre-flight for a native save: commits open typing, runs Fill & Sign flattening
+    /// and `WillSave` actions, checks agent confinement, and takes a fast CoW save snapshot.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_save_write(&mut self, ctx: &egui::Context, id: DocId, dest: &Path, target: SaveTarget) -> Option<PreparedSaveWrite> {
+        // Save As answers on a later pass: commit what was typed meanwhile, too (#166), even if
+        // another tab is active by then.
+        self.session.ensure_scan_complete(id);
+        if !self.commit_typing_in(ctx, id) || !self.flatten_fill_sign_for_save(ctx, id) {
+            return None;
+        }
+        let dest_text = dest.to_string_lossy().into_owned();
+        if let Err(e) = crate::agent_scope::check(dest, crate::agent_scope::FileUse::Write) {
+            self.notify_fmt("Couldn't save {name}: {e}", &[("name", &dest_text), ("e", &e)]);
+            return None;
+        }
+        let recovered = self.recovered_paths.contains(&id);
+        let Some((name, full)) = self.session.get(id).map(|d| {
+            // Save As to another file and a recovered document are clean copies, without earlier
+            // revisions that may retain deleted pages or replaced text (#2165, #3923). A signed
+            // document stays incremental so its signatures keep covering the file.
+            let full = (target != SaveTarget::InPlace || recovered)
+                && !d.path.as_deref().is_some_and(|p| crate::same_file(p, &dest_text))
+                && d.read_only_reason.is_none()
+                && !d.is_signed();
+            (d.name.clone(), full)
+        }) else {
+            self.notify_tr("The document was closed before it could be saved.");
+            return None;
+        };
+        self.run_document_actions(ctx, id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
+        let Some((base_saved, redaction_lineage)) = self.session.get(id).map(|d| (d.saved_bytes(), d.redaction_lineage())) else {
+            self.notify_tr("The document was closed before it could be saved.");
+            return None;
+        };
+        let redactions = self.views.iter().find(|v| v.id == id).map_or(0, |v| v.redactions_applied);
+        match self.session.prepare_save_job(id, full) {
+            Ok(input) => Some((input, name, base_saved, redactions, redaction_lineage)),
+            Err(e) => {
+                self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
+                None
+            }
+        }
+    }
+
+    /// Drain completed background saves from [`Self::save_jobs`] and finalize them on the UI thread.
+    /// Returns `true` if a save completed and committed cleanly during this poll.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_save_jobs(&mut self, ctx: &egui::Context) -> bool {
+        let mut any_saved = false;
+        let mut any_finished = false;
+        while let Some(finished) = self.save_jobs.try_recv() {
+            any_finished = true;
+            let outcome = finished.result;
+            let matching = self.in_flight_save.as_ref().is_some_and(|f| f.id == finished.key && f.write_id == outcome.write_id);
+            let Some(in_flight) = matching.then(|| self.in_flight_save.take()).flatten() else {
+                if let Some(write_id) = outcome.write_id {
+                    self.save_flow.failed_id(write_id);
+                }
+                continue;
+            };
+            if self.complete_save_job(ctx, in_flight, outcome) {
+                any_saved = true;
+            }
+        }
+        if any_finished {
+            ctx.request_repaint();
+        }
+        any_saved
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fail_save_flow(&mut self, id: DocId, write_id: Option<WriteId>) {
+        if let Some(write_id) = write_id {
+            self.save_flow.failed_id(write_id);
+        } else {
             self.save_flow.failed(&id);
         }
-        let pending = self.pending_save.take_if(|p| p.key == id);
-        if saved {
-            if let Some(after) = pending.and_then(|p| p.after) {
-                after(self, ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn complete_save_job(&mut self, ctx: &egui::Context, mut in_flight: InFlightSave, outcome: SaveJobOutcome) -> bool {
+        let ok = match outcome.result {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.fail_save_flow(in_flight.id, in_flight.write_id);
+                match err {
+                    SaveJobError::Engine(e) => {
+                        self.notify_fmt("Couldn't save {name}: {e}", &[("name", &in_flight.name), ("e", &e)]);
+                    }
+                    SaveJobError::Write(e) => {
+                        self.notify_fmt("Couldn't save {name}: {e}", &[("name", &in_flight.dest_text), ("e", &e)]);
+                    }
+                }
+                if let Some(failed) = in_flight.failed.take() {
+                    failed(self, ctx);
+                }
+                return false;
             }
-        } else if let Some(failed) = pending.and_then(|p| p.failed) {
-            failed(self, ctx);
+        };
+        // Windows: a tab opened from an attachment keeps its parent's Mark-of-the-Web (#7888).
+        let stamp = if !ok.to_page && self.attachment_zones.contains_key(&in_flight.id) {
+            self.mark_written_from(in_flight.id, &in_flight.dest);
+            FileStamp::at(&in_flight.dest).or(ok.stamp)
+        } else {
+            ok.stamp
+        };
+        // Our own write is not a change on disk to reload (#431), and the flow is free again.
+        self.record_save_written(&in_flight, stamp, ok.digest);
+        let saved = self.commit_save_outcome(ctx, &in_flight, ok.prepared, ok.to_page);
+        let then = if saved { in_flight.after.take() } else { in_flight.failed.take() };
+        if let Some(then) = then {
+            then(self, ctx);
         }
         saved
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_save_written(&mut self, in_flight: &InFlightSave, stamp: Option<FileStamp>, digest: [u8; 32]) {
+        if let Some(write_id) = in_flight.write_id {
+            self.save_flow.written_id_stamped_digest(
+                &mut self.watch,
+                write_id,
+                in_flight.id,
+                &in_flight.dest,
+                Compare::Bytes,
+                stamp.map(|s| (s, digest)),
+            );
+        } else {
+            self.save_flow.written(&mut self.watch, in_flight.id, &in_flight.dest);
+        }
+        if self.session.get(in_flight.id).is_none() {
+            self.watch.forget(&in_flight.id);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_stale_save(&mut self, in_flight: &InFlightSave, reload_generation: u64) {
+        let id = in_flight.id;
+        if let Some(doc) = self.session.get(id)
+            && doc.reload_generation() == reload_generation
+            && Arc::ptr_eq(&doc.saved_bytes(), &in_flight.base_saved)
+        {
+            for view in self.views.iter_mut().filter(|view| view.id == id) {
+                view.redactions_downloaded = in_flight.redactions;
+                view.redactions_delivered_lineage = in_flight.redaction_lineage.clone();
+            }
+        }
+        self.notify_tr("An earlier version was saved.");
+        #[cfg(target_os = "macos")]
+        crate::macos_association::repair(&in_flight.dest);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn commit_save_outcome(&mut self, ctx: &egui::Context, in_flight: &InFlightSave, prepared: PreparedSave, to_page: bool) -> bool {
+        let id = in_flight.id;
+        let Some(doc) = self.session.get(id) else {
+            return false;
+        };
+        let pending_typing = self.views.iter().enumerate().any(|(i, view)| view.id == id && self.has_unsaved_typing(i));
+        let stale = pending_typing
+            || doc.content_generation() != prepared.content_generation
+            || doc.reload_generation() != prepared.reload_generation
+            || !Arc::ptr_eq(&doc.saved_bytes(), &in_flight.base_saved);
+        if stale {
+            self.handle_stale_save(in_flight, prepared.reload_generation);
+            return false;
+        }
+        let path = (in_flight.target != SaveTarget::Copy).then(|| in_flight.dest_text.clone());
+        match self.session.commit_saved(id, prepared, path) {
+            Ok(needs_view_refresh) => {
+                self.forget_recovery(id);
+                self.placed_signatures.remove(&id);
+                // Fast incremental saves preserve object identities and page geometry: skip
+                // `document_changed` so rendered page textures and text layers stay warm.
+                if needs_view_refresh
+                    && let Some(doc) = self.session.get(id)
+                    && let Some(view) = self.asking_tab(id).and_then(|i| self.views.get_mut(i))
+                {
+                    view.document_changed(ctx, &doc.info);
+                }
+                // Saving over a version that changed on disk keeps this one: nothing to ask.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
+                    view.disk_changed = false;
+                    view.redactions_applied = 0;
+                    view.redactions_undone_after_save = 0;
+                    view.saved_redactions_cut_off = false;
+                }
+                if !to_page {
+                    let short = short_name(&in_flight.dest);
+                    self.notify_fmt("Saved {name}", &[("name", &short)]);
+                }
+                #[cfg(target_os = "macos")]
+                crate::macos_association::repair(&in_flight.dest);
+                true
+            }
+            Err(e) => {
+                self.notify_fmt("Saved, but reopening failed: {e}", &[("e", &e.to_string())]);
+                false
+            }
+        }
     }
 
     /// The Lock signatures dialog answered (#2149): lock the document's Fill & Sign marks into
@@ -509,12 +809,11 @@ impl PdfCraftApp {
 
     /// Write document `id` to `dest` through the host's file service and, unless the target is
     /// the document's own file kept as it is, make `dest` the document's file. Returns `true` if
-    /// written. The service writes atomically on the desktop and hands the bytes to the page or
-    /// the browser's downloads on the web.
+    /// written. Hands the bytes to the page or the browser's downloads on the web.
+    #[cfg(target_arch = "wasm32")]
     fn save_doc_to(&mut self, ctx: &egui::Context, id: DocId, dest: &Path, target: SaveTarget) -> bool {
         let dest_text = dest.to_string_lossy().into_owned();
         let Some((_, bytes)) = self.document_bytes(ctx, id, target, Some(&dest_text)) else { return false };
-        #[cfg(target_arch = "wasm32")]
         let Some(snapshot) = self.delivery_snapshot(id, bytes.clone()) else { return false };
         let intent = if target == SaveTarget::InPlace { WriteIntent::Save } else { WriteIntent::SaveAs };
         let to_page = match self.host.files().write(dest, &bytes, intent) {
@@ -524,17 +823,6 @@ impl PdfCraftApp {
                 return false;
             }
         };
-        // Windows: a tab opened from an attachment keeps its parent's Mark-of-the-Web (#7888).
-        #[cfg(not(target_arch = "wasm32"))]
-        if !to_page {
-            self.mark_written_from(id, dest);
-        }
-        // Our own write is not a change on disk to reload (#431), and the flow is free again.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.save_flow.written(&mut self.watch, id, dest);
-        #[cfg(not(target_arch = "wasm32"))]
-        let saved = self.finish_save(ctx, id, bytes, Some(dest_text));
-        #[cfg(target_arch = "wasm32")]
         let saved = self.finish_delivery(ctx, snapshot, Some(dest_text));
         if !saved {
             return false;
@@ -543,23 +831,19 @@ impl PdfCraftApp {
         // nothing, so the notice does.
         if !to_page {
             let short = short_name(dest);
-            if cfg!(target_arch = "wasm32") {
-                self.notify_fmt("Downloaded {name}", &[("name", &short)]);
-            } else {
-                self.notify_fmt("Saved {name}", &[("name", &short)]);
-            }
+            self.notify_fmt("Downloaded {name}", &[("name", &short)]);
         }
-        #[cfg(target_os = "macos")]
-        crate::macos_association::repair(dest);
         true
     }
 
     /// The bytes a save of document `id` writes, with the document's name; `None` (with a notice
     /// when something failed) when nothing should be written. Commits what is typed and runs the
     /// document's Will Save actions first. `dest` is the file being written, when known.
+    #[cfg(any(target_arch = "wasm32", test))]
     fn document_bytes(&mut self, ctx: &egui::Context, id: DocId, target: SaveTarget, dest: Option<&str>) -> Option<(String, Arc<Vec<u8>>)> {
         // Save As answers on a later pass: commit what was typed meanwhile, too (#166), even if
         // another tab is active by then.
+        self.session.ensure_scan_complete(id);
         if !self.commit_typing_in(ctx, id) || !self.flatten_fill_sign_for_save(ctx, id) {
             return None;
         }
@@ -638,6 +922,7 @@ impl PdfCraftApp {
 
     /// The document `id` was written as `bytes`: it is saved now, under `path` when it takes a new
     /// file. Returns `true` unless reopening the written bytes failed.
+    #[cfg(any(target_arch = "wasm32", test))]
     fn finish_save(&mut self, ctx: &egui::Context, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> bool {
         match self.session.mark_saved(id, bytes, path) {
             Ok(()) => {
@@ -962,5 +1247,137 @@ mod delivery_tests {
         assert!(app.session.set_hide_comments(id, true));
         assert!(app.finish_delivery(&ctx, snapshot, None));
         assert!(!app.session.get(id).unwrap().dirty);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod async_save_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use craft::host::{AppInfo, Host, ManualJobs, ScriptedFiles, Wake};
+
+    use super::{PdfCraftApp, SaveTarget};
+
+    fn async_app(files: Arc<ScriptedFiles>) -> (PdfCraftApp, Arc<ManualJobs>) {
+        let jobs = Arc::new(ManualJobs::new());
+        let info = AppInfo { id: "pdfcraft", name: "PdfCraft", version: env!("CARGO_PKG_VERSION") };
+        let host = Host::builder(info).jobs(jobs.clone()).files(files).build();
+        let wake = Wake::none();
+        let clipboard = craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::SystemClipboard::new());
+        let (intake, _) = craft::platform::open::FileIntake::new(wake.clone());
+        let watch = craft::platform::watch::FileWatch::new(wake.clone()).inline();
+        let services = crate::AppServices::new(wake, clipboard, None, None, intake, watch);
+        let mut app = PdfCraftApp::with_host(Arc::new(host), services);
+        app.async_saves = true;
+        (app, jobs)
+    }
+
+    #[test]
+    fn async_save_does_not_block_and_commits_on_poll() {
+        let path = PathBuf::from("/pdfcraft-async-save/doc.pdf");
+        let files = Arc::new(ScriptedFiles::new());
+        let (mut app, jobs) = async_app(files.clone());
+        let ctx = egui::Context::default();
+        app.open_bytes(&ctx, "doc.pdf", Some(path.to_string_lossy().into_owned()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+
+        let after_ran = Arc::new(AtomicBool::new(false));
+        let failed_ran = Arc::new(AtomicBool::new(false));
+        let after_flag = Arc::clone(&after_ran);
+        let failed_flag = Arc::clone(&failed_ran);
+        let started_sync = app.save_then(
+            &ctx,
+            0,
+            SaveTarget::InPlace,
+            move |_, _| after_flag.store(true, Ordering::SeqCst),
+            move |_, _| failed_flag.store(true, Ordering::SeqCst),
+        );
+        assert!(!started_sync, "async save returns immediately without blocking the UI thread");
+        assert!(app.in_flight_save.is_some());
+        assert!(app.save_flow.is_busy());
+        assert!(files.file(&path).is_none(), "background write has not run yet");
+        assert!(app.session.get(id).unwrap().dirty);
+        assert!(!after_ran.load(Ordering::SeqCst));
+
+        // A second save started while the first is writing is rejected as busy without losing the first.
+        assert!(!app.save_active(&ctx, SaveTarget::InPlace));
+        assert!(app.in_flight_save.is_some());
+
+        jobs.run_all();
+        assert!(app.poll_save_jobs(&ctx), "polling drains and commits the completed save");
+        assert!(app.in_flight_save.is_none());
+        assert!(!app.save_flow.is_busy());
+        assert!(files.file(&path).is_some_and(|b| b.starts_with(b"%PDF")));
+        assert!(!app.session.get(id).unwrap().dirty);
+        assert!(after_ran.load(Ordering::SeqCst));
+        assert!(!failed_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn async_save_with_concurrent_edit_stays_dirty_and_runs_failed() {
+        let path = PathBuf::from("/pdfcraft-async-save/stale.pdf");
+        let files = Arc::new(ScriptedFiles::new());
+        let (mut app, jobs) = async_app(files.clone());
+        let ctx = egui::Context::default();
+        app.open_bytes(&ctx, "stale.pdf", Some(path.to_string_lossy().into_owned()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+
+        let after_ran = Arc::new(AtomicBool::new(false));
+        let failed_ran = Arc::new(AtomicBool::new(false));
+        let after_flag = Arc::clone(&after_ran);
+        let failed_flag = Arc::clone(&failed_ran);
+        assert!(!app.save_then(
+            &ctx,
+            0,
+            SaveTarget::InPlace,
+            move |_, _| after_flag.store(true, Ordering::SeqCst),
+            move |_, _| failed_flag.store(true, Ordering::SeqCst),
+        ));
+        // Edit the document while the save is still running in the background.
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+
+        jobs.run_all();
+        assert!(!app.poll_save_jobs(&ctx), "a stale background save does not overwrite newer edits");
+        assert!(app.in_flight_save.is_none());
+        assert!(!app.save_flow.is_busy());
+        assert!(files.file(&path).is_some(), "the earlier snapshot reached disk");
+        assert!(app.session.get(id).unwrap().dirty, "newer edits remain dirty");
+        assert!(!after_ran.load(Ordering::SeqCst));
+        assert!(failed_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn async_save_write_failure_releases_flow_and_runs_failed() {
+        let path = PathBuf::from("/pdfcraft-async-save/refused.pdf");
+        let files = Arc::new(ScriptedFiles::new().failing_writes(&path));
+        let (mut app, jobs) = async_app(files);
+        let ctx = egui::Context::default();
+        app.open_bytes(&ctx, "refused.pdf", Some(path.to_string_lossy().into_owned()), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        assert!(app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+
+        let after_ran = Arc::new(AtomicBool::new(false));
+        let failed_ran = Arc::new(AtomicBool::new(false));
+        let after_flag = Arc::clone(&after_ran);
+        let failed_flag = Arc::clone(&failed_ran);
+        assert!(!app.save_then(
+            &ctx,
+            0,
+            SaveTarget::InPlace,
+            move |_, _| after_flag.store(true, Ordering::SeqCst),
+            move |_, _| failed_flag.store(true, Ordering::SeqCst),
+        ));
+
+        jobs.run_all();
+        assert!(!app.poll_save_jobs(&ctx));
+        assert!(app.in_flight_save.is_none());
+        assert!(!app.save_flow.is_busy());
+        assert!(app.session.get(id).unwrap().dirty);
+        assert!(!after_ran.load(Ordering::SeqCst));
+        assert!(failed_ran.load(Ordering::SeqCst));
     }
 }

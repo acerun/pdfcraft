@@ -225,6 +225,9 @@ fn custom_row(file_listed: usize, editable: bool, listed: Vec<(String, String)>)
 impl PdfCraftApp {
     /// Opens Document Properties on `tab`, or shows `tab` when it is already open.
     pub(crate) fn open_properties(&mut self, ctx: &egui::Context, tab: PropsTab) {
+        if let Some((_, id)) = self.active_ids() {
+            self.session.ensure_fonts_loaded(id);
+        }
         match self.dialogs.get_mut_by_id::<HostedParamDialog>(properties_id()) {
             Some(dialog) => {
                 dialog.set_tab(tab.index());
@@ -239,6 +242,7 @@ impl PdfCraftApp {
     /// Builds the dialog and its session from the live document and opens it, replacing an open one.
     fn show_properties(&mut self, ctx: &egui::Context, tab: PropsTab) {
         let Some((_, id)) = self.active_ids() else { return };
+        self.session.ensure_fonts_loaded(id);
         self.session.refresh_fonts(id);
         if tab == PropsTab::SpaceAudit {
             self.measure_space_audit();
@@ -307,8 +311,9 @@ impl PdfCraftApp {
             }
             return;
         }
-        // The Fonts tab shows the fonts as they are after any content edit.
+        // The Fonts tab shows the fonts as they are after any content edit or lazy load.
         if let (Some((_, id)), Some((_, PropsTab::Fonts))) = (self.active_ids(), self.properties_fields()) {
+            self.session.ensure_fonts_loaded(id);
             self.session.refresh_fonts(id);
         }
         // The Space Audit tab measures the live document when opened and again after an edit.

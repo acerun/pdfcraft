@@ -4,7 +4,7 @@ use super::model::{
     state_or_default,
 };
 use super::navigation::text_string;
-use super::{Dictionary, DocInfo, Entry, HashMap, HashSet, Inspector, Object, ObjectId, OnceCell};
+use super::{BTreeSet, Dictionary, DocInfo, Entry, HashMap, HashSet, Inspector, Object, ObjectId, OnceCell};
 
 /// Negative cache of failed script-stream decompressions during one structure inspection.
 /// Callers must supply stream addresses that stay stable for that inspection; these are
@@ -131,6 +131,8 @@ pub(super) fn retained(a: &Annotation) -> usize {
         .fold(0, usize::saturating_add)
 }
 
+type CollectedAnnotations<'a> = (HashMap<ObjectId, (usize, usize)>, Vec<(usize, usize, &'a Object)>);
+
 impl<'a> Inspector<'a> {
     /// Whether an annotation is a Fill & Sign mark. Keep in step with
     /// `pdfcraft_annot::is_fill_sign`, which the engine's comment list uses.
@@ -153,13 +155,36 @@ impl<'a> Inspector<'a> {
 
     // ── annotations ─────────────────────────────────────────────────────────────────────────
 
-    /// `text_budget` is what is left of [`MAX_LINK_ATTACHMENT_TEXT_BYTES`].
-    pub(super) fn annotations(&self, info: &mut DocInfo, text_budget: &mut usize) {
-        // Indirect `/QuadPoints` arrays whose quadrilaterals did not fit what was left of the budget:
-        // the budget only shrinks, so they are not read again (review on #4474).
-        let mut unfit_quads: HashSet<ObjectId> = HashSet::new();
-        let mut pages: Vec<(ObjectId, usize)> = self.page_index.iter().map(|(&id, &page)| (id, page)).collect();
-        pages.sort_unstable_by_key(|&(_, page)| page);
+    /// Collect `/Annots` entries for one page, deduplicating shared `/Annots` arrays and repeated
+    /// annotation references across pages.
+    fn collect_page_annotations(
+        &self,
+        page: usize,
+        id: ObjectId,
+        seen_arrays: &mut HashSet<ObjectId>,
+        slots: &mut HashMap<ObjectId, (usize, usize)>,
+        entries: &mut Vec<(usize, usize, &'a Object)>,
+    ) {
+        let Ok(page_dict) = self.doc.get_dictionary(id) else { return };
+        if let Ok(annots) = page_dict.get(b"Annots")
+            && let Some(r) = self.resolved_id(annots)
+            && !seen_arrays.insert(r)
+        {
+            return;
+        }
+        let Ok(Object::Array(annots)) = page_dict.get(b"Annots").map(|o| self.resolve(o)) else { return };
+        for (index, a) in annots.iter().enumerate() {
+            if let Some(r) = self.resolved_id(a) {
+                let Entry::Vacant(slot) = slots.entry(r) else { continue };
+                slot.insert((page, index));
+            }
+            entries.push((page, index, a));
+        }
+    }
+
+    /// Gather deduplicated `(page, index, annot)` entries in page order, restricted to
+    /// `page_window` when supplied.
+    fn collect_annotation_entries(&self, page_window: Option<&BTreeSet<usize>>) -> CollectedAnnotations<'a> {
         // An annotation, or a whole `/Annots` array, that several entries or pages list is on the
         // first of them (§12.5.2 allows one page per annotation). Both are told apart by the object
         // a reference resolves to, since an indirect object may itself hold a reference. Where each
@@ -167,27 +192,148 @@ impl<'a> Inspector<'a> {
         // parent by reference even when the parent comes later.
         let mut seen_arrays = HashSet::new();
         let mut slots: HashMap<ObjectId, (usize, usize)> = HashMap::new();
-        let mut entries = Vec::new();
-        for (id, page) in pages {
-            let Ok(page_dict) = self.doc.get_dictionary(id) else { continue };
-            if let Ok(annots) = page_dict.get(b"Annots")
-                && let Some(r) = self.resolved_id(annots)
-                && !seen_arrays.insert(r)
-            {
-                continue;
-            }
-            let Ok(Object::Array(annots)) = page_dict.get(b"Annots").map(|o| self.resolve(o)) else { continue };
-            for (index, a) in annots.iter().enumerate() {
-                if let Some(r) = self.resolved_id(a) {
-                    let Entry::Vacant(slot) = slots.entry(r) else { continue };
-                    slot.insert((page, index));
+        let mut entries: Vec<(usize, usize, &'a Object)> = Vec::new();
+        if let Some(window) = page_window {
+            for &page in window {
+                if let Some(&id) = self.page_ids.get(page) {
+                    self.collect_page_annotations(page, id, &mut seen_arrays, &mut slots, &mut entries);
                 }
-                entries.push((page, index, a));
+            }
+        } else {
+            for (page, &id) in self.page_ids.iter().enumerate() {
+                self.collect_page_annotations(page, id, &mut seen_arrays, &mut slots, &mut entries);
             }
         }
+        (slots, entries)
+    }
+
+    /// Build a comment [`Annotation`] from its resolved dictionary.
+    fn build_comment_annotation(
+        &self,
+        at: (usize, usize),
+        a: &'a Object,
+        d: &'a Dictionary,
+        subtype: String,
+        slots: &HashMap<ObjectId, (usize, usize)>,
+    ) -> Annotation {
+        let (page, index) = at;
+        let rect = rect4(self.resolve(d.get(b"Rect").unwrap_or(&Object::Null)));
+        let c = match d.get(b"C").map(|o| self.resolve(o)) {
+            Ok(Object::Array(c)) => Some(c),
+            _ => None,
+        };
+        // Three numbers, some given by reference, with a non-number read as 0.
+        let rgb = c.filter(|c| c.len() == 3).map(|c| {
+            let f = |i: usize| c.get(i).map_or(0.0, |o| self.resolve(o).as_float().unwrap_or(0.0));
+            [f(0), f(1), f(2)]
+        });
+        // Other comments list the stroke colour as pdfcraft-annot draws it and lists it
+        // (`summaries`): grey, CMYK, a non-number among four entries read as 0.
+        let mut color = if subtype == "FreeText" { rgb } else { c.and_then(|c| drawn_color(c)).or(rgb) };
+        // A text box's /C is its background; its text colour is in /DA.
+        if subtype == "FreeText"
+            && let Some(da) = self.text(d, b"DA")
+        {
+            let t: Vec<&str> = da.split_whitespace().collect();
+            if let Some(i) = t.iter().position(|x| *x == "rg")
+                && i >= 3
+            {
+                let f = |k: usize| t.get(k).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                color = Some([f(i - 3), f(i - 2), f(i - 1)]);
+            }
+        }
+        // Only usable quads, by the rule redaction apply reads them with (keep in step with
+        // `pdfcraft_annot::summaries`): a malformed one is not drawn as zeros.
+        let quads = match d.get(b"QuadPoints").map(|o| self.resolve(o)) {
+            Ok(Object::Array(q)) => {
+                let entries = q.iter().map(|o| self.resolve(o).as_float().ok().map(f64::from));
+                pdfcraft_geom::quad_points::usable_quads(entries).into_iter().map(|quad| quad.map(|v| v as f32)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let in_reply_to = d.get(b"IRT").ok().and_then(|o| self.dict(o)).and_then(|p| self.text(p, b"NM"));
+        let parent = d.get(b"IRT").ok().and_then(|o| self.resolved_id(o)).and_then(|r| slots.get(&r).copied());
+        let fill_sign = self.is_fill_sign(d, &subtype);
+        // Keep in step with `pdfcraft_annot::summaries`.
+        let key: &[u8] = if subtype == "Line" { b"L" } else { b"Vertices" };
+        let points = match d.get(key).map(|o| self.resolve(o)) {
+            Ok(Object::Array(v)) if matches!(subtype.as_str(), "Line" | "PolyLine" | "Polygon") => {
+                let v: Vec<f32> = v.iter().map(|o| o.as_float().unwrap_or(0.0)).collect();
+                let pts: Vec<[f32; 2]> = v.as_chunks::<2>().0.to_vec();
+                if subtype == "Line" && pts.len() != 2 { Vec::new() } else { pts }
+            }
+            _ => Vec::new(),
+        };
+        // A callout: its arrow point and knee, and its text box (keep in step with
+        // `pdfcraft_annot::summaries`).
+        let (points, text_box) = match self.callout(d, rect) {
+            Some((lead, text_box)) if subtype == "FreeText" => (lead, Some(text_box)),
+            _ => (points, None),
+        };
+        // Only the comment's own pop-up: a pop-up annotation whose /Parent, if any, is a
+        // reference to this comment (keep in step with `pdfcraft_annot::summaries`).
+        let own = self.resolved_id(a);
+        let is_own = |p: &&Dictionary| {
+            self.name(p, b"Subtype").as_deref() == Some("Popup")
+                && p.get(b"Parent").map_or(true, |parent| parent.as_reference().is_ok() && self.resolved_id(parent).is_some_and(|id| Some(id) == own))
+        };
+        // A pop-up without a `/Rect` of four numbers finite as `f32` is none, as
+        // `pdfcraft_annot::summaries` reads it: both lists of the comments agree. Its corners
+        // may come in any order.
+        let popup = d.get(b"Popup").ok().and_then(|o| self.dict(o)).filter(is_own).and_then(|p| {
+            let rect = self.resolve(p.get(b"Rect").ok()?).as_array().ok()?;
+            let nums: Vec<f32> = rect.iter().filter_map(|v| self.resolve(v).as_float().ok()).collect();
+            let [x0, y0, x1, y1] = nums[..] else { return None };
+            if !nums.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            Some(Popup {
+                rect: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+                open: p.get(b"Open").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false),
+            })
+        });
+        let modified_pdf = self.text(d, b"M");
+        Annotation {
+            page,
+            subtype,
+            author: self.text(d, b"T"),
+            // Acrobat ends lines with CR, which the interface would draw as nothing (keep
+            // in step with `pdfcraft_annot::summaries`).
+            contents: self.text(d, b"Contents").map(|s| s.replace("\r\n", "\n").replace('\r', "\n")),
+            modified: modified_pdf.as_deref().map(pretty_date),
+            modified_pdf,
+            name: self.text(d, b"NM"),
+            in_reply_to,
+            parent,
+            grouped: self.name(d, b"RT").as_deref() == Some("Group"),
+            rect,
+            color,
+            index,
+            state: state_or_default(self.text(d, b"State"), self.text(d, b"StateModel").as_deref()),
+            quads,
+            locked: d.get(b"F").ok().and_then(|f| self.resolve(f).as_i64().ok()).unwrap_or(0) & 128 != 0,
+            intent: self.name(d, b"IT"),
+            fill_sign,
+            no_rotate: d.get(b"F").is_ok_and(|f| draw_flags(self.resolve(f)) & 16 != 0),
+            points,
+            text_box,
+            popup,
+        }
+    }
+
+    /// `text_budget` is what is left of [`MAX_LINK_ATTACHMENT_TEXT_BYTES`].
+    /// When `page_window` is `Some`, only pages in that set are scanned.
+    /// Returns indirect references to `/Subtype /Widget` annotations carrying `/FT`, `/T`, or
+    /// `/Parent` so unlisted form fields can be adopted without a second walk over every page.
+    pub(super) fn annotations(&self, info: &mut DocInfo, text_budget: &mut usize, page_window: Option<&BTreeSet<usize>>) -> Vec<ObjectId> {
+        // Indirect `/QuadPoints` arrays whose quadrilaterals did not fit what was left of the budget:
+        // the budget only shrinks, so they are not read again (review on #4474).
+        let mut unfit_quads: HashSet<ObjectId> = HashSet::new();
+        let (slots, entries) = self.collect_annotation_entries(page_window);
+        let mut widget_annots = Vec::new();
         let mut kept = 0usize;
-        // Once the comment budget is spent, comments are no longer built, but links and attachments
-        // are still listed.
+        // Once the comment budget is spent, comments are no longer built, but links, widgets
+        // and attachments are still listed.
         let mut comments_full = false;
         // Link JavaScript has its own source budget, apart from link text (#2081).
         let mut scripts = LinkScripts::default();
@@ -214,10 +360,17 @@ impl<'a> Inspector<'a> {
                 self.collect_link(info, (page, index), d, text_budget, &mut unfit_quads, &mut scripts);
                 continue;
             }
-            // Not comments: form widgets, pop-ups and non-markup annotations such as the
-            // Screen annotation that drives a LaTeX `animate` player (keep in step with
-            // `pdfcraft_annot::is_comment_subtype`).
-            if matches!(subtype.as_str(), "Widget" | "Popup" | "Screen" | "Movie" | "RichMedia" | "3D" | "PrinterMark" | "TrapNet" | "Watermark") {
+            if subtype == "Widget" {
+                if let Object::Reference(id) = a
+                    && (d.get(b"FT").is_ok() || d.get(b"T").is_ok() || d.get(b"Parent").is_ok())
+                {
+                    widget_annots.push(*id);
+                }
+                continue;
+            }
+            // Not comments: pop-ups and non-markup annotations such as the Screen annotation that
+            // drives a LaTeX `animate` player (keep in step with `pdfcraft_annot::is_comment_subtype`).
+            if matches!(subtype.as_str(), "Popup" | "Screen" | "Movie" | "RichMedia" | "3D" | "PrinterMark" | "TrapNet" | "Watermark") {
                 continue;
             }
             if comments_full {
@@ -237,109 +390,7 @@ impl<'a> Inspector<'a> {
                 comments_full = true;
                 continue;
             }
-            let rect = rect4(self.resolve(d.get(b"Rect").unwrap_or(&Object::Null)));
-            let c = match d.get(b"C").map(|o| self.resolve(o)) {
-                Ok(Object::Array(c)) => Some(c),
-                _ => None,
-            };
-            // Three numbers, some given by reference, with a non-number read as 0.
-            let rgb = c.filter(|c| c.len() == 3).map(|c| {
-                let f = |i: usize| c.get(i).map_or(0.0, |o| self.resolve(o).as_float().unwrap_or(0.0));
-                [f(0), f(1), f(2)]
-            });
-            // Other comments list the stroke colour as pdfcraft-annot draws it and lists it
-            // (`summaries`): grey, CMYK, a non-number among four entries read as 0.
-            let mut color = if subtype == "FreeText" { rgb } else { c.and_then(|c| drawn_color(c)).or(rgb) };
-            // A text box's /C is its background; its text colour is in /DA.
-            if subtype == "FreeText"
-                && let Some(da) = self.text(d, b"DA")
-            {
-                let t: Vec<&str> = da.split_whitespace().collect();
-                if let Some(i) = t.iter().position(|x| *x == "rg")
-                    && i >= 3
-                {
-                    let f = |k: usize| t[k].parse::<f32>().unwrap_or(0.0);
-                    color = Some([f(i - 3), f(i - 2), f(i - 1)]);
-                }
-            }
-            // Only usable quads, by the rule redaction apply reads them with (keep in step with
-            // `pdfcraft_annot::summaries`): a malformed one is not drawn as zeros.
-            let quads = match d.get(b"QuadPoints").map(|o| self.resolve(o)) {
-                Ok(Object::Array(q)) => {
-                    let entries = q.iter().map(|o| self.resolve(o).as_float().ok().map(f64::from));
-                    pdfcraft_geom::quad_points::usable_quads(entries).into_iter().map(|quad| quad.map(|v| v as f32)).collect()
-                }
-                _ => Vec::new(),
-            };
-            let in_reply_to = d.get(b"IRT").ok().and_then(|o| self.dict(o)).and_then(|p| self.text(p, b"NM"));
-            let parent = d.get(b"IRT").ok().and_then(|o| self.resolved_id(o)).and_then(|r| slots.get(&r).copied());
-            let fill_sign = self.is_fill_sign(d, &subtype);
-            // Keep in step with `pdfcraft_annot::summaries`.
-            let key: &[u8] = if subtype == "Line" { b"L" } else { b"Vertices" };
-            let points = match d.get(key).map(|o| self.resolve(o)) {
-                Ok(Object::Array(v)) if matches!(subtype.as_str(), "Line" | "PolyLine" | "Polygon") => {
-                    let v: Vec<f32> = v.iter().map(|o| o.as_float().unwrap_or(0.0)).collect();
-                    let pts: Vec<[f32; 2]> = v.as_chunks::<2>().0.to_vec();
-                    if subtype == "Line" && pts.len() != 2 { Vec::new() } else { pts }
-                }
-                _ => Vec::new(),
-            };
-            // A callout: its arrow point and knee, and its text box (keep in step with
-            // `pdfcraft_annot::summaries`).
-            let (points, text_box) = match self.callout(d, rect) {
-                Some((lead, text_box)) if subtype == "FreeText" => (lead, Some(text_box)),
-                _ => (points, None),
-            };
-            // Only the comment's own pop-up: a pop-up annotation whose /Parent, if any, is a
-            // reference to this comment (keep in step with `pdfcraft_annot::summaries`).
-            let own = self.resolved_id(a);
-            let is_own = |p: &&Dictionary| {
-                self.name(p, b"Subtype").as_deref() == Some("Popup")
-                    && p.get(b"Parent")
-                        .map_or(true, |parent| parent.as_reference().is_ok() && self.resolved_id(parent).is_some_and(|id| Some(id) == own))
-            };
-            // A pop-up without a `/Rect` of four numbers finite as `f32` is none, as
-            // `pdfcraft_annot::summaries` reads it: both lists of the comments agree. Its corners
-            // may come in any order.
-            let popup = d.get(b"Popup").ok().and_then(|o| self.dict(o)).filter(is_own).and_then(|p| {
-                let rect = self.resolve(p.get(b"Rect").ok()?).as_array().ok()?;
-                let nums: Vec<f32> = rect.iter().filter_map(|v| self.resolve(v).as_float().ok()).collect();
-                let [x0, y0, x1, y1] = nums[..] else { return None };
-                if !nums.iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                Some(Popup {
-                    rect: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
-                    open: p.get(b"Open").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false),
-                })
-            });
-            let modified_pdf = self.text(d, b"M");
-            let annotation = Annotation {
-                page,
-                subtype,
-                author: self.text(d, b"T"),
-                // Acrobat ends lines with CR, which the interface would draw as nothing (keep
-                // in step with `pdfcraft_annot::summaries`).
-                contents: self.text(d, b"Contents").map(|s| s.replace("\r\n", "\n").replace('\r', "\n")),
-                modified: modified_pdf.as_deref().map(pretty_date),
-                modified_pdf,
-                name: self.text(d, b"NM"),
-                in_reply_to,
-                parent,
-                grouped: self.name(d, b"RT").as_deref() == Some("Group"),
-                rect,
-                color,
-                index,
-                state: state_or_default(self.text(d, b"State"), self.text(d, b"StateModel").as_deref()),
-                quads,
-                locked: d.get(b"F").ok().and_then(|f| self.resolve(f).as_i64().ok()).unwrap_or(0) & 128 != 0,
-                intent: self.name(d, b"IT"),
-                fill_sign,
-                no_rotate: d.get(b"F").is_ok_and(|f| draw_flags(self.resolve(f)) & 16 != 0),
-                points,
-                text_box,
-                popup,
-            };
+            let annotation = self.build_comment_annotation((page, index), a, d, subtype, &slots);
             kept = kept.saturating_add(retained(&annotation).max(raw));
             if kept > MAX_ANNOTATION_BYTES {
                 comments_full = true;
@@ -350,6 +401,7 @@ impl<'a> Inspector<'a> {
         info.annotations.sort_by(|a, b| a.page.cmp(&b.page).then(b.rect[3].total_cmp(&a.rect[3])));
         link_replies(&mut info.annotations);
         fill_group_text(&mut info.annotations);
+        widget_annots
     }
 
     /// A callout's arrow point and knee (`/CL`, four or six numbers, without the end that meets
@@ -799,7 +851,7 @@ impl<'a> Inspector<'a> {
 
     pub(super) fn field(
         &self,
-        o: &'a Object,
+        o: &Object,
         parent: Option<(&str, Option<String>, Option<i64>)>,
         out: &mut Vec<Field>,
         walk: &mut FieldWalk,

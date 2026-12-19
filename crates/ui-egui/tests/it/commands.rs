@@ -370,7 +370,7 @@ fn a_tool_chosen_with_no_document_asks_for_one_and_runs_on_it() {
     let (_, id) = h.state().active_ids().unwrap();
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.name, "picked.pdf");
-    assert_eq!(doc.bytes.as_slice(), fixture(2).as_slice());
+    assert_eq!(doc.working_bytes().as_slice(), fixture(2).as_slice());
     // Cancelled: nothing opens and nothing runs.
     let mut h = harness_picking(None, |_| {});
     run_command(&mut h, "export.text");
@@ -699,9 +699,9 @@ fn the_open_recent_menu_lists_files_and_opens_one() {
     let app = h.state();
     let active = app.active.unwrap();
     assert_eq!(app.session.get(app.views[active].id).and_then(|d| d.path.as_deref()), Some(path.as_str()), "the active tab is the recent file");
-    assert_eq!(app.session.get(app.views[active].id).unwrap().bytes.as_slice(), fixture(2).as_slice());
+    assert_eq!(app.session.get(app.views[active].id).unwrap().working_bytes().as_slice(), fixture(2).as_slice());
     assert!(app.views.iter().any(|view| view.id == original));
-    assert_eq!(app.session.get(original).unwrap().bytes.as_slice(), fixture(3).as_slice());
+    assert_eq!(app.session.get(original).unwrap().working_bytes().as_slice(), fixture(3).as_slice());
 }
 
 fn recent_file(name: &str) -> pdfcraft_ui_egui::RecentFile {

@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 mod assets;
+mod bench;
 mod corpus;
 mod demo_pdf;
 mod fuzz;
@@ -65,6 +66,7 @@ const COMMANDS: &[(&str, &str, Command)] = &[
         "Hash the web build's OCR worker files and name the worker in index.html (a Trunk post-build hook runs it)",
         web::worker_link,
     ),
+    ("bench", "Run the performance benchmark suite (--phase, --rm-pdf, --dev, --skip-ui, --fixtures-only, --verify)", bench::run),
 ];
 
 fn version_cmd(args: &[String]) -> anyhow::Result<()> {

@@ -35,7 +35,6 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
         Text::new(crate::i18n::fmt(tl!("{n} pages selected"), &[("n", &count)])).show(ui);
     }
 
-    let source = crate::canvas::pictures::DocPages::new(&app.session, id);
     let before = view.thumbnail_zoom();
     let mut zoom = f64::from(before);
     let current = view.current();
@@ -44,6 +43,7 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let reveal = (!dragging && (view.panel_followed != Some(current) || view.panel_zoom_followed != before)).then_some(current);
     view.panel_followed = Some(current);
     view.panel_zoom_followed = before;
+    let source = crate::canvas::pictures::DocPages::new(&app.session, id).preview(true).revisions(&view.revisions);
     let output = PageThumbnails::new(tl!("Pages"), &source, &mut view.selected, current, DataColor::new(egui::Color32::WHITE))
         .id(grid_id)
         .picks_beside_current(true)

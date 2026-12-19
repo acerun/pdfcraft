@@ -25,7 +25,7 @@ fn sheet_texts(bytes: Vec<u8>) -> Vec<String> {
 #[test]
 fn printer_marks_go_on_the_printed_sheets_and_not_the_document() {
     let (s, id) = session_with(3);
-    let before = s.get(id).unwrap().bytes.clone();
+    let before = s.get(id).unwrap().working_bytes();
     let plain = s.print_pdf(id, &actual(vec![1])).unwrap();
     let marked = s.print_pdf_marked(id, &actual(vec![1]), Some(&marks())).unwrap();
     assert!(inked(marked.clone()) > inked(plain.clone()) + 200, "trim and bleed marks, targets and colour bars are drawn");
@@ -33,7 +33,7 @@ fn printer_marks_go_on_the_printed_sheets_and_not_the_document() {
     assert!(texts[0].contains("proof.pdf") && texts[0].contains("2 of 3") && texts[0].contains("2026-11-12"), "{texts:?}");
     assert!(!sheet_texts(plain)[0].contains("2 of 3"));
     let doc = s.get(id).unwrap();
-    assert!(Arc::ptr_eq(&doc.bytes, &before) && !doc.dirty, "the document itself is untouched");
+    assert!(Arc::ptr_eq(&doc.working_bytes(), &before) && !doc.dirty, "the document itself is untouched");
 }
 
 /// Each printed page carries its own place in the document, in the order printed, a page

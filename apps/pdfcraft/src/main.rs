@@ -34,7 +34,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pdfcraft_ui_egui::PdfCraftApp;
@@ -432,18 +432,20 @@ fn main() -> eframe::Result {
         log::warn!("the previous PdfCraft Nightly ended without finishing its session record");
     }
     // Who draws the window frame: the platform and Preferences ▸ Use system title bar decide,
-    // unless `PDFCRAFT_TITLEBAR` overrides them. The store is read here and opened again by the
-    // app (each window attempt opens its own: the OpenGL retry runs the creator again).
+    // unless `PDFCRAFT_TITLEBAR` overrides them. The store is opened once here and passed into the
+    // app creator (if an OpenGL retry runs after it was already taken, it falls back to opening a
+    // fresh store).
     // The interface language is read the same way, for the fonts the runtime installs with.
     startup_stage(startup_time, "reading startup preferences");
+    let settings = pdfcraft_ui_egui::settings::open();
     let (title_bar, saved_lang) = {
-        let settings = pdfcraft_ui_egui::settings::open();
         let saved = settings.get();
         let title_bar = saved.layout.system_title_bar.map_or(Default::default(), |on| {
             if on { craft::window::policy::TitleBarPref::System } else { craft::window::policy::TitleBarPref::Integrated }
         });
         (title_bar, saved.behavior.language.clone())
     };
+    let initial_settings = Rc::new(RefCell::new(Some(settings)));
     let lang = startup_lang(saved_lang.as_deref(), &options);
     let choice = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
@@ -463,6 +465,7 @@ fn main() -> eframe::Result {
         lang,
         two_paged,
         nightly_watch: nightly_watch.clone(),
+        settings: initial_settings,
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -642,6 +645,8 @@ struct Launch {
     lang: pdfcraft_ui_egui::i18n::Lang,
     two_paged: bool,
     nightly_watch: nightly_session::Shared,
+    /// Settings store opened during startup, handed to the first app creator that runs.
+    settings: Rc<RefCell<Option<pdfcraft_ui_egui::settings::Store>>>,
 }
 
 impl Launch {
@@ -741,6 +746,7 @@ fn app_creator<'a>(
         lang,
         two_paged,
         nightly_watch,
+        settings: initial_settings,
     } = launch;
     // Whether the app's own bar is the title bar, so the window is undecorated.
     #[cfg(target_os = "windows")]
@@ -763,6 +769,7 @@ fn app_creator<'a>(
         let apple_events_poll = apple_events.connect(intake.sender(), &cc.egui_ctx);
         startup_stage(startup_time, "initializing application and recovery");
         let mut app = PdfCraftApp::with_intake(&cc.egui_ctx, intake);
+        app.set_installed_ui_font_language(lang);
         app.requires_native_frame = requires_native_frame;
         #[cfg(target_os = "linux")]
         if let Some(window) = cc.winit_window() {
@@ -782,7 +789,7 @@ fn app_creator<'a>(
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
         startup_stage(startup_time, "applying preferences");
-        let settings = pdfcraft_ui_egui::settings::open();
+        let settings = initial_settings.try_borrow_mut().ok().and_then(|mut slot| slot.take()).unwrap_or_else(pdfcraft_ui_egui::settings::open);
         app.apply_settings(settings.get());
         app.attach_settings(settings);
         #[cfg(target_os = "windows")]

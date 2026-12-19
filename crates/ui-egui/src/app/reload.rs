@@ -87,7 +87,7 @@ impl PdfCraftApp {
         if let Some(bytes) = &change.bytes
             && self.session.get(change.key).is_some_and(|d| d.file_bytes().as_slice() == bytes.as_slice())
         {
-            self.watch.known_as(change.key, &change.path, Some(change.stamp));
+            self.watch.known_stamp_only_as(change.key, &change.path, Some(change.stamp));
             return;
         }
         if self.has_unsaved_work(i) {
@@ -114,7 +114,7 @@ impl PdfCraftApp {
         let stamp = FileStamp::at(path);
         match std::fs::read(path) {
             Ok(bytes) => {
-                self.watch.known_as(doc, path, stamp);
+                self.watch.known_stamp_only_as(doc, path, stamp);
                 self.reload_view(ctx, i, Arc::new(bytes));
             }
             Err(e) => {
@@ -131,6 +131,7 @@ impl PdfCraftApp {
         let Some(id) = self.views.get(i).map(|v| v.id) else { return };
         match self.session.reload(id, bytes) {
             Ok(()) => {
+                let _ = self.doc_scans.reprioritize(|key, prio| (*key != id).then_some(prio));
                 // Whatever was unsaved is gone, so there is nothing left to recover, and no
                 // signature placed since the last save is left to ask about locking (#2149).
                 self.forget_recovery(id);
@@ -139,6 +140,11 @@ impl PdfCraftApp {
                     view.document_replaced(ctx, &doc.info);
                 }
                 self.share_redaction_state(i);
+                if self.session.get(id).is_some_and(pdfcraft_engine::Document::needs_background_scan) {
+                    let path = self.session.get(id).and_then(|d| d.path.clone());
+                    let stamp = path.as_deref().and_then(|p| FileStamp::at(Path::new(p)));
+                    self.maybe_start_background_scan(id, path.as_deref(), stamp);
+                }
                 // What the form's scripts said while it opened, as on opening. A tab in the background keeps it until
                 // it is shown, as its other script output waits (the frame hands on only the active document's):
                 // its messages and a failure's notice aren't said over another document.

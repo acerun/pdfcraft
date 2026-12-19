@@ -2,7 +2,8 @@ use craft::review::ui::thread::{NOTE_POPUP_LIMITS, NoteDrafts, NotePopup, NotePo
 use craft::ui::contract::overlay::PlacementKind;
 
 use super::state::PageCx;
-use super::{Annotation, CommentPrefs, DocInfo, DocView, Edit, Rect};
+use super::{Annotation, CommentPrefs, CommentView, DocInfo, DocView, Edit, Rect};
+use crate::canvas::ui_index::DocUiIndex;
 
 /// A comment with a pop-up window of its own: not a text box, a Fill & Sign mark, a reply or a
 /// status (replies are found by `/IRT` reference, [`Annotation::is_comment`]).
@@ -104,29 +105,25 @@ fn modified_seconds(a: &Annotation) -> Option<i64> {
 /// comment. Replace Text as `main` writes it keeps the replacement on the caret grouped under an empty
 /// strikeout: the window shows and edits the caret's text, and locking the comment locks that text too.
 /// Returns the messages and the annotation holding the comment's text.
-fn messages(
-    info: &DocInfo,
-    tops: &std::collections::HashMap<(usize, usize), (usize, usize)>,
-    a: &Annotation,
-    allowed: bool,
-) -> (Vec<Owned>, (usize, usize)) {
+fn messages(info: &DocInfo, ui_index: &DocUiIndex, annot_idx: usize, a: &Annotation, allowed: bool) -> (Vec<Owned>, (usize, usize)) {
     let key = (a.page, a.index);
-    let replies: Vec<&Annotation> = info
-        .annotations
+    let replies: Vec<&Annotation> = ui_index
+        .replies_for_top(a.page, a.index)
         .iter()
-        .filter(|r| r.state.is_none() && !r.grouped && r.parent.is_some_and(|parent| tops.get(&(r.page, r.index)).copied().unwrap_or(parent) == key))
+        .filter_map(|&i| info.annotations.get(i))
+        .filter(|r| r.state.is_none() && !r.grouped)
         .collect();
-    let mut holder = info
-        .annotations
-        .iter()
-        .find(|r| {
-            r.grouped
-                && r.parent == Some(key)
-                && a.contents.as_deref().unwrap_or("").is_empty()
-                && r.contents.as_deref().is_some_and(|c| !c.is_empty())
-        })
-        .cloned()
-        .unwrap_or_else(|| a.clone());
+    let mut holder = if a.contents.as_deref().unwrap_or("").is_empty() {
+        ui_index
+            .group_members_of(annot_idx)
+            .iter()
+            .filter_map(|&i| info.annotations.get(i))
+            .find(|r| r.grouped && r.parent == Some(key) && r.contents.as_deref().is_some_and(|c| !c.is_empty()))
+            .cloned()
+            .unwrap_or_else(|| a.clone())
+    } else {
+        a.clone()
+    };
     holder.locked |= a.locked;
     let kind = tl!(crate::comments_panel::kind_label(a));
     let mut out = vec![Owned {
@@ -161,6 +158,117 @@ fn messages(
     (out, (holder.page, holder.index))
 }
 
+struct PopupEnv<'a> {
+    info: &'a DocInfo,
+    prefs: &'a CommentPrefs,
+    ui_index: &'a DocUiIndex,
+    allowed: bool,
+    hovered: Option<(usize, usize)>,
+    now: i64,
+}
+
+fn clamp_popup_size(size: egui::Vec2) -> egui::Vec2 {
+    let limits = NOTE_POPUP_LIMITS;
+    let max = limits.max.unwrap_or(egui::Vec2::splat(f32::MAX));
+    size.max(limits.min).min(max)
+}
+
+fn popup_placement_edit(at: Rect, kind: PlacementKind, saved: egui::Vec2, placed: Rect, pcx: &PageCx<'_>, index: usize) -> Option<Edit> {
+    let rect = Rect::from_min_size(placed.left_top(), saved);
+    let resized = match kind {
+        PlacementKind::Size(_) => true,
+        PlacementKind::Keyboard => (at.size() - rect.size()).length() >= 0.5,
+        _ => false,
+    };
+    if resized {
+        // The window's size in points is the `/Rect`'s, its upper left corner kept where it is on
+        // screen. A page turned a quarter shows the `/Rect`'s width down the screen. A press that
+        // ends where it began changes nothing.
+        let s = clamp_popup_size(at.size());
+        let zoom = pcx.xf.zoom();
+        if (s - saved).length() >= 2.0 && zoom.is_finite() && zoom > 0.0 {
+            let turn = pcx.info.pages.get(pcx.page).map_or(0, |pg| u32::from(pg.rotation)) + u32::from(pcx.xf.rot);
+            let on_page = if turn % 180 == 90 { egui::vec2(s.y, s.x) } else { s } * zoom;
+            let user = super::bridge::screen_to_user_rect(pcx, Rect::from_min_size(placed.left_top(), on_page));
+            return Some(Edit::SetAnnotationPopup { page: pcx.page, index, rect: Some(user), open: None });
+        }
+    } else if at.left_top().distance(rect.left_top()) >= 2.0 {
+        // The same size on the page, at the new place.
+        let user = super::bridge::screen_to_user_rect(pcx, Rect::from_min_size(at.left_top(), placed.size()));
+        return Some(Edit::SetAnnotationPopup { page: pcx.page, index, rect: Some(user), open: None });
+    }
+    None
+}
+
+fn show_page_popup(ui: &mut egui::Ui, comments: &mut CommentView, env: &PopupEnv<'_>, pcx: &PageCx<'_>, annot_idx: usize, edits: &mut Vec<Edit>) {
+    let page = pcx.page;
+    let Some(a) = env.info.annotations.get(annot_idx).filter(|a| has_popup(a)) else { return };
+    let Some(p) = a.popup.filter(|p| p.open) else { return };
+    let placed = pcx.xf.user_rect(env.info, page, p.rect);
+    // Its size is the pop-up's `/Rect` in points on screen whatever the zoom; a `/Rect` with numbers
+    // that aren't finite gives the least size.
+    let side = |lo: f32, hi: f32| Some((hi - lo).abs()).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let saved = clamp_popup_size(egui::vec2(side(p.rect[0], p.rect[2]), side(p.rect[1], p.rect[3])));
+    let rect = Rect::from_min_size(placed.left_top(), saved);
+    let (owned, holder) = messages(env.info, env.ui_index, annot_idx, a, env.allowed);
+    let msgs: Vec<NotePopupMessage<'_>> = owned
+        .iter()
+        .map(|m| NotePopupMessage {
+            id: m.id,
+            title: &m.title,
+            author: &m.author,
+            text: &m.text,
+            modified: m.modified,
+            depth: m.depth,
+            editable: m.editable,
+        })
+        .collect();
+    let mark = pcx.screen_rects(a).next();
+    // PLAN: `Annotation::color` is f32 components in 0..=1; the window takes 8-bit.
+    // A comment with no colour has the note yellow, as the page icon does.
+    let color = Some(a.color.map_or([0xFF, 0xD6, 0x5C], |c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)));
+    let selected = comments.is_selected((page, a.index));
+    let popup_id = comments.popup_id((page, a.index));
+    let window_label = match owned.first() {
+        Some(m) if !m.author.is_empty() => format!("{} – {}", m.title, m.author),
+        Some(m) => m.title.clone(),
+        None => String::new(),
+    };
+    let drafts: &mut NoteDrafts = comments.popup_drafts.entry((page, a.index)).or_default();
+    let mut window = NotePopup::new(popup_id, window_label, rect, &msgs, drafts).color(color).selected(selected).now(env.now).allowed(env.allowed);
+    if let Some(mark) = mark {
+        window = window.anchor(mark, env.hovered == Some((page, a.index)));
+    }
+    let out = window.show(ui);
+    if out.closed {
+        edits.push(Edit::SetAnnotationPopup { page, index: a.index, rect: None, open: Some(false) });
+    }
+    if let Some(text) = out.body {
+        let text = text.trim_end().to_string();
+        let current = env
+            .ui_index
+            .annot_index(holder.0, holder.1)
+            .and_then(|i| env.info.annotations.get(i))
+            .and_then(|r| r.contents.as_deref())
+            .unwrap_or_default();
+        if text != current {
+            edits.push(Edit::SetAnnotationContents { page: holder.0, index: holder.1, text });
+        }
+    }
+    if let Some((id, text)) = out.reply
+        && let Some(m) = owned.iter().find(|m| m.id == id)
+        && !text.trim().is_empty()
+    {
+        edits.push(Edit::ReplyToAnnotation { page: m.key.0, index: m.key.1, text: text.trim().to_string(), author: env.prefs.author.clone() });
+    }
+    if let Some((at, kind)) = out.placed
+        && env.allowed
+        && let Some(edit) = popup_placement_edit(at, kind, saved, placed, pcx, a.index)
+    {
+        edits.push(edit);
+    }
+}
+
 /// The open pop-up windows of the comments on screen: each a framework note window with its comment's
 /// text, editable in place, and its replies. The window keeps its size on screen as the page zooms; its
 /// place and size are saved with the comment when a move or resize ends, and × closes it. Returns the edits
@@ -176,97 +284,22 @@ pub(crate) fn note_popups(
     allowed: bool,
     hovered: Option<(usize, usize)>,
 ) -> Option<Edit> {
+    if hidden || !view.ui_index.has_open_popups {
+        return None;
+    }
     let mut edits: Vec<Edit> = Vec::new();
-    // The comment each reply files under, as the Comments panel threads them (by reference).
-    let tops = pdfcraft_render::thread_tops(&info.annotations);
-    let now = (craft::platform::clock::unix_ms() / 1000.0) as i64;
-    let limits = NOTE_POPUP_LIMITS;
-    let max = limits.max.unwrap_or(egui::Vec2::splat(f32::MAX));
-    let clamp = |s: egui::Vec2| s.max(limits.min).min(max);
-    for (page, xf) in view.page_xforms() {
+    let xforms = view.page_xforms();
+    let ui_index = &view.ui_index;
+    let comments = &mut view.session.comments;
+    let env = PopupEnv { info, prefs, ui_index, allowed, hovered, now: (craft::platform::clock::unix_ms() / 1000.0) as i64 };
+    for (page, xf) in xforms {
+        let open_indices = ui_index.page_open_popups(page);
+        if open_indices.is_empty() {
+            continue;
+        }
         let pcx = PageCx { page, xf: &xf, info, prefs, allowed, hidden };
-        let shown: Vec<&Annotation> =
-            info.annotations.iter().filter(|a| !hidden && a.page == page && has_popup(a) && a.popup.is_some_and(|p| p.open)).collect();
-        for a in shown {
-            let Some(p) = a.popup else { continue };
-            let placed = xf.user_rect(info, page, p.rect);
-            // Its size is the pop-up's `/Rect` in points on screen whatever the zoom; a `/Rect` with numbers
-            // that aren't finite gives the least size.
-            let side = |lo: f32, hi: f32| Some((hi - lo).abs()).filter(|v| v.is_finite()).unwrap_or(0.0);
-            let saved = clamp(egui::vec2(side(p.rect[0], p.rect[2]), side(p.rect[1], p.rect[3])));
-            let rect = Rect::from_min_size(placed.left_top(), saved);
-            let (owned, holder) = messages(info, &tops, a, allowed);
-            let msgs: Vec<NotePopupMessage<'_>> = owned
-                .iter()
-                .map(|m| NotePopupMessage {
-                    id: m.id,
-                    title: &m.title,
-                    author: &m.author,
-                    text: &m.text,
-                    modified: m.modified,
-                    depth: m.depth,
-                    editable: m.editable,
-                })
-                .collect();
-            let mark = pcx.screen_rects(a).next();
-            // PLAN: `Annotation::color` is f32 components in 0..=1; the window takes 8-bit.
-            // A comment with no colour has the note yellow, as the page icon does.
-            let color = Some(a.color.map_or([0xFF, 0xD6, 0x5C], |c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)));
-            let selected = view.session.comments.is_selected((page, a.index));
-            let popup_id = view.session.comments.popup_id((page, a.index));
-            let window_label = match owned.first() {
-                Some(m) if !m.author.is_empty() => format!("{} – {}", m.title, m.author),
-                Some(m) => m.title.clone(),
-                None => String::new(),
-            };
-            let drafts: &mut NoteDrafts = view.session.comments.popup_drafts.entry((page, a.index)).or_default();
-            let mut window = NotePopup::new(popup_id, window_label, rect, &msgs, drafts).color(color).selected(selected).now(now).allowed(allowed);
-            if let Some(mark) = mark {
-                window = window.anchor(mark, hovered == Some((page, a.index)));
-            }
-            let out = window.show(ui);
-            if out.closed {
-                edits.push(Edit::SetAnnotationPopup { page, index: a.index, rect: None, open: Some(false) });
-            }
-            if let Some(text) = out.body {
-                let text = text.trim_end().to_string();
-                let current = info.annotations.iter().find(|r| (r.page, r.index) == holder).and_then(|r| r.contents.as_deref()).unwrap_or_default();
-                if text != current {
-                    edits.push(Edit::SetAnnotationContents { page: holder.0, index: holder.1, text });
-                }
-            }
-            if let Some((id, text)) = out.reply
-                && let Some(m) = owned.iter().find(|m| m.id == id)
-                && !text.trim().is_empty()
-            {
-                edits.push(Edit::ReplyToAnnotation { page: m.key.0, index: m.key.1, text: text.trim().to_string(), author: prefs.author.clone() });
-            }
-            if let Some((at, kind)) = out.placed
-                && allowed
-            {
-                let resized = match kind {
-                    PlacementKind::Size(_) => true,
-                    PlacementKind::Keyboard => (at.size() - rect.size()).length() >= 0.5,
-                    _ => false,
-                };
-                if resized {
-                    // The window's size in points is the `/Rect`'s, its upper left corner kept where it is on
-                    // screen. A page turned a quarter shows the `/Rect`'s width down the screen. A press that
-                    // ends where it began changes nothing.
-                    let s = clamp(at.size());
-                    let zoom = xf.zoom();
-                    if (s - saved).length() >= 2.0 && zoom.is_finite() && zoom > 0.0 {
-                        let turn = info.pages.get(page).map_or(0, |pg| u32::from(pg.rotation)) + u32::from(xf.rot);
-                        let on_page = if turn % 180 == 90 { egui::vec2(s.y, s.x) } else { s } * zoom;
-                        let user = super::bridge::screen_to_user_rect(&pcx, Rect::from_min_size(placed.left_top(), on_page));
-                        edits.push(Edit::SetAnnotationPopup { page, index: a.index, rect: Some(user), open: None });
-                    }
-                } else if at.left_top().distance(rect.left_top()) >= 2.0 {
-                    // The same size on the page, at the new place.
-                    let user = super::bridge::screen_to_user_rect(&pcx, Rect::from_min_size(at.left_top(), placed.size()));
-                    edits.push(Edit::SetAnnotationPopup { page, index: a.index, rect: Some(user), open: None });
-                }
-            }
+        for &annot_idx in open_indices {
+            show_page_popup(ui, comments, &env, &pcx, annot_idx, &mut edits);
         }
     }
     match edits.len() {

@@ -1,7 +1,7 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::RenderMode;
+use crate::{CachedGlyphStrips, RenderMode};
 use crate::dispatch::Dispatcher;
 use crate::dispatch::multi_threaded::cost::{COST_THRESHOLD, estimate_render_task_cost};
 use crate::dispatch::multi_threaded::worker::Worker;
@@ -653,6 +653,36 @@ impl Dispatcher for MultiThreadedDispatcher {
     fn pop_clip_path(&mut self) {
         self.flush_tasks();
         self.clip_context.pop_clip();
+    }
+
+    fn has_clip_path(&self) -> bool {
+        true
+    }
+
+    fn fill_cached_strips(
+        &mut self,
+        _cached: &CachedGlyphStrips,
+        _offset_x: u16,
+        _offset_y_tile: u16,
+        _paint: Paint,
+        _blend_mode: BlendMode,
+        _mask: Option<Mask>,
+        _encoded_paints: &[EncodedPaint],
+    ) -> bool {
+        false
+    }
+
+    fn fill_cached_strips_with_clip(
+        &mut self,
+        _cached: &CachedGlyphStrips,
+        _offset_x: u16,
+        _offset_y_tile: u16,
+        _paint: Paint,
+        _blend_mode: BlendMode,
+        _mask: Option<Mask>,
+        _encoded_paints: &[EncodedPaint],
+    ) -> bool {
+        false
     }
 }
 

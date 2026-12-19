@@ -102,7 +102,7 @@ impl PagePictures {
         let searching = self.queue.as_ref().is_some_and(|q| q.contains(&key));
         if !known && !searching {
             match doc.page_pictures_job(page) {
-                Some(work) if doc.bytes.len() < Self::SMALL_FILE => self.ready = Some((key, work())),
+                Some(work) if doc.approx_file_size() < Self::SMALL_FILE => self.ready = Some((key, work())),
                 Some(work) => self.start(jobs, wake, key, work),
                 None => self.ready = Some((key, Vec::new())),
             }

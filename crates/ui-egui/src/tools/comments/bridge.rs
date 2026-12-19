@@ -16,10 +16,13 @@ use craft::review::{Annotation as Marked, AnnotationEdit, AnnotationId, Annotati
 use super::geometry::{CARET_SIZE, frame, on_text, reshapable, resizable};
 use super::popups::has_popup;
 use super::state::{CommentView, Composer, ComposerKind, PageCx};
-use super::{Annotation, CommentPrefs, CommentTool, DocInfo, Edit, LineEnding, NewAnnotation, PageInfo, QuickTool, Shape, tool_for_default};
+use super::{
+    Annotation, CommentPrefs, CommentTool, DocInfo, Edit, LineEnding, NewAnnotation, PageInfo, QuickTool, Shape, tool_for, tool_for_default,
+};
 // PLAN: assumed `PagePart::new(owner, page, shape: Vec<egui::Rect>, layer)` with `.passes_drag()`, `.tip(String)` and
 // `.cursor(CursorIcon)`, and `Owner::Comment { index }` (pdf-canvas-w9, `canvas/page_parts.rs`).
 use crate::canvas::page_parts::{Owner, PageLayer, PagePart};
+use crate::canvas::ui_index::DocUiIndex;
 
 /// The id of the annotation at `index` on `page`: the page in the high 32 bits, the index in the low 32.
 pub(crate) fn id_of(page: usize, index: usize) -> AnnotationId {
@@ -55,12 +58,30 @@ pub(crate) struct PageMap<'a> {
     pub rotation: u16,
     /// The canvas view the pages are shown in this pass.
     pub view: CanvasView,
+    /// Optional precomputed per-page, group and lookup index for `info.annotations`.
+    ui_index: Option<&'a DocUiIndex>,
 }
 
 impl<'a> PageMap<'a> {
     /// A map over `pages` of the document `info`, shown turned by `rotation` degrees in the canvas `view`.
     pub(crate) fn new(info: &'a DocInfo, pages: &'a [PlacedPage], rotation: u16, view: CanvasView) -> Self {
-        Self { pages, info, rotation, view }
+        Self { pages, info, rotation, view, ui_index: None }
+    }
+
+    /// Attaches a precomputed [`DocUiIndex`] so annotation, group and hover lookups stay O(1) per visible page.
+    pub(crate) fn with_ui_index(mut self, ui_index: &'a DocUiIndex) -> Self {
+        self.ui_index = Some(ui_index);
+        self
+    }
+
+    /// The precomputed [`DocUiIndex`] attached to this map, if any.
+    pub(crate) fn ui_index(&self) -> Option<&'a DocUiIndex> {
+        self.ui_index
+    }
+
+    /// Looks up the annotation at `(page, index)` in O(1) when [`DocUiIndex`] is attached, falling back to a scan.
+    pub(crate) fn annotation(&self, page: usize, index: usize) -> Option<&'a Annotation> {
+        annot_at(self.info, self.ui_index, page, index)
     }
 
     fn placed(&self, page: usize) -> Option<&PlacedPage> {
@@ -250,14 +271,41 @@ pub(crate) fn rgb8(c: [f32; 3]) -> [u8; 3] {
     c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
+/// Like [`kind_of`], using `map.ui_index()` to inspect only a Caret's own group members instead of scanning the
+/// whole document for a Replace Text strikeout.
+fn kind_of_in_map(info: &DocInfo, map: &PageMap<'_>, a: &Annotation) -> AnnotationKind {
+    if a.fill_sign && a.subtype == "Ink" {
+        return AnnotationKind::Rectangle;
+    }
+    let tool = match tool_for(a) {
+        Some(CommentTool::Caret) => {
+            let Some(idx) = map.ui_index().filter(|_| !a.is_group_member()) else {
+                return kind_of(&info.annotations, a);
+            };
+            let replaces = idx.annot_index(a.page, a.index).is_some_and(|primary| {
+                idx.group_members_of(primary)
+                    .iter()
+                    .filter_map(|&m| info.annotations.get(m))
+                    .any(|s| s.is_group_member() && s.subtype == "StrikeOut" && s.intent.as_deref() == Some("StrikeOutTextEdit") && s.replies_to(a))
+            });
+            Some(if replaces { CommentTool::ReplaceText } else { CommentTool::Caret })
+        }
+        other => other,
+    };
+    tool.and_then(CommentTool::kind).unwrap_or(match a.subtype.as_str() {
+        "FreeText" => AnnotationKind::TextBox,
+        "Stamp" => AnnotationKind::Rectangle,
+        _ => AnnotationKind::Note,
+    })
+}
+
 /// The framework's annotation for `a`, in `map`'s document space, with `members` (its group's subordinates) joined
 /// to its shape.
 // PLAN: `DocInfo` carries no ink strokes, opacity or line width, and the image signatures' aspect lives in the view's
 // signature drag: `strokes` is empty, opacity 1 and width 1, and `aspect` is only a drawn signature's box.
-pub(super) fn marked(map: &PageMap<'_>, a: &Annotation, members: &[&Annotation], allowed: bool) -> Option<Marked> {
-    let info = map.info;
-    let page = info.pages.get(a.page)?;
-    let kind = kind_of(&info.annotations, a);
+pub(super) fn marked(info: &DocInfo, map: &PageMap<'_>, a: &Annotation, members: &[&Annotation], allowed: bool) -> Option<Marked> {
+    let page = map.info.pages.get(a.page)?;
+    let kind = kind_of_in_map(info, map, a);
     let rotation = page.rotation;
     let mut rect = map.doc_rect(a.page, frame(a, rotation));
     for m in members {
@@ -322,10 +370,78 @@ fn reach(tool: QuickTool) -> Option<fn(&Annotation) -> bool> {
     }
 }
 
-/// Every comment on the placed pages that `tool` reaches, except pop-ups. A group (`/RT /Group`, or a Replace Text
-/// pair) is one annotation under its primary's id with its members' shapes joined to it.
-pub(crate) fn annotations(info: &DocInfo, map: &PageMap<'_>, tool: QuickTool, allowed: bool) -> Vec<Marked> {
-    let Some(pick) = reach(tool) else { return Vec::new() };
+/// Whether `tool` reaches the comment `id` (already known to be a comment on a shown page).
+pub(super) fn reaches(map: &PageMap<'_>, tool: QuickTool, id: AnnotationId) -> bool {
+    match tool {
+        QuickTool::Select => true,
+        QuickTool::Fill(_) => {
+            let (page, index) = key_of(id);
+            map.annotation(page, index).is_some_and(|a| a.fill_sign)
+        }
+        QuickTool::Comment(t) if t.draws() || t.clicks_points() => true,
+        _ => false,
+    }
+}
+
+fn push_page_comments<'a>(all: &'a [Annotation], indices: &[usize], pick: fn(&Annotation) -> bool, out: &mut Vec<(usize, &'a Annotation)>) {
+    for &i in indices {
+        if let Some(a) = all.get(i)
+            && a.is_comment()
+            && a.subtype != "Popup"
+            && pick(a)
+        {
+            out.push((i, a));
+        }
+    }
+}
+
+fn collect_indexed(
+    info: &DocInfo,
+    map: &PageMap<'_>,
+    idx: &DocUiIndex,
+    only_page: Option<usize>,
+    pick: fn(&Annotation) -> bool,
+    allowed: bool,
+) -> Vec<Marked> {
+    let all = &info.annotations;
+    let mut shown: Vec<(usize, &Annotation)> = Vec::new();
+    match only_page {
+        Some(page) => {
+            if !map.shows(page) {
+                return Vec::new();
+            }
+            push_page_comments(all, idx.page_annotations(page), pick, &mut shown);
+        }
+        None => {
+            for (pos, placed) in map.pages.iter().enumerate() {
+                let page = placed.page;
+                if map.info.pages.get(page).is_none() || map.pages.get(..pos).is_some_and(|prev| prev.iter().any(|p| p.page == page)) {
+                    continue;
+                }
+                push_page_comments(all, idx.page_annotations(page), pick, &mut shown);
+            }
+        }
+    }
+    // In paint order (`/Annots`), not the inspection's: the framework takes the last listed as the topmost.
+    shown.sort_by_key(|(_, a)| (a.page, a.index));
+    let mut members_buf: Vec<&Annotation> = Vec::new();
+    shown
+        .into_iter()
+        .filter_map(|(i, a)| {
+            members_buf.clear();
+            for &m in idx.group_members_of(i) {
+                if let Some(member) = all.get(m)
+                    && member.is_group_member()
+                {
+                    members_buf.push(member);
+                }
+            }
+            marked(info, map, a, &members_buf, allowed)
+        })
+        .collect()
+}
+
+fn collect_fallback(info: &DocInfo, map: &PageMap<'_>, only_page: Option<usize>, pick: fn(&Annotation) -> bool, allowed: bool) -> Vec<Marked> {
     let all = &info.annotations;
     let primaries = pdfcraft_render::group_primaries(all);
     let mut members: HashMap<usize, Vec<&Annotation>> = HashMap::new();
@@ -334,20 +450,44 @@ pub(crate) fn annotations(info: &DocInfo, map: &PageMap<'_>, tool: QuickTool, al
             members.entry(*p).or_default().push(m);
         }
     }
-    let mut shown: Vec<(usize, &Annotation)> =
-        all.iter().enumerate().filter(|(_, a)| a.is_comment() && a.subtype != "Popup" && map.shows(a.page) && pick(a)).collect();
+    let mut shown: Vec<(usize, &Annotation)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| only_page.is_none_or(|p| a.page == p) && a.is_comment() && a.subtype != "Popup" && map.shows(a.page) && pick(a))
+        .collect();
     // In paint order (`/Annots`), not the inspection's: the framework takes the last listed as the topmost.
     shown.sort_by_key(|(_, a)| (a.page, a.index));
-    shown.into_iter().filter_map(|(i, a)| marked(map, a, members.get(&i).map_or(&[][..], Vec::as_slice), allowed)).collect()
+    shown.into_iter().filter_map(|(i, a)| marked(info, map, a, members.get(&i).map_or(&[][..], Vec::as_slice), allowed)).collect()
 }
 
-fn marker_boxes(map: &PageMap<'_>, anns: &[Marked], icon_side: f64) -> Vec<(AnnotationId, Rect)> {
+/// Every comment on the placed pages that `tool` reaches, except pop-ups. A group (`/RT /Group`, or a Replace Text
+/// pair) is one annotation under its primary's id with its members' shapes joined to it.
+pub(crate) fn annotations(info: &DocInfo, map: &PageMap<'_>, tool: QuickTool, allowed: bool) -> Vec<Marked> {
+    let Some(pick) = reach(tool) else { return Vec::new() };
+    match map.ui_index() {
+        Some(idx) => collect_indexed(info, map, idx, None, pick, allowed),
+        None => collect_fallback(info, map, None, pick, allowed),
+    }
+}
+
+/// Like [`annotations`], restricted to a single placed `page`.
+pub(crate) fn page_annotations(info: &DocInfo, map: &PageMap<'_>, page: usize, tool: QuickTool, allowed: bool) -> Vec<Marked> {
+    let Some(pick) = reach(tool) else { return Vec::new() };
+    match map.ui_index() {
+        Some(idx) => collect_indexed(info, map, idx, Some(page), pick, allowed),
+        None => collect_fallback(info, map, Some(page), pick, allowed),
+    }
+}
+
+/// The markers of commented text markup from pre-computed `anns`, in document units, an `icon_side` square.
+pub(super) fn markers_from(map: &PageMap<'_>, anns: &[Marked], icon_side: f64) -> Vec<(AnnotationId, Rect)> {
     anns.iter().filter_map(|a| marker_rect(a, map.page_rect(a.page)?, icon_side).map(|r| (a.id, r))).collect()
 }
 
 /// The markers of commented text markup, in document units, an `icon_side` square.
+#[cfg(test)]
 pub(crate) fn markers(info: &DocInfo, map: &PageMap<'_>, icon_side: f64) -> Vec<(AnnotationId, Rect)> {
-    marker_boxes(map, &annotations(info, map, QuickTool::Select, true), icon_side)
+    markers_from(map, &annotations(info, map, QuickTool::Select, true), icon_side)
 }
 
 /// Whether `tool` shows tips at all: not with Fill & Sign, whose placement stays clear, and not while drawing
@@ -370,16 +510,44 @@ pub(super) fn hover_tip(a: &Annotation, prefs: &CommentPrefs) -> Option<String> 
     Some(if body.is_empty() { who } else { format!("{who}\n{body}") })
 }
 
-/// The tips of the comments with something to say; an open pop-up already shows its comment, so it has none.
-pub(crate) fn tips(info: &DocInfo, prefs: &CommentPrefs, tool: QuickTool) -> Vec<(AnnotationId, String)> {
+/// The tip for the single hovered comment `id`; an open pop-up already shows its comment, so it has none.
+pub(crate) fn tip_for(info: &DocInfo, ui_index: Option<&DocUiIndex>, prefs: &CommentPrefs, tool: QuickTool, id: AnnotationId) -> Option<String> {
     if !tool_tips(tool) {
-        return Vec::new();
+        return None;
     }
-    info.annotations
+    let (page, index) = key_of(id);
+    let a = annot_at(info, ui_index, page, index)?;
+    if !a.is_comment() || a.subtype == "Popup" || a.popup.is_some_and(|w| w.open) {
+        return None;
+    }
+    hover_tip(a, prefs)
+}
+
+fn append_replace_carets(info: &DocInfo, map: &PageMap<'_>, page: usize, primary_key: (usize, usize), rotation: u16, shapes: &mut Vec<Rect>) {
+    if let Some(idx) = map.ui_index() {
+        if let Some(primary_idx) = idx.annot_index(primary_key.0, primary_key.1) {
+            if let Some(primary) = info.annotations.get(primary_idx)
+                && primary.subtype == "Caret"
+            {
+                shapes.push(map.doc_rect(page, frame(primary, rotation)));
+            }
+            for &m in idx.group_members_of(primary_idx) {
+                if let Some(c) = info.annotations.get(m)
+                    && c.subtype == "Caret"
+                    && c.grouped
+                    && c.parent == Some(primary_key)
+                {
+                    shapes.push(map.doc_rect(page, frame(c, rotation)));
+                }
+            }
+        }
+        return;
+    }
+    let carets = info
+        .annotations
         .iter()
-        .filter(|a| a.is_comment() && a.subtype != "Popup" && !a.popup.is_some_and(|w| w.open))
-        .filter_map(|a| hover_tip(a, prefs).map(|t| (id_of(a.page, a.index), t)))
-        .collect()
+        .filter(|a| a.subtype == "Caret" && ((a.page, a.index) == primary_key || (a.grouped && a.parent == Some(primary_key))));
+    shapes.extend(carets.map(|c| map.doc_rect(page, frame(c, rotation))));
 }
 
 /// The one part for the comment under the screen point `pointer`, as `pick_at` finds it (so overlapping comments
@@ -402,8 +570,11 @@ pub(crate) fn parts(
     let Some(screen) = pointer else { return Vec::new() };
     let Some(page) = map.page_at(screen) else { return Vec::new() };
     let Some(at) = map.to_page(page, screen) else { return Vec::new() };
-    let anns: Vec<Marked> = annotations(info, map, QuickTool::Select, true).into_iter().filter(|a| a.page == page).collect();
-    let markers = marker_boxes(map, &anns, icon_side);
+    let anns: Vec<Marked> = page_annotations(info, map, page, QuickTool::Select, true);
+    if anns.is_empty() {
+        return Vec::new();
+    }
+    let markers = markers_from(map, &anns, icon_side);
     let Some(id) = pick_at(&anns, at, tolerance, icon_side, &markers) else { return Vec::new() };
     let Some(found) = anns.iter().find(|a| a.id == id) else { return Vec::new() };
     // A markup's lines, or its box when it has none (a highlight with no /QuadPoints is picked by its box too).
@@ -413,12 +584,7 @@ pub(crate) fn parts(
     if found.kind == AnnotationKind::ReplaceText
         && let Some(rotation) = info.pages.get(page).map(|p| p.rotation)
     {
-        let primary_key = key_of(id);
-        let carets = info
-            .annotations
-            .iter()
-            .filter(|a| a.subtype == "Caret" && ((a.page, a.index) == primary_key || (a.grouped && a.parent == Some(primary_key))));
-        shapes.extend(carets.map(|c| map.doc_rect(page, frame(c, rotation))));
+        append_replace_carets(info, map, page, key_of(id), rotation, &mut shapes);
     }
     shapes.extend(markers.iter().filter(|(m, _)| *m == id).map(|(_, r)| *r));
     let screen_shapes: Vec<egui::Rect> = shapes
@@ -437,16 +603,13 @@ pub(crate) fn parts(
     let Some(shape) = screen_shapes.into_iter().min_by(|a, b| a.distance_sq_to_pos(pointer).total_cmp(&b.distance_sq_to_pos(pointer))) else {
         return Vec::new();
     };
-    if on_link && tool == QuickTool::Select && engine(info, page, index).is_some_and(|a| a.subtype == "Highlight") {
+    let annot = annot_at(info, map.ui_index(), page, index);
+    if on_link && tool == QuickTool::Select && annot.is_some_and(|a| a.subtype == "Highlight") {
         // The link's hand and tip show there.
         return vec![PagePart::new(owner, page, shape, PageLayer::Comment).context_only()];
     }
-    let tip = tips(info, prefs, tool).into_iter().find(|(t, _)| *t == id).map(|(_, tip)| tip);
-    let layer = if found.kind.is_markup() && !engine(info, page, index).is_some_and(|a| a.fill_sign) {
-        PageLayer::Comment
-    } else {
-        PageLayer::MovableComment
-    };
+    let tip = tip_for(info, map.ui_index(), prefs, tool, id);
+    let layer = if found.kind.is_markup() && !annot.is_some_and(|a| a.fill_sign) { PageLayer::Comment } else { PageLayer::MovableComment };
     if tool != QuickTool::Select {
         return tip.map(|tip| vec![PagePart::new(owner, page, shape, layer).hover_only().tip_now(tip)]).unwrap_or_default();
     }
@@ -457,8 +620,12 @@ pub(crate) fn parts(
     }]
 }
 
-fn engine(info: &DocInfo, page: usize, index: usize) -> Option<&Annotation> {
-    info.annotations.iter().find(|a| a.page == page && a.index == index)
+fn annot_at<'a>(info: &'a DocInfo, ui_index: Option<&DocUiIndex>, page: usize, index: usize) -> Option<&'a Annotation> {
+    if let Some(idx) = ui_index {
+        idx.annot_index(page, index).and_then(|i| info.annotations.get(i))
+    } else {
+        info.annotations.iter().find(|a| a.page == page && a.index == index)
+    }
 }
 
 /// Whether the in-flight `edit` moves, resizes or reshapes the annotation `id`.
@@ -473,7 +640,7 @@ fn targets(edit: &AnnotationEdit, id: AnnotationId) -> bool {
 /// Where the in-flight `edit` leaves `a`, as a user-space rectangle, when it is `a`'s: what the live image, the
 /// handles and the released edit all draw.
 pub(super) fn edited_user_rect(map: &PageMap<'_>, a: &Annotation, edit: &AnnotationEdit) -> Option<[f32; 4]> {
-    let own = marked(map, a, &[], true)?;
+    let own = marked(map.info, map, a, &[], true)?;
     if !targets(edit, own.id) {
         return None;
     }
@@ -488,13 +655,13 @@ pub(crate) fn edit(e: AnnotationEdit, map: &PageMap<'_>, view: &mut CommentView,
         AnnotationEdit::Move { ids, delta } => moved(&ids, delta, map, info),
         AnnotationEdit::Resize { id, rect } => {
             let (page, index) = key_of(id);
-            engine(info, page, index).filter(|a| resizable(a))?;
+            annot_at(info, map.ui_index(), page, index).filter(|a| resizable(a))?;
             let r = map.user_rect(page, rect).map(f64::from);
             Some(Edit::ResizeAnnotation { page, index, rect: r })
         }
         AnnotationEdit::Reshape { id, points } => {
             let (page, index) = key_of(id);
-            engine(info, page, index).filter(|a| reshapable(a))?;
+            annot_at(info, map.ui_index(), page, index).filter(|a| reshapable(a))?;
             Some(Edit::ReshapeAnnotation { page, index, points: points.iter().map(|p| map.to_user(page, *p)).collect() })
         }
         AnnotationEdit::Delete(ids) => {
@@ -505,12 +672,12 @@ pub(crate) fn edit(e: AnnotationEdit, map: &PageMap<'_>, view: &mut CommentView,
                 _ => keys,
             };
             view.clear_selection();
-            delete_edit(raw, info)
+            delete_edit(raw, info, map.ui_index())
         }
         AnnotationEdit::EraseAlong { ids, path, radius } => erased(&ids, &path, radius, map, info),
         AnnotationEdit::Open(id) => {
             let (page, index) = key_of(id);
-            let a = engine(info, page, index)?;
+            let a = annot_at(info, map.ui_index(), page, index)?;
             // A double-click opens the comment's pop-up window, as in Acrobat; a text box, whose text is the comment
             // itself, is edited in place.
             if has_popup(a) {
@@ -550,7 +717,7 @@ fn moved(ids: &[AnnotationId], delta: Vec2, map: &PageMap<'_>, info: &DocInfo) -
         .filter_map(|(page, index)| {
             // Text markup and a Replace Text caret are where their text is, a locked comment stays, and a reply is
             // moved with its comment.
-            engine(info, page, index).filter(|a| !a.is_reply() && !on_text(a) && !a.locked)?;
+            annot_at(info, map.ui_index(), page, index).filter(|a| !a.is_reply() && !on_text(a) && !a.locked)?;
             info.pages.get(page)?;
             // The delta is in document space: the map takes it back to user space, the view's turn included.
             let (dx, dy) = map.user_delta(page, delta);
@@ -569,8 +736,9 @@ fn moved(ids: &[AnnotationId], delta: Vec2, map: &PageMap<'_>, info: &DocInfo) -
 
 /// The edit deleting `raw` (one undo step for several): locked and stale slots are dropped, later positions go first
 /// so each deletion leaves the earlier ones where they are.
-fn delete_edit(raw: Vec<(usize, usize)>, info: &DocInfo) -> Option<Edit> {
-    let mut keys: Vec<(usize, usize)> = raw.into_iter().filter(|(page, index)| engine(info, *page, *index).is_some_and(|a| !a.locked)).collect();
+fn delete_edit(raw: Vec<(usize, usize)>, info: &DocInfo, ui_index: Option<&DocUiIndex>) -> Option<Edit> {
+    let mut keys: Vec<(usize, usize)> =
+        raw.into_iter().filter(|(page, index)| annot_at(info, ui_index, *page, *index).is_some_and(|a| !a.locked)).collect();
     keys.sort_unstable_by(|a, b| b.cmp(a));
     keys.dedup();
     match keys.as_slice() {
@@ -588,12 +756,15 @@ fn delete_edit(raw: Vec<(usize, usize)>, info: &DocInfo) -> Option<Edit> {
 pub(crate) fn delete_selected(cv: &mut CommentView, info: &DocInfo) -> Option<Edit> {
     let raw = if cv.selection().len() <= 1 { cv.target().into_iter().collect() } else { cv.selection() };
     cv.clear_selection();
-    delete_edit(raw, info)
+    delete_edit(raw, info, None)
 }
 
 fn erased(ids: &[AnnotationId], path: &[Point], radius: f64, map: &PageMap<'_>, info: &DocInfo) -> Option<Edit> {
-    let mut hits: Vec<(usize, usize)> =
-        ids.iter().map(|id| key_of(*id)).filter(|(p, i)| engine(info, *p, *i).is_some_and(|a| a.subtype == "Ink" && !a.locked)).collect();
+    let mut hits: Vec<(usize, usize)> = ids
+        .iter()
+        .map(|id| key_of(*id))
+        .filter(|(p, i)| annot_at(info, map.ui_index(), *p, *i).is_some_and(|a| a.subtype == "Ink" && !a.locked))
+        .collect();
     // Later indices first: deleting an emptied drawing shifts the ones after it.
     hits.sort_unstable_by(|a, b| b.cmp(a));
     hits.dedup();

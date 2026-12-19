@@ -182,7 +182,7 @@ fn a_watched_label_replacement_keeps_the_display_mode_and_focused_page() {
         let view = &h.state().views[0];
         assert_eq!((view.current(), display_token(view.view.display, view.view.continuous)), (3, display));
         let doc = h.state().session.get(id).unwrap();
-        assert_eq!(doc.bytes, original);
+        assert_eq!(doc.working_bytes(), original);
         assert!(!doc.dirty);
         assert_eq!((doc.can_undo(), doc.can_redo()), (None, None));
         assert!(h.execute("view.focus_page_input"));
@@ -199,7 +199,7 @@ fn a_watched_label_replacement_keeps_the_display_mode_and_focused_page() {
         std::fs::rename(next, &file.path).unwrap();
         for _ in 0..8 {
             h.run_steps(1);
-            if h.state().session.get(id).unwrap().bytes == replacement {
+            if h.state().session.get(id).unwrap().working_bytes() == replacement {
                 break;
             }
         }
@@ -208,7 +208,7 @@ fn a_watched_label_replacement_keeps_the_display_mode_and_focused_page() {
         let view = &app.views[0];
         let doc = app.session.get(id).unwrap();
         assert_eq!((app.views.len(), app.active, view.id), (1, Some(0), id));
-        assert_eq!(doc.bytes, replacement, "the watcher loaded the replacement before checking navigation");
+        assert_eq!(doc.working_bytes(), replacement, "the watcher loaded the replacement before checking navigation");
         assert_eq!((doc.info.pages.len(), doc.info.pages[3].label.as_str()), (5, "iv"));
         // First causal negative: a single-page reader must not become a continuous reader.
         assert_eq!(
@@ -239,7 +239,7 @@ fn a_watched_label_replacement_keeps_the_display_mode_and_focused_page() {
         assert_eq!(doc.path.as_deref(), Some(file.path.as_str()));
         assert!(!doc.dirty);
         assert_eq!((doc.can_undo(), doc.can_redo()), (None, None));
-        assert_eq!(doc.bytes, replacement);
+        assert_eq!(doc.working_bytes(), replacement);
         assert_eq!(app.session.save_bytes(id).unwrap(), replacement);
         assert_eq!(std::fs::read(&file.path).unwrap(), replacement.as_ref().clone());
     }

@@ -360,7 +360,7 @@ impl Automation {
             }
             "doc_reduce" => {
                 let id = self.doc(&a)?.id;
-                let before = self.doc(&a)?.bytes.len();
+                let before = self.doc(&a)?.working_bytes().len();
                 let path = self.resolve(a.str("path")?, true)?;
                 let (bytes, merged, images_refused) = self.session.reduced_bytes(id).map_err(failed)?;
                 // As in the app, a copy that isn't smaller is not written (#490).

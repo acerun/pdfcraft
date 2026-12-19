@@ -106,18 +106,13 @@ impl<'a> CommentsTool<'a> {
     }
 
     fn annotations(&self, page: usize) -> Vec<Marked> {
-        bridge::annotations(self.map.info, &self.map, self.quick, self.allowed)
-            .into_iter()
-            .filter(|a| a.page == page)
-            .map(|mut a| {
-                if let Some((id, ratio)) = self.image_aspect
-                    && a.id == id
-                {
-                    a.aspect = Some(ratio);
-                }
-                a
-            })
-            .collect()
+        let mut anns = bridge::page_annotations(self.map.info, &self.map, page, self.quick, self.allowed);
+        if let Some((id, ratio)) = self.image_aspect
+            && let Some(a) = anns.iter_mut().find(|a| a.id == id)
+        {
+            a.aspect = Some(ratio);
+        }
+        anns
     }
 
     /// Where a paste click's edit and notice go.
@@ -176,8 +171,7 @@ fn annotation_tool(quick: QuickTool) -> AnnotationTool {
 
 fn set_page(annotate: &mut AnnotateTool, page: usize, map: &PageMap<'_>, quick: QuickTool, allowed: bool, hidden: bool) {
     annotate.page = page;
-    annotate.annotations =
-        if hidden { Vec::new() } else { bridge::annotations(map.info, map, quick, allowed).into_iter().filter(|a| a.page == page).collect() };
+    annotate.annotations = if hidden { Vec::new() } else { bridge::page_annotations(map.info, map, page, quick, allowed) };
 }
 
 /// The eraser's radius, in screen points, from its thickness setting (#3747): three points per point of

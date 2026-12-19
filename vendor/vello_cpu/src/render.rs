@@ -30,6 +30,9 @@ use vello_common::peniko::color::palette::css::BLACK;
 use vello_common::peniko::{BlendMode, Fill};
 use vello_common::pixmap::Pixmap;
 use vello_common::render_state::RenderState;
+use vello_common::strip::Strip;
+use vello_common::strip_generator::{StripGenerator, StripStorage};
+use vello_common::tile::Tile;
 use vello_common::util::is_axis_aligned;
 
 #[cfg(feature = "text")]
@@ -53,6 +56,113 @@ pub(crate) const DEFAULT_GLYPH_ATLAS_SIZE: u16 = 4096;
 // All IDs < than this value are reserved for normal images, all IDs >= this value are
 // reserved for atlas pages.
 pub(crate) const ATLAS_IMAGE_ID_BASE: u32 = u32::MAX / 2;
+
+/// Pre-rasterized coverage strips for a single glyph at a quantized subpixel/sub-tile offset.
+#[derive(Clone, Debug)]
+pub struct CachedGlyphStrips {
+    pub(crate) strips: Vec<Strip>,
+    pub(crate) alphas: Vec<u8>,
+    /// Bounding width in pixels needed to safely check canvas bounds before shifting.
+    pub(crate) max_x: u16,
+    /// Bounding height in pixels (multiple of `Tile::HEIGHT` = 4) needed to check canvas bounds.
+    pub(crate) max_y: u16,
+    /// Set when any sentinel strip carries `fill_gap = true` (unbounded horizontal fill to the
+    /// right edge), which cannot be safely translated onto a larger canvas.
+    pub(crate) has_unbounded_fill: bool,
+}
+
+impl CachedGlyphStrips {
+    /// Heap byte length of the stored strips and coverage alphas.
+    pub fn byte_len(&self) -> usize {
+        self.strips
+            .len()
+            .saturating_mul(size_of::<Strip>())
+            .saturating_add(self.alphas.len())
+    }
+
+    /// Returns `true` if the glyph produced no coverage strips.
+    pub fn is_empty(&self) -> bool {
+        self.strips.is_empty()
+    }
+}
+
+/// Pre-rasterize a filled path into reusable coverage strips within a `width` × `height` local
+/// canvas.
+///
+/// The returned [`CachedGlyphStrips`] can be replayed at tile-aligned `(offset_x, offset_y_tile)`
+/// positions on a [`RenderContext`] via [`RenderContext::fill_cached_strips`] or
+/// [`RenderContext::fill_cached_strips_with_clip`].
+pub fn render_glyph_strips(
+    path: &BezPath,
+    fill_rule: Fill,
+    transform: Affine,
+    width: u16,
+    height: u16,
+    aliasing_threshold: Option<u8>,
+    level: Level,
+) -> CachedGlyphStrips {
+    if width == 0 || height == 0 {
+        return CachedGlyphStrips {
+            strips: Vec::new(),
+            alphas: Vec::new(),
+            max_x: 0,
+            max_y: 0,
+            has_unbounded_fill: false,
+        };
+    }
+
+    let mut generator = StripGenerator::new(width, height, level);
+    let mut storage = StripStorage::default();
+    generator.generate_filled_path(
+        path,
+        fill_rule,
+        transform,
+        aliasing_threshold,
+        &mut storage,
+        None,
+    );
+
+    if storage.strips.len() < 2 || !storage.strips.last().is_some_and(Strip::is_sentinel) {
+        return CachedGlyphStrips {
+            strips: Vec::new(),
+            alphas: Vec::new(),
+            max_x: 0,
+            max_y: 0,
+            has_unbounded_fill: false,
+        };
+    }
+
+    let mut max_x: u16 = 0;
+    let mut max_y: u16 = 0;
+    let mut has_unbounded_fill = false;
+
+    for (idx, strip) in storage.strips.iter().enumerate() {
+        max_y = max_y.max(strip.y.saturating_add(Tile::HEIGHT));
+        if strip.is_sentinel() {
+            if strip.fill_gap() {
+                has_unbounded_fill = true;
+            }
+            continue;
+        }
+        if let Some(next_strip) = storage.strips.get(idx + 1) {
+            let col = strip.alpha_idx() / u32::from(Tile::HEIGHT);
+            let next_col = next_strip.alpha_idx() / u32::from(Tile::HEIGHT);
+            let strip_width = u16::try_from(next_col.saturating_sub(col)).unwrap_or(u16::MAX);
+            max_x = max_x.max(strip.x.saturating_add(strip_width));
+        }
+    }
+
+    storage.strips.shrink_to_fit();
+    storage.alphas.shrink_to_fit();
+
+    CachedGlyphStrips {
+        strips: storage.strips,
+        alphas: storage.alphas,
+        max_x,
+        max_y,
+        has_unbounded_fill,
+    }
+}
 
 /// Persistent resources required by Vello CPU for rendering.
 #[derive(Debug, Default)]
@@ -626,6 +736,79 @@ impl RenderContext {
         self.dispatcher.pop_clip_path();
     }
 
+    /// Return whether a non-isolated clip path is currently active on the context.
+    pub fn has_clip_path(&self) -> bool {
+        self.dispatcher.has_clip_path()
+    }
+
+    /// Return whether a filter effect is currently active on the context.
+    pub fn has_active_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// Return the SIMD level configured for this context.
+    pub fn simd_level(&self) -> Level {
+        self.render_settings.level
+    }
+
+    /// Return the current aliasing threshold, if any.
+    pub fn aliasing_threshold(&self) -> Option<u8> {
+        self.aliasing_threshold
+    }
+
+    /// Replay pre-rasterized [`CachedGlyphStrips`] at tile-aligned `(offset_x, offset_y_tile)`.
+    ///
+    /// Returns `false` if the cached strips cannot be replayed directly (for example when a filter
+    /// or clip path is active, the offset is not aligned to `Tile::WIDTH` / `Tile::HEIGHT`, or the
+    /// shifted strips would extend past the canvas), so the caller can fall back to
+    /// [`Self::fill_path`].
+    pub fn fill_cached_strips(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+    ) -> bool {
+        if self.has_active_filter() || self.has_clip_path() {
+            return false;
+        }
+        let paint = self.encode_current_paint();
+        self.dispatcher.fill_cached_strips(
+            cached,
+            offset_x,
+            offset_y_tile,
+            paint,
+            self.state.blend_mode,
+            self.mask.clone(),
+            &self.encoded_paints,
+        )
+    }
+
+    /// Replay pre-rasterized [`CachedGlyphStrips`] at tile-aligned `(offset_x, offset_y_tile)`,
+    /// intersecting them against an active non-isolated clip path when present.
+    ///
+    /// Returns `false` when a filter effect is active, the offset is not tile-aligned, or the
+    /// shifted strips would extend past the canvas.
+    pub fn fill_cached_strips_with_clip(
+        &mut self,
+        cached: &CachedGlyphStrips,
+        offset_x: u16,
+        offset_y_tile: u16,
+    ) -> bool {
+        if self.has_active_filter() {
+            return false;
+        }
+        let paint = self.encode_current_paint();
+        self.dispatcher.fill_cached_strips_with_clip(
+            cached,
+            offset_x,
+            offset_y_tile,
+            paint,
+            self.state.blend_mode,
+            self.mask.clone(),
+            &self.encoded_paints,
+        )
+    }
+
     /// Flush any pending operations.
     ///
     /// This is a no-op when using the single-threaded render mode, and can be ignored.
@@ -927,5 +1110,206 @@ mod tests {
             .fill_glyphs(glyphs.into_iter());
 
         assert!(resources.glyph_resources.is_some());
+    }
+
+    #[test]
+    fn cached_glyph_strips_match_fill_path_pixel_for_pixel() {
+        use crate::color::{AlphaColor, Srgb};
+        use crate::{Pixmap, RenderMode, RenderSettings, Resources, render_glyph_strips};
+        use vello_common::kurbo::{Affine, BezPath, Point};
+        use vello_common::peniko::Fill;
+
+        // Curved "O"-shaped glyph with an opposite-winding inner counter hole so non-zero fills
+        // exercise curved anti-aliased edges, solid `fill_gap` spans, and hollow interiors.
+        let mut glyph = BezPath::new();
+        glyph.move_to(Point::new(12.0, 1.0));
+        glyph.curve_to(
+            Point::new(21.0, 1.0),
+            Point::new(23.0, 10.0),
+            Point::new(23.0, 15.0),
+        );
+        glyph.curve_to(
+            Point::new(23.0, 22.0),
+            Point::new(20.0, 29.0),
+            Point::new(12.0, 29.0),
+        );
+        glyph.curve_to(
+            Point::new(4.0, 29.0),
+            Point::new(1.0, 22.0),
+            Point::new(1.0, 15.0),
+        );
+        glyph.curve_to(
+            Point::new(1.0, 10.0),
+            Point::new(3.0, 1.0),
+            Point::new(12.0, 1.0),
+        );
+        glyph.close_path();
+
+        // Inner hole (reverse winding).
+        glyph.move_to(Point::new(12.0, 7.0));
+        glyph.curve_to(
+            Point::new(7.5, 7.0),
+            Point::new(6.5, 11.5),
+            Point::new(6.5, 15.0),
+        );
+        glyph.curve_to(
+            Point::new(6.5, 19.5),
+            Point::new(8.0, 23.0),
+            Point::new(12.0, 23.0),
+        );
+        glyph.curve_to(
+            Point::new(16.0, 23.0),
+            Point::new(17.5, 19.5),
+            Point::new(17.5, 15.0),
+        );
+        glyph.curve_to(
+            Point::new(17.5, 11.5),
+            Point::new(16.5, 7.0),
+            Point::new(12.0, 7.0),
+        );
+        glyph.close_path();
+
+        let width = 320_u16;
+        let height = 96_u16;
+        let settings = RenderSettings {
+            num_threads: 0,
+            render_mode: RenderMode::OptimizeSpeed,
+            ..RenderSettings::default()
+        };
+        let mut ctx_ref = RenderContext::new_with(width, height, settings);
+        let mut ctx_cached = RenderContext::new_with(width, height, settings);
+        let paint = AlphaColor::<Srgb>::from_rgba8(24, 92, 184, 220);
+
+        let local_shift = (4.25_f64, 4.75_f64);
+        let cached = render_glyph_strips(
+            &glyph,
+            Fill::NonZero,
+            Affine::translate(local_shift),
+            40,
+            40,
+            None,
+            ctx_cached.simd_level(),
+        );
+        assert!(!cached.is_empty(), "curved glyph must produce strips");
+        assert!(cached.byte_len() > 0, "cached strips must report non-zero size");
+
+        // Include `(240, 20)` which straddles the `WideTile::WIDTH = 256` seam.
+        let positions: [(u16, u16); 5] = [(0, 0), (16, 4), (44, 12), (240, 20), (276, 48)];
+        ctx_ref.set_paint(paint);
+        ctx_cached.set_paint(paint);
+        for (ox, oy) in positions {
+            ctx_ref.set_transform(Affine::translate((
+                f64::from(ox) + local_shift.0,
+                f64::from(oy) + local_shift.1,
+            )));
+            ctx_ref.fill_path(&glyph);
+
+            assert!(
+                ctx_cached.fill_cached_strips(&cached, ox, oy),
+                "unclipped tile-aligned offset ({ox}, {oy}) should replay from cache"
+            );
+        }
+
+        // Unaligned or out-of-bounds offsets must return `false` so callers fall back.
+        assert!(
+            !ctx_cached.fill_cached_strips(&cached, 2, 0),
+            "non-tile-aligned X must fall back"
+        );
+        assert!(
+            !ctx_cached.fill_cached_strips(&cached, 0, 2),
+            "non-tile-aligned Y must fall back"
+        );
+        assert!(
+            !ctx_cached.fill_cached_strips(&cached, 300, 0),
+            "right-edge overflow must fall back"
+        );
+        assert!(
+            !ctx_cached.fill_cached_strips(&cached, 0, 80),
+            "bottom-edge overflow must fall back"
+        );
+
+        let mut resources = Resources::new();
+        let mut pix_ref = Pixmap::new(width, height);
+        let mut pix_cached = Pixmap::new(width, height);
+        ctx_ref.flush();
+        ctx_cached.flush();
+        ctx_ref.render_to_pixmap(&mut resources, &mut pix_ref);
+        ctx_cached.render_to_pixmap(&mut resources, &mut pix_cached);
+        assert_eq!(
+            pix_ref.data(),
+            pix_cached.data(),
+            "cached glyph strips must match fill_path pixel-for-pixel"
+        );
+
+        // Clipping: `fill_cached_strips` must fall back (`false`), while
+        // `fill_cached_strips_with_clip` must match `fill_path` pixel-for-pixel even when an
+        // angled clip edge slices directly through the glyph.
+        let mut clip = BezPath::new();
+        clip.move_to(Point::new(26.0, 22.0));
+        clip.line_to(Point::new(80.0, 32.0));
+        clip.line_to(Point::new(70.0, 70.0));
+        clip.line_to(Point::new(30.0, 60.0));
+        clip.close_path();
+
+        ctx_ref.reset();
+        ctx_cached.reset();
+        ctx_ref.set_paint(paint);
+        ctx_cached.set_paint(paint);
+        ctx_ref.push_clip_path(&clip);
+        ctx_cached.push_clip_path(&clip);
+        assert!(
+            ctx_cached.has_clip_path(),
+            "has_clip_path must be true while a clip is pushed"
+        );
+        assert!(
+            !ctx_cached.fill_cached_strips(&cached, 16, 12),
+            "fill_cached_strips must fall back when clipped"
+        );
+
+        ctx_ref.set_transform(Affine::translate((16.0 + local_shift.0, 12.0 + local_shift.1)));
+        ctx_ref.fill_path(&glyph);
+        assert!(
+            ctx_cached.fill_cached_strips_with_clip(&cached, 16, 12),
+            "fill_cached_strips_with_clip should replay clipped glyph strips"
+        );
+        ctx_ref.pop_clip_path();
+        ctx_cached.pop_clip_path();
+        assert!(
+            !ctx_cached.has_clip_path(),
+            "has_clip_path must clear after popping the clip"
+        );
+
+        let mut pix_clip_ref = Pixmap::new(width, height);
+        let mut pix_clip_cached = Pixmap::new(width, height);
+        ctx_ref.flush();
+        ctx_cached.flush();
+        ctx_ref.render_to_pixmap(&mut resources, &mut pix_clip_ref);
+        ctx_cached.render_to_pixmap(&mut resources, &mut pix_clip_cached);
+        assert_eq!(
+            pix_clip_ref.data(),
+            pix_clip_cached.data(),
+            "clipped cached glyph strips must match fill_path pixel-for-pixel"
+        );
+
+        // Respect `max_coverage`: once budget is exceeded, replay omits drawing and sets
+        // `coverage_full()` while returning `true` (handled, just like `fill_path`).
+        let mut ctx_budget = RenderContext::new_with(64, 64, settings);
+        ctx_budget.set_max_coverage(100);
+        ctx_budget.set_paint(paint);
+        assert!(
+            ctx_budget.fill_cached_strips(&cached, 4, 4),
+            "budget-exceeded draw is omitted and considered handled"
+        );
+        assert!(
+            ctx_budget.coverage_full(),
+            "max_coverage exhaustion must set coverage_full()"
+        );
+        let mut pix_budget = Pixmap::new(64, 64);
+        ctx_budget.flush();
+        ctx_budget.render_to_pixmap(&mut resources, &mut pix_budget);
+        assert!(
+            pix_budget.data().iter().all(|p| p.a == 0),
+            "budget-omitted glyph must not paint any pixels"
+        );
     }
 }

@@ -118,6 +118,8 @@ pub(crate) struct PageToolCx<'a> {
     pub(crate) by_line: &'a str,
     /// The custom stamp chosen, and the line filled in for it (#1741).
     pub(crate) custom_stamp: Option<(&'a CustomStamp, Option<&'a str>)>,
+    /// Generation-keyed per-page spatial index (avoids O(N_annots) scans per pass).
+    pub(crate) ui_index: &'a super::ui_index::DocUiIndex,
 }
 
 impl<'a> PageToolCx<'a> {
@@ -301,7 +303,7 @@ pub(crate) fn page_tool<'a>(
     let size = move |page: usize| sizes.get(page).copied().unwrap_or_default();
     *xforms = cx.pages.iter().map(|placed| (placed.page, PageXform::of(placed, cx.rotation, size(placed.page)))).collect();
     let xforms: &'a [(usize, PageXform)] = xforms;
-    let map: &'a comments::PageMap<'a> = map_slot.insert(comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view));
+    let map: &'a comments::PageMap<'a> = map_slot.insert(comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view).with_ui_index(cx.ui_index));
     let selects_text = tool_selects_text(tool, cx.preparing);
     let content_delete = tool == QuickTool::Select && session.content.selected.is_some() && session.content.draft.is_none();
     let arm = match tool {
@@ -338,7 +340,7 @@ pub(crate) fn page_tool<'a>(
                         .primary()
                         .and_then(|(page, index)| session.signature_drag.aspect_ratio(page, index).map(|r| (page, index, r)));
                     let view = &mut session.comments;
-                    let map = comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view);
+                    let map = comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view).with_ui_index(cx.ui_index);
                     let annotate = CommentsTool::new(&mut view.tool, &mut view.paste, map, &mut view.tool_done, &mut view.tool_pressed)
                         .image_aspect(aspect)
                         .settings(tool, cx.comment_prefs, cx.allowed, cx.doc.comments_hidden())
@@ -394,7 +396,7 @@ pub(crate) fn page_tool<'a>(
                 member: &mut view.member,
             };
             let place = FillSignTool::new(&cx, input, fill, *press);
-            let map = comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view);
+            let map = comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view).with_ui_index(cx.ui_index);
             let annotate = CommentsTool::new(&mut view.tool, &mut view.paste, map, &mut view.tool_done, &mut view.tool_pressed)
                 .image_aspect(aspect)
                 .settings(tool, cx.comment_prefs, cx.allowed, cx.doc.comments_hidden())

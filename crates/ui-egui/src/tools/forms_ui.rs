@@ -1,6 +1,6 @@
 //! Filling in forms on the page (execution plan M6; Acrobat fills fields in every viewing mode).
 //!
-//! Every shown widget is a part of the page ([`field_parts`]) that takes its presses ([`field_press`]) and, once
+//! Every shown widget is a part of the page ([`field_parts_indexed`]) that takes its presses ([`field_press`]) and, once
 //! focused, its keys ([`field_key`]). Text fields open an in-place editor over the widget (Enter or clicking away
 //! commits, Escape cancels, Tab moves to the next field). Check boxes and radio buttons toggle on click, or on
 //! Space once Tab or a click has focused them. List boxes are directly selectable in-place on the page (clicking
@@ -23,6 +23,7 @@ use pdfcraft_engine::{Edit, FieldValue, FormField, FormFieldKind, FormWidget, fi
 use pdfcraft_render::DocInfo;
 
 use crate::canvas::page_parts::{Owner, PageLayer, PagePart, PagePress};
+use crate::canvas::ui_index::DocUiIndex;
 use crate::canvas::{DocView, PageGeometry, PageSession, PageXform};
 
 mod calendar;
@@ -403,21 +404,26 @@ pub(crate) fn hover_moved(session: &mut PageSession, now: Option<WidgetRef>) {
 /// Acrobat shows it on hover, #3854) and, when it can be filled, a focus stop. The stops come first in the document's
 /// tab order (each page's `/Tabs`), so the framework's Tab and Shift+Tab follow it. Over the page's text too: a check
 /// box drawn with a glyph, or set on printed text, is a button, not text to select.
-pub(crate) fn field_parts(
+pub(crate) fn field_parts_indexed(
     session: &PageSession,
-    info: &DocInfo,
     doc: &pdfcraft_engine::Document,
+    ui_index: &DocUiIndex,
     page: usize,
     can_fill: bool,
     badge_tips: bool,
     geo: PageGeometry<'_>,
 ) -> Vec<PagePart> {
+    let page_tab = ui_index.page_tab_order(page);
+    let page_widgets = ui_index.page_widgets(page);
+    if page_tab.is_empty() && page_widgets.is_empty() {
+        return Vec::new();
+    }
     let Some(xf) = session.page_xform(page, geo) else { return Vec::new() };
+    let info = &doc.info;
     let form = doc.form.as_slice();
     let badges = if badge_tips { crate::canvas::signature_badges(&doc.signatures, page) } else { Vec::new() };
-    let tabbed = tab_order(form, info);
-    let in_order: HashSet<(usize, usize)> = tabbed.iter().copied().collect();
-    let part = |fi: usize, wi: usize| -> Option<PagePart> {
+    let in_order: HashSet<(usize, usize)> = page_tab.iter().copied().collect();
+    let part = |fi: usize, wi: usize, is_tabbed: bool| -> Option<PagePart> {
         let f = form.get(fi)?;
         let w = f.widgets.get(wi)?;
         if w.page != Some(page) || !doc.shown_by_scripts(&f.name).unwrap_or(!w.hidden) {
@@ -445,17 +451,18 @@ pub(crate) fn field_parts(
             part = part.tip(tip.to_owned());
         }
         let is_focused = session.forms.focus.as_ref().is_some_and(|x| x.is_on(f, wi));
-        if in_order.contains(&(fi, wi)) || is_focused {
+        if is_tabbed || is_focused {
             part = part.focusable();
         }
         Some(part)
     };
-    let mut parts: Vec<PagePart> = tabbed.iter().filter_map(|&(fi, wi)| part(fi, wi)).collect();
-    for (fi, f) in form.iter().enumerate() {
-        for wi in 0..f.widgets.len() {
-            if !in_order.contains(&(fi, wi)) {
-                parts.extend(part(fi, wi));
-            }
+    let mut parts: Vec<PagePart> = Vec::with_capacity(page_widgets.len().max(page_tab.len()));
+    for &(fi, wi) in page_tab {
+        parts.extend(part(fi, wi, true));
+    }
+    for &(fi, wi) in page_widgets {
+        if !in_order.contains(&(fi, wi)) {
+            parts.extend(part(fi, wi, false));
         }
     }
     parts

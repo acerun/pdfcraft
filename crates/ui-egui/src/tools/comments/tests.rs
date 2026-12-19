@@ -171,11 +171,11 @@ fn line(chars: &str, x: f32, y: f32, w: f32, em: f32, direction: [f32; 2]) -> Pa
                 xs.into_iter().fold(f32::NEG_INFINITY, f32::max),
                 ys.into_iter().fold(f32::NEG_INFINITY, f32::max),
             ];
-            TextGlyph { text: c.to_string(), rect, quad, direction }
+            TextGlyph { text: c.into(), rect, quad, direction }
         })
         .collect::<Vec<_>>();
     let n = glyphs.len();
-    PageText { glyphs, line_of: vec![0; n], space_before: vec![false; n], truncated: false }
+    PageText::new(glyphs, vec![0; n], vec![false; n], false)
 }
 
 fn annotation(subtype: &str, contents: Option<&str>, fill_sign: bool) -> Annotation {

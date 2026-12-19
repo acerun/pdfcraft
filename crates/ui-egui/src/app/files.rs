@@ -293,11 +293,12 @@ impl PdfCraftApp {
                             self.attach_tab_to_target_group(idx, pending.target_group);
                         }
                         if let Some(path) = pending.path.as_deref() {
-                            self.watch.known_as(id, std::path::Path::new(path), pending.stamp);
+                            self.watch.known_stamp_only_as(id, std::path::Path::new(path), pending.stamp);
                             if pending.reopen {
                                 self.forget_closed_tab(path);
                             }
                         }
+                        self.maybe_start_background_scan(id, pending.path.as_deref(), pending.stamp);
                         match (pending.after_open, named) {
                             // The open looked the name up with the document; a later request for another place
                             // replaced it, and that one is shown as asked.
@@ -454,6 +455,7 @@ impl PdfCraftApp {
         if self.full_screen()
             && let Some(view) = self.views.last_mut()
         {
+            self.session.ensure_transitions_loaded(id);
             view.enter_full_screen(self.full_screen_fill);
         }
         // Full screen is asked for, never taken: a document can't put the app in full screen on
@@ -514,8 +516,16 @@ impl PdfCraftApp {
             self.script_highlight(id, on);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_auto_check_shared_review(ctx, id);
+        self.maybe_auto_check_shared_review_if_ready(ctx, id);
         Ok(id)
+    }
+
+    /// Defers automatic shared-review sync until Stage-2 hydration has populated `SyncTracker`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn maybe_auto_check_shared_review_if_ready(&mut self, ctx: &egui::Context, id: DocId) {
+        if self.session.get(id).is_some_and(pdfcraft_engine::Document::is_scan_complete) {
+            self.maybe_auto_check_shared_review(ctx, id);
+        }
     }
 
     /// Edit ▸ Attach a file…: choose a file, then attach it to the active document and show
@@ -558,7 +568,7 @@ impl PdfCraftApp {
     pub fn attachment_action(&mut self, ctx: &egui::Context, doc: DocId, index: usize, open: bool) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let data = pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att);
+        let data = pdfcraft_render::attachment_data(&d.working_bytes(), d.password.as_deref(), &att);
         #[cfg(not(target_arch = "wasm32"))]
         let source = d.path.clone();
         match (data, open) {
@@ -737,7 +747,7 @@ impl PdfCraftApp {
     fn open_portfolio_initial(&mut self, ctx: &egui::Context, doc: DocId, index: usize) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let Ok(bytes) = pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att) else { return };
+        let Ok(bytes) = pdfcraft_render::attachment_data(&d.working_bytes(), d.password.as_deref(), &att) else { return };
         if pdfcraft_engine::source_kind(&att.name, &bytes) != Some(pdfcraft_engine::SourceKind::Pdf) {
             return;
         }
@@ -1232,11 +1242,14 @@ impl PdfCraftApp {
         // Another tab showing the same document (split view) keeps it open.
         if !self.views.iter().any(|v| v.id == id) {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
-                if self.closed_tabs.len() == 10 {
-                    self.closed_tabs.remove(0);
+            {
+                let _ = self.doc_scans.reprioritize(|key, prio| (*key != id).then_some(prio));
+                if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
+                    if self.closed_tabs.len() == 10 {
+                        self.closed_tabs.remove(0);
+                    }
+                    self.closed_tabs.push(path);
                 }
-                self.closed_tabs.push(path);
             }
             self.placed_signatures.remove(&id);
             self.attachment_zones.remove(&id);

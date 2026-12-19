@@ -18,7 +18,7 @@ pub(crate) fn destination_report(doc: &pdfcraft_engine::Document, destination: R
     let (name, page, view) = match destination {
         RemoteDestination::Default => return (true, json!({ "kind": "default" }), None),
         RemoteDestination::Page { page, view } => (None, page, view),
-        RemoteDestination::Named(name) => match pdfcraft_render::named_destination(doc.bytes.clone(), doc.password.as_deref(), &name) {
+        RemoteDestination::Named(name) => match pdfcraft_render::named_destination(doc.working_bytes(), doc.password.as_deref(), &name) {
             Some((page, view)) => (Some(name), page, view),
             None => return (false, json!({ "kind": "named", "name": name }), Some("The PDF opened, but the named destination was not applied.")),
         },
@@ -282,7 +282,7 @@ impl Automation {
                 .iter()
                 .find(|x| x.source == *attached)
                 .ok_or_else(|| failed("the file this GoToE link names is not attached to the document"))?;
-            let bytes = pdfcraft_render::attachment_data(&doc.bytes, doc.password.as_deref(), att).map_err(failed)?;
+            let bytes = pdfcraft_render::attachment_data(&doc.working_bytes(), doc.password.as_deref(), att).map_err(failed)?;
             (att.name.clone(), bytes)
         };
         // "Embedded go-to actions work only for files of Type PDF" (§12.6.4.4).

@@ -42,7 +42,7 @@ fn scanned_with(words: Vec<PlacedWord>) -> (Session, pdfcraft_engine::DocId) {
 
 fn word_pixels(s: &Session, id: pdfcraft_engine::DocId) -> Vec<[u8; 3]> {
     let doc = s.get(id).unwrap();
-    let out = PageRenderer::new(doc.bytes.clone(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+    let out = PageRenderer::new(doc.working_bytes(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let mut px = Vec::new();
     for y in WORD[1] + 2..WORD[3] - 2 {
@@ -289,7 +289,7 @@ fn two_words_on_the_ink() -> (Session, pdfcraft_engine::DocId) {
 /// The share of paper among the page's pixels from x0 to x1 inside the scanned word's height.
 fn paper_between(s: &Session, id: pdfcraft_engine::DocId, x0: u32, x1: u32) -> f64 {
     let doc = s.get(id).unwrap();
-    let out = PageRenderer::new(doc.bytes.clone(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+    let out = PageRenderer::new(doc.working_bytes(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none(), "{:?}", out.error);
     let (mut paper, mut all) = (0, 0);
     for y in WORD[1] + 4..WORD[3] - 4 {
@@ -344,11 +344,11 @@ fn replacing_an_ocr_word_redraws_only_that_word() {
 #[test]
 fn two_changed_ocr_words_keep_the_word_between_them() {
     let (mut s, id) = uneven_phrase();
-    let original = s.get(id).unwrap().bytes.clone();
+    let original = s.get(id).unwrap().working_bytes();
     s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: "Jon Smith Exam".into(), style: Default::default() }).unwrap();
     assert_eq!(scan_and_drawn(&s, id), (vec!["Smith".to_owned()], vec!["Jon".to_owned(), "Exam".to_owned()]));
     s.undo(id).unwrap();
-    assert_eq!(s.get(id).unwrap().bytes, original, "one undo brings the phrase back");
+    assert_eq!(s.get(id).unwrap().working_bytes(), original, "one undo brings the phrase back");
     s.redo(id).unwrap();
     assert_eq!(scan_and_drawn(&s, id), (vec!["Smith".to_owned()], vec!["Jon".to_owned(), "Exam".to_owned()]));
 }
@@ -441,7 +441,7 @@ fn words_that_depend_on_the_one_before_are_kept_in_place() {
 fn a_kept_ocr_word_can_be_edited_after_a_save() {
     let (mut s, id) = uneven_phrase();
     s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: "John Smyth Example".into(), style: Default::default() }).unwrap();
-    let saved = s.get(id).unwrap().bytes.clone();
+    let saved = s.get(id).unwrap().working_bytes();
     let id = s.open("saved.pdf", None, saved, None).unwrap();
     assert_eq!(scan_and_drawn(&s, id), (vec!["John".to_owned(), "Example".to_owned()], vec!["Smyth".to_owned()]));
     let john = s.get(id).unwrap().text_blocks(0).iter().position(|b| b.text == "John").unwrap();
@@ -454,10 +454,10 @@ fn a_kept_ocr_word_can_be_edited_after_a_save() {
 #[test]
 fn a_draft_with_the_same_words_changes_nothing() {
     let (mut s, id) = uneven_phrase();
-    let (bytes, generation) = (s.get(id).unwrap().bytes.clone(), s.get(id).unwrap().edit_generation());
+    let (bytes, generation) = (s.get(id).unwrap().working_bytes(), s.get(id).unwrap().edit_generation());
     for draft in ["John Smith Example ", " John Smith Example"] {
         s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: draft.into(), style: Default::default() }).unwrap();
-        assert_eq!(s.get(id).unwrap().bytes, bytes, "{draft:?} wrote nothing");
+        assert_eq!(s.get(id).unwrap().working_bytes(), bytes, "{draft:?} wrote nothing");
         assert_eq!(s.get(id).unwrap().edit_generation(), generation, "{draft:?} is no undo step");
         assert_eq!(scan_and_drawn(&s, id).1, Vec::<String>::new(), "{draft:?} drew nothing");
     }
@@ -622,7 +622,7 @@ fn visible_stretched_text_rewrites_unchanged() {
     assert!((before[0].rect[0] - after[0].rect[0]).abs() < 0.5);
     // No paper-coloured cover: outside the glyphs the page is still white.
     let doc = s.get(id).unwrap();
-    let out = PageRenderer::new(doc.bytes.clone(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
+    let out = PageRenderer::new(doc.working_bytes(), Default::default()).render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(out.error.is_none());
     let r = after[0].rect;
     let (x, y) = ((r[0] - 1.0).max(0.0) as u32, (120.0 - (r[1] + r[3]) / 2.0) as u32);

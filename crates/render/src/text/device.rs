@@ -1,7 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::layout::{Flow, along_baseline, arrange_flow, compatible, continues, from_upright, to_upright, union, unrolled};
 use super::{
-    Affine, BezPath, BlendMode, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, Image, InterpreterCache, InterpreterSettings,
-    InterpreterWarning, PageText, Paint, PathDrawMode, Pdf, Rect, Shape, SoftMask, TextFilter, TextGlyph, TransformExt, interpret_page,
+    Affine, BezPath, BlendMode, ClipPath, Context, Device, ExtractError, Glyph, GlyphDrawMode, GlyphText, HashMap, Image, InterpreterCache,
+    InterpreterSettings, InterpreterWarning, PageText, Paint, PathDrawMode, Pdf, Rect, Shape, SoftMask, TextFilter, TextGlyph, TransformExt,
+    interpret_page,
 };
 
 /// Largest sine of the angle between a glyph's writing direction and a flow's for the glyph to be
@@ -50,6 +54,8 @@ pub(super) struct TextDevice {
     partial_replacement: bool,
     /// What is left of [`MAX_ACTUAL_TEXT`] for this page.
     actual_budget: usize,
+    /// Cooperative cancellation flag shared with `InterpreterSettings::cancelled`.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 /// An `/ActualText` replacement: the glyph standing for it in `TextDevice::glyphs` (none for an
@@ -58,7 +64,7 @@ pub(super) struct TextDevice {
 pub(super) struct Replaced {
     pub(super) at: Option<usize>,
     pub(super) text: String,
-    pub(super) originals: Vec<(String, [f32; 4])>,
+    pub(super) originals: Vec<(GlyphText, [f32; 4])>,
 }
 
 /// Grid cell size, in points, for finding the glyphs drawn at a place.
@@ -106,13 +112,13 @@ fn redraw_tolerance(rect: &[f32; 4]) -> f32 {
 /// glyphs after that line stand for nothing of their own. One box over several lines would break
 /// selection and line grouping. `None` when the first glyph's box isn't finite.
 /// `vertical` says which glyphs are a vertical font's (missing ones are not).
-fn merge(drawn: &[Drawn], vertical: &[bool], text: String) -> Option<Drawn> {
+fn merge(drawn: &[Drawn], vertical: &[bool], text: GlyphText) -> Option<Drawn> {
     merge_lines(drawn, vertical, text).map(|(glyph, _)| glyph)
 }
 
 /// [`merge`], and whether the box holds every glyph of `drawn` (none was left for another line
 /// or writing direction).
-fn merge_lines(drawn: &[Drawn], vertical: &[bool], text: String) -> Option<(Drawn, bool)> {
+fn merge_lines(drawn: &[Drawn], vertical: &[bool], text: GlyphText) -> Option<(Drawn, bool)> {
     let first = drawn.first()?;
     let (quarter, u) = (first.0, first.1);
     // Across the line: from the writing direction a quarter turn towards the line's bottom.
@@ -286,7 +292,7 @@ impl Painted {
         });
         rect.iter()
             .all(|v| v.is_finite())
-            .then(|| (self.quarter, u, TextGlyph { text: String::new(), rect, quad, direction: [u[0] as f32, u[1] as f32] }))
+            .then(|| (self.quarter, u, TextGlyph { text: GlyphText::EMPTY, rect, quad, direction: [u[0] as f32, u[1] as f32] }))
     }
 }
 
@@ -336,7 +342,18 @@ impl TextDevice {
             actual_cropped: false,
             partial_replacement: false,
             actual_budget: MAX_ACTUAL_TEXT,
+            cancelled: None,
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        cancelled_flag(self.cancelled.as_ref())
+    }
+
+    fn check_periodic_cancel(&self, counter: &mut usize) -> bool {
+        let step = *counter;
+        *counter = step.wrapping_add(1);
+        step & 255 == 0 && self.is_cancelled()
     }
 
     /// Ends the open `/ActualText` replacement (ISO 32000-2 §14.9.4): its glyphs become one glyph
@@ -388,7 +405,8 @@ impl TextDevice {
             drawn.push(stand_in);
             vertical.push(false);
         }
-        let Some(glyph) = merge_lines(&drawn, &vertical, text.clone()).filter(|(_, all)| closed || *all).map(|(glyph, _)| glyph) else {
+        let Some(glyph) = merge_lines(&drawn, &vertical, GlyphText::from_str_inline(&text)).filter(|(_, all)| closed || *all).map(|(glyph, _)| glyph)
+        else {
             self.glyphs.extend(drawn.into_iter().filter(|d| !d.2.text.chars().all(char::is_control)));
             return;
         };
@@ -425,66 +443,122 @@ impl TextDevice {
     /// glow, and mark only one drawing with `/ActualText` (Canva). The unmarked redraw of a
     /// replacement's glyphs (the same text at the same places, in content order) takes the same
     /// replacement, so the two read alike and line layout drops the copy as a redraw.
-    pub(super) fn finish(&mut self) {
+    /// Returns `false` if aborted early by cooperative cancellation.
+    pub(super) fn finish(&mut self) -> bool {
         self.end_actual_text(false);
+        if self.is_cancelled() {
+            return false;
+        }
         if self.replaced.is_empty() {
-            return;
+            return true;
         }
         let mut taken = vec![false; self.glyphs.len()];
-        for at in self.replaced.iter().filter_map(|r| r.at) {
+        for (idx, at) in self.replaced.iter().filter_map(|r| r.at).enumerate() {
+            if idx & 255 == 0 && self.is_cancelled() {
+                return false;
+            }
             if let Some(t) = taken.get_mut(at) {
                 *t = true;
             }
         }
+        let Some(grid) = self.build_redraw_grid(&taken) else { return false };
+        let Some(mut redraws) = self.find_redraws(&grid, &mut taken) else { return false };
+        if redraws.is_empty() {
+            return true;
+        }
+        redraws.sort_by_key(|(range, _)| range.start);
+        self.apply_redraws(redraws)
+    }
+
+    fn build_redraw_grid(&self, taken: &[bool]) -> Option<HashMap<(i64, i64), Vec<usize>>> {
         let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         for (i, g) in self.glyphs.iter().enumerate() {
+            if i & 255 == 0 && self.is_cancelled() {
+                return None;
+            }
             if !taken.get(i).copied().unwrap_or(true) {
                 grid.entry((cell(g.2.rect[0]), cell(g.2.rect[1]))).or_default().push(i);
             }
         }
-        // Redraws found: the glyph range and the replacement standing for it.
-        let mut redraws: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-        let mut budget = MAX_REDRAW_WORK;
-        'replacements: for (k, r) in self.replaced.iter().enumerate() {
-            let Some((_, rect)) = r.originals.first() else { continue };
-            let tol = redraw_tolerance(rect);
-            let (x0, x1, y0, y1) = (cell(rect[0] - tol), cell(rect[0] + tol), cell(rect[1] - tol), cell(rect[1] + tol));
-            if x1.saturating_sub(x0).saturating_add(1).saturating_mul(y1.saturating_sub(y0).saturating_add(1)) > MAX_CELLS {
-                continue;
+        Some(grid)
+    }
+
+    fn find_redraws(&self, grid: &HashMap<(i64, i64), Vec<usize>>, taken: &mut [bool]) -> Option<Vec<(std::ops::Range<usize>, usize)>> {
+        let mut search = RedrawSearch { grid, taken, budget: MAX_REDRAW_WORK, checks: 0, redraws: Vec::new() };
+        for (k, r) in self.replaced.iter().enumerate() {
+            if self.check_periodic_cancel(&mut search.checks) {
+                return None;
             }
-            // Checking one candidate walks its run twice (free, then same).
-            let candidate_cost = r.originals.len().saturating_mul(2).saturating_add(1);
-            for key in (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y))) {
-                let Some(rest) = budget.checked_sub(1) else { break 'replacements };
-                budget = rest;
-                for &i in grid.get(&key).map_or(&[][..], Vec::as_slice) {
-                    let Some(rest) = budget.checked_sub(candidate_cost) else { break 'replacements };
-                    budget = rest;
-                    let Some(range) = i.checked_add(r.originals.len()).map(|end| i..end) else { continue };
-                    let Some(run) = self.glyphs.get(range.clone()) else { continue };
-                    let free = taken.get(range.clone()).is_some_and(|t| t.iter().all(|t| !t));
-                    let same = run.iter().zip(&r.originals).all(|(g, (text, o))| {
-                        let tol = redraw_tolerance(o);
-                        g.2.text == *text && (g.2.rect[0] - o[0]).abs() < tol && (g.2.rect[1] - o[1]).abs() < tol
-                    });
-                    if free && same {
-                        if let Some(t) = taken.get_mut(range.clone()) {
-                            t.fill(true);
-                        }
-                        redraws.push((range, k));
-                    }
+            match self.find_replacement_redraws(k, r, &mut search) {
+                RedrawStep::Continue => {}
+                RedrawStep::BudgetExhausted => break,
+                RedrawStep::Cancelled => return None,
+            }
+        }
+        Some(search.redraws)
+    }
+
+    fn find_replacement_redraws(&self, k: usize, r: &Replaced, search: &mut RedrawSearch<'_>) -> RedrawStep {
+        let Some((_, rect)) = r.originals.first() else { return RedrawStep::Continue };
+        let tol = redraw_tolerance(rect);
+        let (x0, x1, y0, y1) = (cell(rect[0] - tol), cell(rect[0] + tol), cell(rect[1] - tol), cell(rect[1] + tol));
+        if x1.saturating_sub(x0).saturating_add(1).saturating_mul(y1.saturating_sub(y0).saturating_add(1)) > MAX_CELLS {
+            return RedrawStep::Continue;
+        }
+        // Checking one candidate walks its run twice (free, then same).
+        let candidate_cost = r.originals.len().saturating_mul(2).saturating_add(1);
+        for key in (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y))) {
+            if self.check_periodic_cancel(&mut search.checks) {
+                return RedrawStep::Cancelled;
+            }
+            let Some(rest) = search.budget.checked_sub(1) else { return RedrawStep::BudgetExhausted };
+            search.budget = rest;
+            let step = self.scan_redraw_cell(k, r, key, candidate_cost, search);
+            if !matches!(step, RedrawStep::Continue) {
+                return step;
+            }
+        }
+        RedrawStep::Continue
+    }
+
+    fn scan_redraw_cell(&self, k: usize, r: &Replaced, key: (i64, i64), candidate_cost: usize, search: &mut RedrawSearch<'_>) -> RedrawStep {
+        for &i in search.grid.get(&key).map_or(&[][..], Vec::as_slice) {
+            if self.check_periodic_cancel(&mut search.checks) {
+                return RedrawStep::Cancelled;
+            }
+            let Some(rest) = search.budget.checked_sub(candidate_cost) else { return RedrawStep::BudgetExhausted };
+            search.budget = rest;
+            if let Some(range) = self.matches_redraw(search.taken, &r.originals, i) {
+                if let Some(t) = search.taken.get_mut(range.clone()) {
+                    t.fill(true);
                 }
+                search.redraws.push((range, k));
             }
         }
-        if redraws.is_empty() {
-            return;
-        }
-        redraws.sort_by_key(|(range, _)| range.start);
+        RedrawStep::Continue
+    }
+
+    fn matches_redraw(&self, taken: &[bool], originals: &[(GlyphText, [f32; 4])], start: usize) -> Option<std::ops::Range<usize>> {
+        let range = start..start.checked_add(originals.len())?;
+        let run = self.glyphs.get(range.clone())?;
+        let free = taken.get(range.clone()).is_some_and(|t| t.iter().all(|t| !t));
+        let same = run.iter().zip(originals).all(|(g, (text, o))| {
+            let tol = redraw_tolerance(o);
+            g.2.text == *text && (g.2.rect[0] - o[0]).abs() < tol && (g.2.rect[1] - o[1]).abs() < tol
+        });
+        (free && same).then_some(range)
+    }
+
+    fn apply_redraws(&mut self, redraws: Vec<(std::ops::Range<usize>, usize)>) -> bool {
         let glyphs = std::mem::take(&mut self.glyphs);
         let mut redraws = redraws.into_iter().peekable();
         let mut text_left = MAX_REDRAW_TEXT;
         let mut i = 0;
+        let mut steps = 0usize;
         while let Some(g) = glyphs.get(i) {
+            if self.check_periodic_cancel(&mut steps) {
+                return false;
+            }
             let Some((range, k)) = redraws.next_if(|(range, _)| range.start == i) else {
                 self.glyphs.push(g.clone());
                 i += 1;
@@ -500,7 +574,7 @@ impl TextDevice {
                 continue;
             };
             text_left = left;
-            let text = replacement.to_owned();
+            let text = GlyphText::from_str_inline(replacement);
             #[cfg(test)]
             REDRAW_TEXT_BYTES.with(|c| c.set(c.get() + text.len()));
             if !text.chars().all(char::is_control) {
@@ -511,6 +585,39 @@ impl TextDevice {
             }
             i = range.end.max(i + 1);
         }
+        true
+    }
+}
+
+struct RedrawSearch<'a> {
+    grid: &'a HashMap<(i64, i64), Vec<usize>>,
+    taken: &'a mut [bool],
+    budget: usize,
+    checks: usize,
+    redraws: Vec<(std::ops::Range<usize>, usize)>,
+}
+
+enum RedrawStep {
+    Continue,
+    BudgetExhausted,
+    Cancelled,
+}
+
+fn cancelled_flag(flag: Option<&Arc<AtomicBool>>) -> bool {
+    flag.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// Compatibility letter expansion for a Latin compatibility ligature (`U+FB00..=U+FB06`), if any.
+#[inline]
+pub(super) fn ligature_str(c: char) -> Option<&'static str> {
+    match c {
+        '\u{FB00}' => Some("ff"),
+        '\u{FB01}' => Some("fi"),
+        '\u{FB02}' => Some("fl"),
+        '\u{FB03}' => Some("ffi"),
+        '\u{FB04}' => Some("ffl"),
+        '\u{FB05}' | '\u{FB06}' => Some("st"),
+        _ => None,
     }
 }
 
@@ -521,21 +628,12 @@ impl TextDevice {
 /// ffl glyphs to "LATIN SMALL LETTER F … I"). Nothing else is normalised. The glyph keeps its one
 /// box: the PDF gives no position for the letters inside it.
 pub(super) fn ligature_letters(text: String) -> String {
-    let letters = |c: char| match c {
-        '\u{FB00}' => Some("ff"),
-        '\u{FB01}' => Some("fi"),
-        '\u{FB02}' => Some("fl"),
-        '\u{FB03}' => Some("ffi"),
-        '\u{FB04}' => Some("ffl"),
-        '\u{FB05}' | '\u{FB06}' => Some("st"),
-        _ => None,
-    };
-    if !text.chars().any(|c| letters(c).is_some()) {
+    if !text.chars().any(|c| ligature_str(c).is_some()) {
         return text;
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match letters(c) {
+        match ligature_str(c) {
             Some(s) => out.push_str(s),
             None => out.push(c),
         }
@@ -550,10 +648,41 @@ fn text_debug() -> bool {
     *DEBUG.get_or_init(|| std::env::var_os("PDFCRAFT_TEXT_DEBUG").is_some())
 }
 
+/// Decodes one glyph's Unicode text into an inline [`GlyphText`] without allocating for single chars.
+fn extract_glyph_text(glyph: &Glyph<'_>, replaced: bool, transform: Affine, glyph_transform: Affine) -> Option<GlyphText> {
+    match glyph.as_unicode() {
+        Some(craft_pdf::interpret::hayro_cmap::BfString::Char(c)) => {
+            if !replaced && c.is_control() {
+                return None;
+            }
+            Some(match ligature_str(c) {
+                Some(s) => GlyphText::from_str_inline(s),
+                None => GlyphText::from_char(c),
+            })
+        }
+        Some(craft_pdf::interpret::hayro_cmap::BfString::String(s)) => {
+            if !replaced && s.chars().all(char::is_control) {
+                return None;
+            }
+            Some(GlyphText::from(ligature_letters(s)))
+        }
+        None if replaced => Some(GlyphText::EMPTY),
+        None => {
+            if text_debug() {
+                eprintln!("NOUNICODE {} {:?}", if matches!(glyph, Glyph::Type3(_)) { "t3" } else { "ol" }, (transform * glyph_transform).as_coeffs());
+            }
+            None
+        }
+    }
+}
+
 impl<'a> Device<'a> for TextDevice {
     fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
     fn set_blend_mode(&mut self, _: BlendMode) {}
     fn draw_path(&mut self, path: &BezPath, transform: Affine, _: &Paint<'a>, _: &PathDrawMode) {
+        if self.is_cancelled() {
+            return;
+        }
         // A path is no text, but it places an `/ActualText` replacement that marks no glyph.
         if self.actual.is_some()
             && let Some(b) = control_box(path, transform)
@@ -572,31 +701,18 @@ impl<'a> Device<'a> for TextDevice {
     }
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
     fn draw_glyph(&mut self, glyph: &Glyph<'a>, transform: Affine, glyph_transform: Affine, _: &Paint<'a>, mode: &GlyphDrawMode) {
+        if self.is_cancelled() {
+            return;
+        }
         if self.excluded_depth.is_some() || (self.filter.images && matches!(mode, GlyphDrawMode::Invisible)) {
             self.actual_filtered |= self.actual.is_some();
             return;
         }
         // Inside an `/ActualText` replacement only the glyph's box matters.
         let replaced = self.actual.is_some();
-        let text = match glyph.as_unicode() {
-            Some(craft_pdf::interpret::hayro_cmap::BfString::Char(c)) => c.to_string(),
-            Some(craft_pdf::interpret::hayro_cmap::BfString::String(s)) => s,
-            None if replaced => String::new(),
-            None => {
-                if text_debug() {
-                    eprintln!(
-                        "NOUNICODE {} {:?}",
-                        if matches!(glyph, Glyph::Type3(_)) { "t3" } else { "ol" },
-                        (transform * glyph_transform).as_coeffs()
-                    );
-                }
-                return;
-            }
-        };
-        if !replaced && text.chars().all(char::is_control) {
+        let Some(text) = extract_glyph_text(glyph, replaced, transform, glyph_transform) else {
             return;
-        }
-        let text = ligature_letters(text);
+        };
         // Glyph space → view space. Glyph space uses 1000 units per em for outline glyphs; the em
         // box spans descender (−200) to ascender (800), the advance gives the width.
         let t = transform * glyph_transform;
@@ -667,6 +783,9 @@ impl<'a> Device<'a> for TextDevice {
         }
     }
     fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
+        if self.is_cancelled() {
+            return;
+        }
         // A picture of words, like an outline, places a replacement that marks no glyph; with
         // images excluded, it is not counted.
         if self.actual.is_none() {
@@ -723,46 +842,89 @@ impl<'a> Device<'a> for TextDevice {
 }
 
 /// Extract the text of one page. Panics inside the interpreter are the caller's to catch.
+#[cfg(test)]
 pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> Option<PageText> {
-    extract_page_filtered(pdf, page, settings, TextFilter::default()).ok()
+    let cache = InterpreterCache::new();
+    extract_page_with_cache(pdf, page, &cache, settings, TextFilter::default()).ok()
 }
 
 pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &InterpreterSettings, filter: TextFilter) -> Result<PageText, String> {
-    let pages = pdf.pages();
-    let p = pages.get(page).ok_or("the page could not be read")?;
-    let (w, h) = p.render_dimensions();
     let cache = InterpreterCache::new();
+    extract_page_with_cache(pdf, page, &cache, settings, filter).map_err(|err| match err {
+        ExtractError::MissingPage => "the page could not be read".into(),
+        ExtractError::Cancelled => "text extraction was cancelled".into(),
+        ExtractError::Failed(msg) => msg,
+    })
+}
+
+/// Extract the text of one page reusing a caller-provided warm [`InterpreterCache`] and honoring
+/// cooperative cancellation from `settings.cancelled`. Panics inside the interpreter are the
+/// caller's to catch.
+pub(crate) fn extract_page_with_cache<'a>(
+    pdf: &'a Pdf,
+    page_index: usize,
+    cache: &InterpreterCache<'a>,
+    settings: &InterpreterSettings,
+    filter: TextFilter,
+) -> Result<PageText, ExtractError> {
+    let cancel = settings.cancelled.clone();
+    if cancelled_flag(cancel.as_ref()) {
+        return Err(ExtractError::Cancelled);
+    }
+    let pages = pdf.pages();
+    let p = pages.get(page_index).ok_or(ExtractError::MissingPage)?;
+    let (w, h) = p.render_dimensions();
     // Annotation appearances are included: form-field values and comment text are searchable,
     // as in Acrobat, and match what other extractors report.
     // The interpreter says when the content was cut at its limits (#623): the text is then
     // marked incomplete, and the caller's own sink still hears it.
-    let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let settings = {
-        let flag = cut.clone();
+    let cut = Arc::new(AtomicBool::new(false));
+    let run_settings = {
+        let flag = Arc::clone(&cut);
         let inner = settings.warning_sink.clone();
         InterpreterSettings {
-            warning_sink: std::sync::Arc::new(move |warning| {
+            warning_sink: Arc::new(move |warning| {
                 if matches!(warning, InterpreterWarning::ContentTruncated) {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
                 }
                 inner(warning);
             }),
             ..settings.clone()
         }
     };
+    if cancelled_flag(cancel.as_ref()) {
+        return Err(ExtractError::Cancelled);
+    }
     let initial = p.initial_transform(true).to_kurbo();
     let c = p.intersected_crop_box();
-    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), &cache, p.xref(), settings);
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), cache, p.xref(), run_settings);
     let mut dev = TextDevice::new();
     dev.page = initial.transform_rect_bbox(Rect::new(c.x0, c.y0, c.x1, c.y1));
     dev.filter = filter;
+    dev.cancelled = cancel.clone();
     interpret_page(p, &mut ctx, &mut dev);
-    // A replacement the content never closed ends with the page.
-    dev.finish();
-    if dev.partial_replacement {
-        return Err("a replacement text span mixes included and excluded content; disable the exclusions to count this page".into());
+    if cancelled_flag(cancel.as_ref()) {
+        return Err(ExtractError::Cancelled);
     }
-    let glyphs = dev.glyphs;
+    // A replacement the content never closed ends with the page.
+    if !dev.finish() || cancelled_flag(cancel.as_ref()) {
+        return Err(ExtractError::Cancelled);
+    }
+    if dev.partial_replacement {
+        return Err(ExtractError::Failed(
+            "a replacement text span mixes included and excluded content; disable the exclusions to count this page".into(),
+        ));
+    }
+    assemble_page_text(dev.glyphs, w, h, cut.load(Ordering::Relaxed), cancel.as_ref())
+}
+
+struct PartitionedGlyphs {
+    quarters: [Vec<usize>; 4],
+    curves: Vec<Vec<usize>>,
+    straight: Vec<([f64; 2], Vec<usize>)>,
+}
+
+fn partition_glyphs(glyphs: &[Drawn], cancel: Option<&Arc<AtomicBool>>) -> Result<PartitionedGlyphs, ExtractError> {
     // Text on a curved path: glyphs that each continue the previous one's line while the
     // direction turns. Each such run is one line.
     let turned = |u: [f64; 2]| u[0].abs().min(u[1].abs()) > DIRECTION_TOLERANCE;
@@ -774,6 +936,9 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     let mut straight: Vec<([f64; 2], Vec<usize>)> = Vec::new();
     let mut start = 0;
     for end in 1..=glyphs.len() {
+        if end & 255 == 0 && cancelled_flag(cancel) {
+            return Err(ExtractError::Cancelled);
+        }
         if end < glyphs.len() && continues(&glyphs[end - 1], &glyphs[end]) {
             continue;
         }
@@ -786,6 +951,9 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     }
     let mut quarters: [Vec<usize>; 4] = Default::default();
     for (i, (quarter, u, _)) in glyphs.iter().enumerate() {
+        if i & 255 == 0 && cancelled_flag(cancel) {
+            return Err(ExtractError::Cancelled);
+        }
         if in_curve[i] {
             continue;
         }
@@ -799,36 +967,74 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
             straight.push((*u, vec![i]));
         }
     }
+    Ok(PartitionedGlyphs { quarters, curves, straight })
+}
+
+fn layout_upright_flows(
+    glyphs: &[Drawn],
+    quarters: [Vec<usize>; 4],
+    w: f32,
+    h: f32,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<Flow>, ExtractError> {
+    let mut flows: Vec<Flow> = Vec::new();
+    for (quarter, ids) in quarters.into_iter().enumerate() {
+        if ids.is_empty() {
+            continue;
+        }
+        if cancelled_flag(cancel) {
+            return Err(ExtractError::Cancelled);
+        }
+        let rects = ids.iter().map(|&i| to_upright(glyphs[i].2.rect, quarter as u8, w, h)).collect();
+        flows.push(arrange_flow(glyphs, ids, rects, Some(quarter as u8)));
+    }
+    flows.sort_by(|a, b| a.top.total_cmp(&b.top));
+    Ok(flows)
+}
+
+fn layout_extra_flows(
+    glyphs: &[Drawn],
+    curves: Vec<Vec<usize>>,
+    straight: Vec<([f64; 2], Vec<usize>)>,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Vec<Flow>, ExtractError> {
+    let mut extra: Vec<Flow> = Vec::new();
+    for (u, ids) in curves.into_iter().map(|ids| (None, ids)).chain(straight.into_iter().map(|(u, ids)| (Some(u), ids))) {
+        if cancelled_flag(cancel) {
+            return Err(ExtractError::Cancelled);
+        }
+        let rects = match u {
+            // Turned text is laid out along its own baseline.
+            Some(u) => ids.iter().map(|&i| along_baseline(&glyphs[i].2.quad, u).map(|c| c as f32)).collect(),
+            None => unrolled(ids.iter().map(|&i| &glyphs[i])),
+        };
+        extra.push(arrange_flow(glyphs, ids, rects, None));
+    }
+    Ok(extra)
+}
+
+struct PlacedFlows {
+    flows: Vec<Flow>,
+    extra: Vec<Flow>,
+    main: Option<usize>,
+    inline: std::iter::Peekable<std::vec::IntoIter<InPlace>>,
+    place: Vec<usize>,
+    rank: Vec<usize>,
+}
+
+fn assemble_page_text(glyphs: Vec<Drawn>, w: f32, h: f32, truncated: bool, cancel: Option<&Arc<AtomicBool>>) -> Result<PageText, ExtractError> {
+    let PartitionedGlyphs { quarters, curves, straight } = partition_glyphs(&glyphs, cancel)?;
+    if cancelled_flag(cancel) {
+        return Err(ExtractError::Cancelled);
+    }
     // A horizontal heading must not force a vertical body back into horizontal line grouping.
     // Group each writing direction independently, then join flows from their topmost position.
-    let upright = |quarters: [Vec<usize>; 4]| {
-        let mut flows: Vec<Flow> = quarters
-            .into_iter()
-            .enumerate()
-            .filter(|(_, ids)| !ids.is_empty())
-            .map(|(quarter, ids)| {
-                let rects = ids.iter().map(|&i| to_upright(glyphs[i].2.rect, quarter as u8, w, h)).collect();
-                arrange_flow(&glyphs, ids, rects, Some(quarter as u8))
-            })
-            .collect();
-        flows.sort_by(|a, b| a.top.total_cmp(&b.top));
-        flows
-    };
-    let mut flows = upright(quarters);
-    let (main, mut inline, place) = turned_lines_in_place(&glyphs, &mut flows);
-    let mut extra: Vec<Flow> = curves
-        .into_iter()
-        .map(|ids| (None, ids))
-        .chain(straight.into_iter().map(|(u, ids)| (Some(u), ids)))
-        .map(|(u, ids)| {
-            let rects = match u {
-                // Turned text is laid out along its own baseline.
-                Some(u) => ids.iter().map(|&i| along_baseline(&glyphs[i].2.quad, u).map(|c| c as f32)).collect(),
-                None => unrolled(ids.iter().map(|&i| &glyphs[i])),
-            };
-            arrange_flow(&glyphs, ids, rects, None)
-        })
-        .collect();
+    let mut flows = layout_upright_flows(&glyphs, quarters, w, h, cancel)?;
+    if cancelled_flag(cancel) {
+        return Err(ExtractError::Cancelled);
+    }
+    let (main, inline, place) = turned_lines_in_place(&glyphs, &mut flows);
+    let mut extra = layout_extra_flows(&glyphs, curves, straight, cancel)?;
     // Turned text takes the place in the reading order where laying it out among the nearest
     // quarter turn's text puts its first glyph.
     let mut rank = Vec::new();
@@ -840,12 +1046,18 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
                 q.push(i);
             }
         }
-        for (r, i) in upright(nearest).into_iter().flat_map(|f| f.ids).enumerate() {
+        for (r, i) in layout_upright_flows(&glyphs, nearest, w, h, cancel)?.into_iter().flat_map(|f| f.ids).enumerate() {
             rank[i] = r;
         }
     }
     let first = |ids: &[usize]| ids.iter().filter_map(|&i| rank.get(i).copied()).min().unwrap_or(usize::MAX);
     extra.sort_by_key(|f| first(&f.ids));
+    Ok(emit_page_text(glyphs, PlacedFlows { flows, extra, main, inline, place, rank }, (w, h), truncated))
+}
+
+fn emit_page_text(glyphs: Vec<Drawn>, placed_flows: PlacedFlows, (w, h): (f32, f32), truncated: bool) -> PageText {
+    let PlacedFlows { flows, extra, main, mut inline, place, rank } = placed_flows;
+    let first = |ids: &[usize]| ids.iter().filter_map(|&i| rank.get(i).copied()).min().unwrap_or(usize::MAX);
     let mut extra = extra.into_iter().peekable();
     let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(|g| Some(g.2)).collect();
     let mut text = PageText::default();
@@ -889,8 +1101,8 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     for f in extra {
         emit(&mut text, &f.ids, &f.line_of, &f.space_before, None);
     }
-    text.truncated = cut.load(std::sync::atomic::Ordering::Relaxed);
-    Ok(text)
+    text.truncated = truncated;
+    text
 }
 
 /// A line turned a quarter from the page's main text, read in place among it.
@@ -966,4 +1178,54 @@ fn turned_lines_in_place(glyphs: &[Drawn], flows: &mut [Flow]) -> (Option<usize>
     }
     lines.sort_by_key(|l| l.at);
     (Some(main), lines.into_iter().peekable(), place)
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    fn two_page_text_pdf() -> Pdf {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.7");
+        let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let pages = doc.new_object_id();
+        let mut kids = Vec::new();
+        for word in ["First", "Second"] {
+            let content = doc.add_object(Stream::new(dictionary! {}, format!("BT /F1 18 Tf 20 200 Td ({word}) Tj ET").into_bytes()));
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+                "Contents" => content,
+            });
+            kids.push(Object::Reference(page));
+        }
+        doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }.into());
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        Pdf::new(Arc::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn extract_page_with_cache_reuses_cache_and_honors_cancel() {
+        let pdf = two_page_text_pdf();
+        let cache = InterpreterCache::new();
+        let settings = InterpreterSettings::default();
+        assert_eq!(extract_page_with_cache(&pdf, 0, &cache, &settings, TextFilter::default()).unwrap().plain_text(), "First");
+        assert_eq!(extract_page_with_cache(&pdf, 1, &cache, &settings, TextFilter::default()).unwrap().plain_text(), "Second");
+        assert_eq!(extract_page_with_cache(&pdf, 9, &cache, &settings, TextFilter::default()), Err(ExtractError::MissingPage));
+
+        let cancelled = InterpreterSettings { cancelled: Some(Arc::new(AtomicBool::new(true))), ..InterpreterSettings::default() };
+        assert_eq!(extract_page_with_cache(&pdf, 0, &cache, &cancelled, TextFilter::default()), Err(ExtractError::Cancelled));
+    }
+
+    #[test]
+    fn text_device_finish_aborts_when_cancelled() {
+        let mut dev = TextDevice::new();
+        dev.cancelled = Some(Arc::new(AtomicBool::new(true)));
+        assert!(!dev.finish());
+    }
 }

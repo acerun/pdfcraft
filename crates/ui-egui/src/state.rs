@@ -169,7 +169,7 @@ pub(crate) struct DocumentCopyJob {
     pub(crate) pages: Vec<CopyPage>,
     span: Option<crate::canvas::TextSpan>,
     bottoms: Vec<f32>,
-    bytes: std::sync::Arc<Vec<u8>>,
+    parsed: pdfcraft_render::ParsedPdfHandle,
     password: Option<std::sync::Arc<str>>,
     /// Where a job run a few pages at a time ([`Self::run`]) goes on: the next page to take, the
     /// text taken so far, and the renderer the pages so far were read with.
@@ -198,7 +198,7 @@ impl DocumentCopyJob {
             pages,
             span: None,
             bottoms,
-            bytes: doc.bytes.clone(),
+            parsed: if doc.uses_layered_comments() { doc.base_parsed().clone() } else { doc.parsed() },
             password: doc.password.as_deref().map(std::sync::Arc::from),
             next: 0,
             out: String::new(),
@@ -230,40 +230,111 @@ impl DocumentCopyJob {
             if cancel.is_cancelled() {
                 return None;
             }
-            if read == reads && matches!(self.pages[self.next], CopyPage::ToRead) {
-                return Some(CopyStep::More(Box::new(self)));
+            if matches!(self.pages[self.next], CopyPage::ToRead) {
+                if read == reads {
+                    return Some(CopyStep::More(Box::new(self)));
+                }
+                if !self.run_unread_batch(cancel, reads, &mut read) {
+                    return None;
+                }
+                continue;
             }
             let page = self.next;
             self.next += 1;
             let text = match std::mem::replace(&mut self.pages[page], CopyPage::Skip) {
                 CopyPage::Read(t) => self.part(page, &t),
-                CopyPage::ToRead => {
-                    read += 1;
-                    let (bytes, password) = (&self.bytes, &self.password);
-                    let r = self.renderer.get_or_insert_with(|| {
-                        let config = pdfcraft_render::RenderConfig { password: password.clone(), ..Default::default() };
-                        pdfcraft_render::PageRenderer::new(bytes.clone(), config)
-                    });
-                    let req = pdfcraft_render::RenderRequest {
-                        page,
-                        kind: pdfcraft_render::RequestKind::Text,
-                        tile: None,
-                        scale: 1.0,
-                        tag: 0,
-                        preview: false,
-                    };
-                    r.render(req).text.map(|t| self.part(page, &t)).unwrap_or_default()
-                }
-                CopyPage::Skip => String::new(),
+                CopyPage::ToRead | CopyPage::Skip => String::new(),
             };
-            if !text.is_empty() {
-                if !self.out.is_empty() {
-                    self.out.push('\n');
-                }
-                self.out.push_str(&text);
-            }
+            self.append_page_text(&text);
         }
         Some(CopyStep::Done(self.out))
+    }
+
+    /// Reads unread pages up to `reads` using one warm [`pdfcraft_render::RenderSession`].
+    /// Returns `false` if cancelled.
+    fn run_unread_batch(&mut self, cancel: &craft::host::queue::Cancel, reads: usize, read: &mut usize) -> bool {
+        let Some(has_renderer) = self.ensure_renderer(cancel) else {
+            return false;
+        };
+        if !has_renderer {
+            return true;
+        }
+        let Some(mut renderer) = self.renderer.take() else {
+            return true;
+        };
+        let completed = renderer
+            .with_session(|session| {
+                while self.next < self.pages.len() {
+                    if cancel.is_cancelled() {
+                        return false;
+                    }
+                    if *read == reads && matches!(self.pages[self.next], CopyPage::ToRead) {
+                        break;
+                    }
+                    let page = self.next;
+                    self.next += 1;
+                    let text = match std::mem::replace(&mut self.pages[page], CopyPage::Skip) {
+                        CopyPage::Read(t) => self.part(page, &t),
+                        CopyPage::ToRead => {
+                            *read += 1;
+                            let req = pdfcraft_render::RenderRequest {
+                                page,
+                                kind: pdfcraft_render::RequestKind::Text,
+                                tile: None,
+                                scale: 1.0,
+                                tag: 0,
+                                preview: false,
+                                ..Default::default()
+                            };
+                            let out = session.render(req, None);
+                            if out.status == pdfcraft_render::RenderStatus::Cancelled || cancel.is_cancelled() {
+                                return false;
+                            }
+                            out.text.map(|t| self.part(page, &t)).unwrap_or_default()
+                        }
+                        CopyPage::Skip => String::new(),
+                    };
+                    self.append_page_text(&text);
+                }
+                true
+            })
+            .unwrap_or(true);
+        self.renderer = Some(renderer);
+        completed
+    }
+
+    fn append_page_text(&mut self, text: &str) {
+        if !text.is_empty() {
+            if !self.out.is_empty() {
+                self.out.push('\n');
+            }
+            self.out.push_str(text);
+        }
+    }
+
+    /// Initializes `self.renderer` from the shared [`ParsedPdfHandle`], returning `None` on
+    /// cancellation, `Some(true)` if ready, or `Some(false)` if parsing failed (marking remaining
+    /// unread pages as skipped).
+    fn ensure_renderer(&mut self, cancel: &craft::host::queue::Cancel) -> Option<bool> {
+        if self.renderer.is_none() {
+            let render_cancel = crate::canvas::pictures::render_cancel(cancel);
+            match self.parsed.get_or_open(&render_cancel) {
+                Ok(parsed) => {
+                    let config = pdfcraft_render::RenderConfig { password: self.password.clone(), ..Default::default() };
+                    self.renderer = Some(pdfcraft_render::PageRenderer::from_parsed(parsed, config));
+                }
+                Err(pdfcraft_render::ParseOutcome::Cancelled) => return None,
+                Err(pdfcraft_render::ParseOutcome::Failed(_)) => {
+                    for p in &mut self.pages[self.next..] {
+                        if matches!(p, CopyPage::ToRead) {
+                            *p = CopyPage::Skip;
+                        }
+                    }
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
     }
 
     /// The glyphs taken from `page`: all of them, or the part a selection covers.

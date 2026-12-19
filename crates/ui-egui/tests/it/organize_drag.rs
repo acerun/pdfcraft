@@ -72,7 +72,7 @@ fn organize_header_paints_a_close_label() {
 
 fn page_texts(app: &PdfCraftApp) -> Vec<String> {
     let doc = app.session.get(app.views[0].id).unwrap();
-    let mut renderer = PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut renderer = PageRenderer::new(doc.working_bytes(), Default::default());
     (0..renderer.page_count())
         .map(|page| {
             renderer

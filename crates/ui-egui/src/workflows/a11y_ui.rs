@@ -699,6 +699,7 @@ fn figure_image(bytes: &Arc<Vec<u8>>, password: Option<&str>, shot: Option<&Figu
         scale,
         tag: 0,
         preview: false,
+        ..Default::default()
     });
     if out.error.is_some() || out.width == 0 {
         return blank();
@@ -847,7 +848,7 @@ fn open_alt_text_over(app: &mut PdfCraftApp, ctx: &egui::Context, id: DocId, lis
     let dialog = AltTextDialog {
         id: dialog_id("a11y.alt_text"),
         shots: figures.iter().map(|f| figure_shot(doc, f)).collect(),
-        bytes: doc.bytes.clone(),
+        bytes: doc.working_bytes(),
         password: doc.password.clone(),
         doc: id,
         generation: doc.edit_generation(),

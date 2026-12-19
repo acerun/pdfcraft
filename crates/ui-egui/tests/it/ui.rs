@@ -1742,7 +1742,7 @@ fn dropping_a_pdf_on_the_window_opens_it() {
     let (_, id) = h.state().active_ids().unwrap();
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.name, "dropped.pdf");
-    assert_eq!(doc.bytes.as_slice(), FIXTURE);
+    assert_eq!(doc.working_bytes().as_slice(), FIXTURE);
 }
 
 #[test]
@@ -2282,7 +2282,7 @@ fn closing_tabs_keeps_the_selected_document_or_selects_its_neighbor() {
         assert!(app.session.get(ids[removed]).is_none());
         assert!(h.query_by_label("Don't Save").is_none(), "clean tabs close without a prompt");
         for doc in app.session.docs() {
-            assert_eq!(doc.bytes.as_slice(), FIXTURE);
+            assert_eq!(doc.working_bytes().as_slice(), FIXTURE);
             assert!(!doc.dirty);
         }
     }
@@ -2331,7 +2331,7 @@ fn cancelling_then_discarding_an_earlier_dirty_tab_preserves_the_selected_docume
     assert!(h.state().session.get(ids[0]).is_none());
     assert!(h.query_by_label_contains("before closing?").is_none(), "no prompt is left");
     for doc in h.state().session.docs() {
-        assert_eq!(doc.bytes.as_slice(), FIXTURE);
+        assert_eq!(doc.working_bytes().as_slice(), FIXTURE);
         assert!(!doc.dirty);
     }
 }
@@ -2454,7 +2454,7 @@ fn dragging_a_tab_moves_it_and_keeps_the_same_document_active() {
     // Moving tabs touches no document.
     assert_eq!(h.state().session.docs().len(), 3);
     for doc in h.state().session.docs() {
-        assert_eq!(doc.bytes.as_slice(), FIXTURE);
+        assert_eq!(doc.working_bytes().as_slice(), FIXTURE);
         assert!(!doc.dirty);
     }
     if let Ok(dir) = std::env::var("PDFCRAFT_TAB_SHOTS") {

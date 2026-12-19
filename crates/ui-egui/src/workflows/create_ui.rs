@@ -307,7 +307,7 @@ impl PdfCraftApp {
         destination: Option<String>,
     ) {
         let Some(doc) = self.session.get(id) else { return };
-        let (before, name) = (doc.bytes.len(), optimized_name(&doc.name, kind));
+        let (before, name) = (doc.approx_file_size(), optimized_name(&doc.name, kind));
         let folder = doc.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
         let (bytes, detail) = match result {
             Ok(r) => r,

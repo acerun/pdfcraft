@@ -69,7 +69,7 @@ fn copy_all_but_left(s: &Session, id: DocId) -> ObjectClip {
 
 fn render(s: &Session, id: DocId) -> pdfcraft_render::RenderedPage {
     let doc = s.get(id).unwrap();
-    let mut renderer = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), doc.config.clone());
+    let mut renderer = pdfcraft_render::PageRenderer::new(doc.working_bytes(), doc.config.clone());
     renderer.render(pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() })
 }
 

@@ -1,3 +1,4 @@
+use super::annotations::MAX_LINK_ATTACHMENT_TEXT_BYTES;
 #[cfg(test)]
 use super::core::inspect;
 use super::core::{load_options, spend};
@@ -30,7 +31,7 @@ impl<'a> Inspector<'a> {
             }
             other => other,
         };
-        self.dest(dest, 0).filter(|(page, _)| *page < self.page_ids.len())
+        self.dest_with_mode(dest, 0, false).filter(|(page, _)| *page < self.page_ids.len())
     }
 
     pub(super) fn page_of(&self, o: &Object) -> Option<usize> {
@@ -47,6 +48,10 @@ impl<'a> Inspector<'a> {
     /// The page and view of a destination: an explicit array (`[page /XYZ left top zoom]`, …),
     /// a dictionary with `/D`, or a named destination that resolves to one.
     pub(super) fn dest(&self, dest: &Object, depth: u32) -> Option<(usize, DestView)> {
+        self.dest_with_mode(dest, depth, self.bulk_named.get())
+    }
+
+    fn dest_with_mode(&self, dest: &Object, depth: u32, bulk_mode: bool) -> Option<(usize, DestView)> {
         if depth > 8 {
             return None;
         }
@@ -57,18 +62,54 @@ impl<'a> Inspector<'a> {
                 let operands: Vec<Option<f32>> = a.iter().skip(2).take(4).map(|o| self.resolve(o).as_float().ok()).collect();
                 Some((page, DestView::from_operands(kind, &operands)))
             }
-            Object::Dictionary(d) => d.get(b"D").ok().and_then(|d| self.dest(d, depth + 1)),
-            Object::String(key, _) | Object::Name(key) => self.named_dest(key).and_then(|d| self.dest(d, depth + 1)),
+            Object::Dictionary(d) => d.get(b"D").ok().and_then(|d| self.dest_with_mode(d, depth + 1, bulk_mode)),
+            Object::String(key, _) | Object::Name(key) => self.named_dest(key, bulk_mode).and_then(|d| self.dest_with_mode(d, depth + 1, bulk_mode)),
             _ => None,
         }
     }
 
-    fn named_dest(&self, key: &[u8]) -> Option<&'a Object> {
-        let catalog = self.doc.catalog().ok()?;
-        if let Some(v) = self.named.get(key) {
+    fn named_full_map(&self, root: &'a Dictionary) -> &HashMap<Vec<u8>, &'a Object> {
+        self.named_full.get_or_init(|| {
+            let mut out = HashMap::new();
+            let mut key_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
+            self.name_tree_raw(root, &mut HashSet::new(), 0, &mut out, &mut key_budget);
+            out
+        })
+    }
+
+    /// Look up a raw destination key in `/Names /Dests`.
+    ///
+    /// When `bulk_mode` is `true` (full document scan), materializes the full `/Names /Dests` map
+    /// once into `self.named_full` for O(1) lookups. When `bulk_mode` is `false` (e.g.
+    /// `/OpenAction`, `named_destination`, or progressive page-window scan), walks the B-tree
+    /// directly using `/Limits` binary search (O(log N)), falling back safely if `/Limits` is
+    /// missing or unsorted.
+    pub(super) fn lookup_named_dest(&self, key: &[u8], bulk_mode: bool) -> Option<&'a Object> {
+        let root = self.dests_root?;
+        if bulk_mode {
+            return self.named_full_map(root).get(key).copied();
+        }
+        if let Some(map) = self.named_full.get() {
+            return map.get(key).copied();
+        }
+        let lookups = self.named_lookups.get().saturating_add(1);
+        self.named_lookups.set(lookups);
+        let mut state = NameTreeLookupState { seen: HashSet::new(), key_budget: MAX_LINK_ATTACHMENT_TEXT_BYTES, used_fallback: false };
+        let found = self.name_tree_lookup_raw(root, key, &mut state, 0);
+        // If repeated progressive lookups hit a tree without usable `/Limits`, promote once to
+        // `named_full` so subsequent lookups stay O(1) instead of O(N).
+        if state.used_fallback && lookups >= 16 {
+            let _ = self.named_full_map(root);
+        }
+        found
+    }
+
+    fn named_dest(&self, key: &[u8], bulk_mode: bool) -> Option<&'a Object> {
+        if let Some(v) = self.lookup_named_dest(key, bulk_mode) {
             return Some(v);
         }
         // PDF 1.1 style /Dests dictionary.
+        let catalog = self.doc.catalog().ok()?;
         catalog.get(b"Dests").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(key).ok())
     }
 
@@ -76,11 +117,158 @@ impl<'a> Inspector<'a> {
     /// a name tree key, then a key of the PDF 1.1 `/Dests` dictionary, whose names older files
     /// write in PDFDocEncoding rather than UTF-8.
     fn named_dest_by_text(&self, name: &str) -> Option<&'a Object> {
-        if let Some((_, dest)) = self.named.iter().find(|(key, _)| text_string(key) == name) {
+        if let Some(root) = self.dests_root
+            && let Some((_, &dest)) = self.named_full_map(root).iter().find(|(key, _)| text_string(key) == name)
+        {
             return Some(dest);
         }
         let dests = self.doc.catalog().ok()?.get(b"Dests").ok().and_then(|o| self.dict(o))?;
         dests.iter().find(|(key, _)| text_string(key) == name).map(|(_, dest)| dest)
+    }
+
+    fn name_tree_limits(&self, node: &'a Dictionary) -> Option<(&'a [u8], &'a [u8])> {
+        let Object::Array(limits) = node.get(b"Limits").ok().map(|o| self.resolve(o))? else {
+            return None;
+        };
+        let [lo, hi] = limits.as_slice() else { return None };
+        let as_key = |o: &'a Object| match self.resolve(o) {
+            Object::String(s, _) => Some(s.as_slice()),
+            Object::Name(n) => Some(n.as_slice()),
+            _ => None,
+        };
+        let (lo, hi) = (as_key(lo)?, as_key(hi)?);
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    fn kid_limits(&self, kid: &'a Object) -> Option<(&'a [u8], &'a [u8])> {
+        let dict = self.dict(kid)?;
+        self.name_tree_limits(dict)
+    }
+
+    fn expand_overlapping_kids(&self, kids: &'a [Object], mid: usize, mid_lo: &[u8], key: &[u8]) -> Option<(usize, usize)> {
+        let mut start = mid;
+        let mut prev_lo = mid_lo;
+        while let Some(prev) = start.checked_sub(1) {
+            let (k_lo, k_hi) = self.kid_limits(kids.get(prev)?)?;
+            if k_lo > prev_lo {
+                return None;
+            }
+            if key > k_hi {
+                break;
+            }
+            start = prev;
+            prev_lo = k_lo;
+        }
+        let mut end = mid;
+        let mut prev_lo = mid_lo;
+        while let Some(next_kid) = kids.get(end + 1) {
+            let (k_lo, _) = self.kid_limits(next_kid)?;
+            if k_lo < prev_lo {
+                return None;
+            }
+            if key < k_lo {
+                break;
+            }
+            end += 1;
+            prev_lo = k_lo;
+        }
+        Some((start, end))
+    }
+
+    /// Binary search `kids` using `/Limits [lo hi]`.
+    /// Returns `Some(Some((start, end)))` for matching kids, `Some(None)` when valid sorted
+    /// limits exclude `key`, or `None` when `/Limits` is missing, malformed, or unsorted.
+    fn name_tree_find_kid_range(&self, kids: &'a [Object], key: &[u8]) -> Option<Option<(usize, usize)>> {
+        if kids.is_empty() {
+            return Some(None);
+        }
+        if kids.len() >= 2 {
+            let (first_lo, first_hi) = self.kid_limits(kids.first()?)?;
+            let (last_lo, last_hi) = self.kid_limits(kids.last()?)?;
+            if first_lo > last_lo || first_hi > last_hi {
+                return None;
+            }
+            if key < first_lo || key > last_hi {
+                return Some(None);
+            }
+        }
+        let mut lo_idx = 0usize;
+        let mut hi_idx = kids.len();
+        let mut min_bound: Option<&[u8]> = None;
+        let mut max_bound: Option<&[u8]> = None;
+        while lo_idx < hi_idx {
+            let mid = lo_idx + (hi_idx - lo_idx) / 2;
+            let (k_lo, k_hi) = self.kid_limits(kids.get(mid)?)?;
+            if min_bound.is_some_and(|b| k_lo < b) || max_bound.is_some_and(|b| k_hi > b) {
+                return None;
+            }
+            if key < k_lo {
+                max_bound = Some(k_lo);
+                hi_idx = mid;
+            } else if key > k_hi {
+                min_bound = Some(k_hi);
+                lo_idx = mid + 1;
+            } else {
+                return self.expand_overlapping_kids(kids, mid, k_lo, key).map(Some);
+            }
+        }
+        Some(None)
+    }
+
+    fn name_tree_leaf_lookup(&self, node: &'a Dictionary, key: &[u8], key_budget: &mut usize) -> Option<&'a Object> {
+        let Ok(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) else {
+            return None;
+        };
+        for pair in pairs.chunks(2) {
+            let [k, v] = pair else { continue };
+            let raw = match self.resolve(k) {
+                Object::String(s, _) => s.as_slice(),
+                Object::Name(n) => n.as_slice(),
+                _ => continue,
+            };
+            let Some(left) = key_budget.checked_sub(raw.len()) else { continue };
+            *key_budget = left;
+            if raw == key {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn name_tree_lookup_raw(&self, node: &'a Dictionary, key: &[u8], state: &mut NameTreeLookupState, depth: u32) -> Option<&'a Object> {
+        if depth > 32 || !state.seen.insert(node as *const _) {
+            return None;
+        }
+        if let Some(found) = self.name_tree_leaf_lookup(node, key, &mut state.key_budget) {
+            return Some(found);
+        }
+        let Ok(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) else {
+            return None;
+        };
+        match self.name_tree_find_kid_range(kids, key) {
+            Some(Some((start, end))) => {
+                for k in kids.get(start..=end).into_iter().flatten() {
+                    if let Some(d) = self.dict(k)
+                        && let Some(found) = self.name_tree_lookup_raw(d, key, state, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Some(None) => None,
+            None => {
+                state.used_fallback = true;
+                for k in kids {
+                    if let Some(d) = self.dict(k)
+                        && let Some(found) = self.name_tree_lookup_raw(d, key, state, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// A name tree's leaves keyed by their raw key bytes (first occurrence wins).
@@ -264,11 +452,17 @@ impl<'a> Inspector<'a> {
 
     // ── page labels (ISO 32000-2 §12.4.2) ───────────────────────────────────────────────────
 
-    fn label_object(&self, object: &'a Object) -> Result<&'a Object, &'static str> {
+    fn label_object<'b>(&self, object: &'b Object) -> Result<&'b Object, &'static str>
+    where
+        'a: 'b,
+    {
         self.doc.dereference(object).map(|(_, o)| o).map_err(|_| "a number tree reference is missing or cyclic")
     }
 
-    fn label_dict(&self, object: &'a Object) -> Result<Option<&'a Dictionary>, &'static str> {
+    fn label_dict<'b>(&self, object: &'b Object) -> Result<Option<&'b Dictionary>, &'static str>
+    where
+        'a: 'b,
+    {
         Ok(match self.label_object(object)? {
             Object::Dictionary(d) => Some(d),
             Object::Stream(s) => Some(&s.dict),
@@ -419,6 +613,13 @@ pub(super) fn text_string(bytes: &[u8]) -> String {
     pdfcraft_cos::PdfString::literal(bytes).to_text()
 }
 
+/// Traversal state for a single lazy [`Inspector::lookup_named_dest`] walk.
+struct NameTreeLookupState {
+    seen: HashSet<*const Dictionary>,
+    key_budget: usize,
+    used_fallback: bool,
+}
+
 /// What [`Inspector::name_tree_find`] has visited: node dictionaries, and the key and `/Names`
 /// array objects it reached by reference.
 #[derive(Default)]
@@ -484,10 +685,10 @@ pub fn named_destination(bytes: Arc<Vec<u8>>, password: Option<&str>, name: &str
     let find = |doc: &dyn Structure| {
         let insp = Inspector::new(doc);
         let dest = insp
-            .named_dest(name.as_bytes())
-            .or_else(|| pdfdoc.as_deref().and_then(|key| insp.named_dest(key)))
+            .named_dest(name.as_bytes(), false)
+            .or_else(|| pdfdoc.as_deref().and_then(|key| insp.named_dest(key, false)))
             .or_else(|| insp.named_dest_by_text(name))?;
-        insp.dest(dest, 1).filter(|(page, _)| *page < insp.page_ids.len())
+        insp.dest_with_mode(dest, 1, false).filter(|(page, _)| *page < insp.page_ids.len())
     };
     let lazy = catch_unwind(AssertUnwindSafe(|| {
         let doc = LazyStructure::new(bytes.clone(), password).ok()?;

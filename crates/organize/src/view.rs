@@ -76,7 +76,16 @@ fn catalog(doc: &Document) -> Result<(pdfcraft_cos::ObjRef, Dict), OrganizeError
 
 /// The document's initial view as stored.
 pub fn initial_view(doc: &Document) -> InitialView {
-    let Ok((_, c)) = catalog(doc) else { return InitialView::default() };
+    initial_view_with_open_page(doc, None)
+}
+
+/// The document's initial view as stored, using a caller-supplied `open_page` when present so
+/// `/OpenAction` magnification can be read without walking the page tree to find the page index.
+/// When `open_page` is `None` and `/OpenAction` is absent, the page tree is not walked either.
+pub fn initial_view_with_open_page(doc: &Document, open_page: Option<usize>) -> InitialView {
+    let Ok((_, c)) = catalog(doc) else {
+        return InitialView { page: open_page.unwrap_or(0), ..InitialView::default() };
+    };
     let name = |d: &Dict, k: &[u8]| d.get(k).map(|o| doc.resolve(o)).and_then(|o| o.as_name().map(<[u8]>::to_vec));
     let mut v = InitialView {
         navigation: match name(&c, b"PageMode").as_deref() {
@@ -118,6 +127,9 @@ pub fn initial_view(doc: &Document) -> InitialView {
             };
         }
     }
+    if let Some(page) = open_page {
+        v.page = page;
+    }
     // The opening destination: an explicit array, a GoTo action's `/D`, or a named destination (a
     // name or string, §12.3.2.4) as the explicit one it names, so that the page and magnification
     // read here are where the document opens. A name that names nothing reads as page 1.
@@ -127,30 +139,35 @@ pub fn initial_view(doc: &Document) -> InitialView {
         _ => None,
     });
     if let Some(d) = dest {
-        let pages = crate::walk(doc).unwrap_or_default();
-        v.page = d
-            .first()
-            .and_then(|p| match p {
-                Object::Ref(r) => pages.iter().position(|(pr, _)| pr == r),
-                Object::Int(i) => usize::try_from(*i).ok(),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let kind = d.get(1).and_then(|k| k.as_name().map(<[u8]>::to_vec));
-        v.magnification = match kind.as_deref() {
-            Some(b"Fit") => Magnification::FitPage,
-            Some(b"FitH") => Magnification::FitWidth,
-            Some(b"FitV") => Magnification::FitHeight,
-            Some(b"FitB" | b"FitBH" | b"FitBV") => Magnification::FitVisible,
-            Some(b"XYZ") => match d.get(4).and_then(|z| z.as_f64()) {
-                Some(z) if z > 0.0 && (z - 1.0).abs() < 1e-6 => Magnification::ActualSize,
-                Some(z) if z > 0.0 => Magnification::Percent(z * 100.0),
-                _ => Magnification::Default,
-            },
-            _ => Magnification::Default,
-        };
+        if open_page.is_none() {
+            v.page = resolve_dest_page(doc, &d).unwrap_or(0);
+        }
+        v.magnification = resolve_dest_magnification(&d);
     }
     v
+}
+
+fn resolve_dest_page(doc: &Document, d: &[Object]) -> Option<usize> {
+    match d.first()? {
+        Object::Ref(r) => crate::page_index_of(doc, *r),
+        Object::Int(i) => usize::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+fn resolve_dest_magnification(d: &[Object]) -> Magnification {
+    match d.get(1).and_then(Object::as_name) {
+        Some(b"Fit") => Magnification::FitPage,
+        Some(b"FitH") => Magnification::FitWidth,
+        Some(b"FitV") => Magnification::FitHeight,
+        Some(b"FitB" | b"FitBH" | b"FitBV") => Magnification::FitVisible,
+        Some(b"XYZ") => match d.get(4).and_then(Object::as_f64) {
+            Some(z) if z > 0.0 && (z - 1.0).abs() < 1e-6 => Magnification::ActualSize,
+            Some(z) if z > 0.0 => Magnification::Percent(z * 100.0),
+            _ => Magnification::Default,
+        },
+        _ => Magnification::Default,
+    }
 }
 
 /// Whether viewers should show the document title rather than the file name
@@ -365,5 +382,85 @@ mod tests {
             assert_eq!((v.navigation, v.non_full_screen), (Navigation::Pages, Navigation::PageOnly), "{mode}");
         }
         assert_eq!(initial_view(&with_modes("FullScreen", Object::Int(1))).non_full_screen, Navigation::PageOnly);
+    }
+
+    fn doc_with_n_pages(n: usize) -> (Document, Vec<pdfcraft_cos::ObjRef>) {
+        let mut doc = Document::new_empty();
+        let pages_ref = doc.add(Object::Null);
+        let mut page_refs = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut page = Dict::new();
+            page.set(b"Type".to_vec(), Object::name("Page"));
+            page.set(b"Parent".to_vec(), Object::Ref(pages_ref));
+            page_refs.push(doc.add(page));
+        }
+        let mut pages = Dict::new();
+        pages.set(b"Type".to_vec(), Object::name("Pages"));
+        pages.set(b"Kids".to_vec(), Object::Array(page_refs.iter().copied().map(Object::Ref).collect()));
+        pages.set(b"Count".to_vec(), Object::Int(n as i64));
+        doc.set(pages_ref, Object::Dict(pages));
+        let root = doc.root().unwrap();
+        doc.update_dict(root, |c| c.set(b"Pages".to_vec(), Object::Ref(pages_ref))).unwrap();
+        (doc, page_refs)
+    }
+
+    #[test]
+    fn initial_view_with_open_page_skips_page_tree_walk_and_preserves_magnification() {
+        let (mut doc, pages) = doc_with_n_pages(50);
+
+        // Absent /OpenAction: neither initial_view nor initial_view_with_open_page walks pages.
+        crate::take_work();
+        let plain = initial_view(&doc);
+        assert_eq!(crate::take_work(), 0);
+        assert_eq!(plain.page, 0);
+        assert_eq!(plain.magnification, Magnification::Default);
+
+        crate::take_work();
+        let override_plain = initial_view_with_open_page(&doc, Some(7));
+        assert_eq!(crate::take_work(), 0);
+        assert_eq!(override_plain.page, 7);
+
+        // /OpenAction targeting page 40 with /XYZ 1.5 magnification.
+        let root = doc.root().unwrap();
+        doc.update_dict(root, |c| {
+            c.set(
+                b"OpenAction".to_vec(),
+                Object::Array(vec![Object::Ref(pages[40]), Object::name("XYZ"), Object::Null, Object::Null, Object::Real(1.5)]),
+            );
+        })
+        .unwrap();
+
+        crate::take_work();
+        let fast = initial_view_with_open_page(&doc, Some(40));
+        assert_eq!(crate::take_work(), 0, "pre-resolved open_page must not walk the page tree");
+        assert_eq!(fast.page, 40);
+        assert_eq!(fast.magnification, Magnification::Percent(150.0));
+
+        // Plain initial_view still resolves page 40 and identical magnification.
+        let full = initial_view(&doc);
+        assert_eq!(full, fast);
+
+        // /OpenAction targeting page 0 stops immediately without walking all 50 pages.
+        doc.update_dict(root, |c| {
+            c.set(b"OpenAction".to_vec(), Object::Array(vec![Object::Ref(pages[0]), Object::name("FitH"), Object::Null]));
+        })
+        .unwrap();
+        crate::take_work();
+        let first = initial_view(&doc);
+        let steps = crate::take_work();
+        assert!(steps <= 2, "page-0 OpenAction should stop at first leaf, took {steps}");
+        assert_eq!(first.page, 0);
+        assert_eq!(first.magnification, Magnification::FitWidth);
+
+        // Integer page index in /OpenAction avoids walking the page tree too.
+        doc.update_dict(root, |c| {
+            c.set(b"OpenAction".to_vec(), Object::Array(vec![Object::Int(12), Object::name("Fit")]));
+        })
+        .unwrap();
+        crate::take_work();
+        let by_int = initial_view(&doc);
+        assert_eq!(crate::take_work(), 0);
+        assert_eq!(by_int.page, 12);
+        assert_eq!(by_int.magnification, Magnification::FitPage);
     }
 }

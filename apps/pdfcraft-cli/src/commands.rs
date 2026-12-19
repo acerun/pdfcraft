@@ -118,7 +118,7 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
         doc.check_copying()
             .map_err(|_| "text: the document's permissions don't allow copying its text; pass the owner password with --password to extract it")?;
         if doc.xfa.is_some() {
-            bytes = doc.display.clone();
+            bytes = doc.display_bytes();
         }
     }
     let mut r = PageRenderer::new(bytes.clone(), RenderConfig { password: render_password.as_deref().map(Arc::from), ..Default::default() });
@@ -137,7 +137,7 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
     };
     let mut failed: Vec<usize> = Vec::new();
     for (n, p) in pages.iter().enumerate() {
-        let out = r.render(RenderRequest { page: *p, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false });
+        let out = r.render(RenderRequest { page: *p, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false, ..Default::default() });
         if let Some(e) = out.error {
             let _ = writeln!(std::io::stderr().lock(), "page {}: {e}", p + 1);
             failed.push(p + 1);
@@ -417,13 +417,21 @@ pub(crate) fn render(args: &[String]) -> Result<(), CliError> {
     let display = if inspect(bytes.clone(), render_password.as_deref()).is_ok_and(|info| info.xfa == Some(pdfcraft_render::Xfa::Dynamic)) {
         let mut session = pdfcraft_engine::Session::new();
         let id = session.open(path, None, bytes, password).map_err(|e| e.to_string())?;
-        session.get(id).ok_or("render: the document could not be opened")?.display.clone()
+        session.get(id).ok_or("render: the document could not be opened")?.display_bytes()
     } else {
         pdfcraft_engine::display_bytes_for(bytes, password)
     };
     let mut r =
         PageRenderer::new(display, RenderConfig { password: render_password.as_deref().map(Arc::from), reject_oversize: true, ..Default::default() });
-    let p = r.render(RenderRequest { page: page_index, kind: RequestKind::Pixels, tile: None, scale: dpi / 72.0, tag: 0, preview: false });
+    let p = r.render(RenderRequest {
+        page: page_index,
+        kind: RequestKind::Pixels,
+        tile: None,
+        scale: dpi / 72.0,
+        tag: 0,
+        preview: false,
+        ..Default::default()
+    });
     if let Some(e) = p.error {
         return Err(e.into());
     }

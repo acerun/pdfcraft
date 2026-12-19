@@ -1,11 +1,13 @@
 #[cfg(test)]
 use super::check_refresh_panic;
 use super::{
-    Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, editor_signatures,
-    guard, info_fields, inspect, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions,
-    sync_xfa_state, undrawn_notices, uses_scripts, write_incremental, xfa, xfa_sync_datasets,
+    Arc, DocId, Document, Edit, EditCtx, EditError, EditImpact, InspectOptions, Label, MAX_UNDO, ObjectKind, OnceLock, ParsedPdfHandle,
+    RenderRuntime, SaveOptions, Scope, Session, Shape, Snapshot, TouchedPages, XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks,
+    check_permission, comment_list, display_bytes, editor_signatures, fill_missing_info_fields, guard, info_fields, inspect_with_cos, js, keys_after,
+    note_warnings, run_edit, scan_colours, scope_of, shown_under_redactions, sync_xfa_state, undrawn_notices, uses_scripts, write_incremental, xfa,
+    xfa_sync_datasets,
 };
+use crate::document::undrawn_notices_on_pages;
 use crate::edit::{comments_without_permission, keep_comments};
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -97,11 +99,140 @@ fn deletes_pages(edit: &Edit) -> bool {
     }
 }
 
+/// Whether `edit` can remove an annotation from any page, and therefore needs stale measurement
+/// group entries pruned afterwards.
+fn may_remove_annotations(edit: &Edit) -> bool {
+    match edit {
+        Edit::DeleteAnnotation { .. }
+        | Edit::DeletePages { .. }
+        | Edit::ApplyRedactions { .. }
+        | Edit::ClearRedactions
+        | Edit::Sanitize
+        | Edit::RemoveHidden { .. }
+        | Edit::Flatten { comments: true, .. }
+        | Edit::FlattenFillSign
+        | Edit::ImportData { .. }
+        | Edit::XfaEvent { .. }
+        | Edit::SetTemplateHidden { hidden: true, .. } => true,
+        Edit::Batch { edits, .. } => edits.iter().any(may_remove_annotations),
+        _ => false,
+    }
+}
+
+fn is_freetext(annots: &[pdfcraft_render::Annotation], page: usize, index: usize) -> bool {
+    annots.iter().find(|a| a.page == page && a.index == index).is_some_and(|a| a.subtype == "FreeText")
+}
+
+fn is_freetext_or_stamp(annots: &[pdfcraft_render::Annotation], page: usize, index: usize) -> bool {
+    annots.iter().find(|a| a.page == page && a.index == index).is_some_and(|a| matches!(a.subtype.as_str(), "FreeText" | "Stamp"))
+}
+
+fn comment_edit_impact(edit: &Edit, annots_before: &[pdfcraft_render::Annotation]) -> Option<EditImpact> {
+    match edit {
+        Edit::ReplyToAnnotation { page, .. }
+        | Edit::SetAnnotationStatus { page, .. }
+        | Edit::MarkAnnotation { page, .. }
+        | Edit::LockAnnotation { page, .. }
+        | Edit::SetAnnotationPopup { page, .. } => Some(EditImpact::comment_non_visual(vec![*page])),
+        Edit::SetAnnotationContents { page, index, .. } => Some(if is_freetext(annots_before, *page, *index) {
+            EditImpact::comment_visual(vec![*page], true)
+        } else {
+            EditImpact::comment_non_visual(vec![*page])
+        }),
+        Edit::SetAnnotationInfo { page, icon, .. } => {
+            Some(if icon.is_some() { EditImpact::comment_visual(vec![*page], false) } else { EditImpact::comment_non_visual(vec![*page]) })
+        }
+        Edit::AddAnnotation(a) if !matches!(a.shape, Shape::Attachment { .. }) => {
+            let text_layer = matches!(
+                a.shape,
+                Shape::TextBox { .. } | Shape::Typewriter { .. } | Shape::Callout { .. } | Shape::Stamp { .. } | Shape::CustomStamp { .. }
+            );
+            Some(EditImpact::comment_visual(vec![a.page], text_layer))
+        }
+        Edit::DeleteAnnotation { page, index } => {
+            let mut impact = EditImpact::comment_visual(vec![*page], is_freetext_or_stamp(annots_before, *page, *index));
+            impact.deleted_annotation = Some((*page, *index));
+            Some(impact)
+        }
+        Edit::MoveAnnotation { page, index, .. }
+        | Edit::ResizeAnnotation { page, index, .. }
+        | Edit::ReshapeAnnotation { page, index, .. }
+        | Edit::StyleAnnotation { page, index, .. }
+        | Edit::FillAnnotation { page, index, .. }
+        | Edit::PartOpacity { page, index, .. } => Some(EditImpact::comment_visual(vec![*page], is_freetext_or_stamp(annots_before, *page, *index))),
+        Edit::FontSizeAnnotation { page, .. }
+        | Edit::BorderColorAnnotation { page, .. }
+        | Edit::BorderShapeAnnotation { page, .. }
+        | Edit::AddCustomStamp { page, .. }
+        | Edit::AddModel3d { page, .. }
+        | Edit::PasteComments { page, .. } => Some(EditImpact::comment_visual(vec![*page], true)),
+        Edit::AddMeasurement(m) => Some(EditImpact::comment_visual(vec![m.page], true)),
+        Edit::EraseInk { page, .. } | Edit::ReplaceText { page, .. } | Edit::SetMarkupRange { page, .. } => {
+            Some(EditImpact::comment_visual(vec![*page], false))
+        }
+        _ => None,
+    }
+}
+
+fn content_edit_impact(edit: &Edit) -> Option<EditImpact> {
+    match edit {
+        Edit::MoveObjects { page, .. }
+        | Edit::DeleteObjects { page, .. }
+        | Edit::EditTextLine { page, .. }
+        | Edit::EditTextBlock { page, .. }
+        | Edit::PrepareText { page }
+        | Edit::EditPageImage { page, .. }
+        | Edit::AddText { page, .. }
+        | Edit::AddImage { page, .. }
+        | Edit::UpdateContent { page, .. }
+        | Edit::DeleteContent { page, .. }
+        | Edit::ReplaceImage { page, .. }
+        | Edit::PasteContent { page, .. }
+        | Edit::PasteObjects { page, .. }
+        | Edit::AddOcrText { page, .. } => Some(EditImpact::content_pages(vec![*page])),
+        Edit::AddHeaderFooter { pages, .. }
+        | Edit::AddWatermark { pages, .. }
+        | Edit::AddBackground { pages, .. }
+        | Edit::FixHairlines { pages, .. } => Some(if pages.is_empty() { EditImpact::all() } else { EditImpact::content_pages(pages.clone()) }),
+        Edit::ConvertColours { pages, settings } => {
+            let mut impact = if pages.is_empty() { EditImpact::all() } else { EditImpact::content_pages(pages.clone()) };
+            if settings.annotations {
+                impact.comment_visual_changed = true;
+            }
+            Some(impact)
+        }
+        Edit::UpdateHeaderFooter { .. }
+        | Edit::EnhanceScan { .. }
+        | Edit::RemoveMarks { .. }
+        | Edit::RemoveBates
+        | Edit::ConvertSpotsToProcess { .. } => Some(EditImpact::all()),
+        _ => None,
+    }
+}
+
+/// Classify what `edit` changes so engine refreshes and UI caches can invalidate per page.
+pub(crate) fn impact_of_edit(edit: &Edit, annots_before: &[pdfcraft_render::Annotation]) -> EditImpact {
+    match edit {
+        Edit::SetInfo { .. } => EditImpact::none(),
+        Edit::Batch { edits, .. } => {
+            let mut iter = edits.iter().map(|sub| impact_of_edit(sub, annots_before));
+            let Some(mut merged) = iter.next() else {
+                return EditImpact::none();
+            };
+            for next in iter {
+                merged.merge(&next);
+            }
+            merged
+        }
+        other => comment_edit_impact(other, annots_before).or_else(|| content_edit_impact(other)).unwrap_or_else(EditImpact::all),
+    }
+}
+
 /// Keep edits to the working copy until both the operation and its script callbacks succeed.
 pub(crate) fn run_checked_edit(next: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> Result<(), EditError> {
     let result = guard(|| run_edit(next, edit, cx))
         .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))));
-    let result = result.and_then(|()| drop_stale_measurement_entries(next, cx));
+    let result = if may_remove_annotations(edit) { result.and_then(|()| drop_stale_measurement_entries(next, cx)) } else { result };
     let refusal = cx.js.as_mut().and_then(|runner| runner.refused.take());
     if refusal.is_some() || result.is_err() {
         discard_edit_callbacks(cx);
@@ -202,6 +333,7 @@ pub(crate) struct BegunEdit {
     pub(crate) next: pdfcraft_cos::Document,
     pub(crate) cx: EditCtx,
     scope: Scope,
+    impact: EditImpact,
     is_xfa: bool,
     signed: bool,
     /// The document's generation it was made from: a changed document doesn't take it.
@@ -236,6 +368,7 @@ impl Session {
     /// The first part of [`Session::apply`]: check that `edit` may be made, and make the copy of
     /// the document it runs on, with its context. `None`: there is nothing to do.
     pub(crate) fn begin_edit(&mut self, id: DocId, edit: Edit) -> Result<Option<BegunEdit>, EditError> {
+        self.ensure_scan_complete(id);
         let now = self.now();
         let today = self.today();
         let js_off = self.js_off;
@@ -284,6 +417,7 @@ impl Session {
         if matches!(&edit, Edit::FlattenFillSign) && !pdfcraft_annot::has_visible_fill_sign(&editor.cos) {
             return Ok(None);
         }
+        let impact = impact_of_edit(&edit, &doc.info.annotations);
         // Laying a form out again replaces its pages' annotations with the ones it generates, so
         // an import of data can take a comment with it, in the edit itself or in the layout that
         // follows it. Without the permission to comment (or change the document), the comments
@@ -301,7 +435,7 @@ impl Session {
         cx.renamed_fields.clear();
         cx.redaction_overlays.clear();
         cx.redaction_marks.clear();
-        Ok(Some(BegunEdit { edit, next, cx, scope, is_xfa, signed, generation: doc.generation, comments_before }))
+        Ok(Some(BegunEdit { edit, next, cx, scope, impact, is_xfa, signed, generation: doc.generation, comments_before }))
     }
 
     /// The last part of [`Session::apply`]: keep the edit [`Session::begin_edit`] prepared once
@@ -313,8 +447,8 @@ impl Session {
         begun: BegunEdit,
         checked: Result<(), EditError>,
     ) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
-        let BegunEdit { edit, mut next, mut cx, mut scope, is_xfa, signed, generation, comments_before } = begun;
-        let doc = self.doc_mut(id)?;
+        let BegunEdit { edit, mut next, mut cx, mut scope, mut impact, is_xfa, signed, generation, comments_before } = begun;
+        let (doc, runtime) = self.doc_and_runtime_mut(id)?;
         if doc.generation != generation {
             discard_edit_callbacks(&cx);
             return Err(EditError::Invalid("the document changed while the form's script ran; what it did was not kept".into()));
@@ -439,6 +573,7 @@ impl Session {
         // view and undo/redo rebuild them instead of refreshing only field values.
         if cx.xfa_relaid {
             scope = Scope::Full;
+            impact = EditImpact::all();
         }
         // XFA forms keep their values in the datasets packet too, for Adobe's viewers.
         let mut xfa_notes = Vec::new();
@@ -459,6 +594,7 @@ impl Session {
                     // Layout replaces pages and widgets, even if the page count is unchanged.
                     // Undo/redo must rebuild these too instead of refreshing only field values.
                     scope = Scope::Full;
+                    impact = EditImpact::all();
                     rerun_layout_ready(&mut next, &mut cx);
                 }
             }
@@ -492,7 +628,7 @@ impl Session {
             page_count_after(&edit, expected, read).inspect_err(|_| discard_edit_callbacks(&cx))?;
             checked_bytes = Some(written);
         }
-        let mut notices = edit_notices(&edit, &editor.cos, &next);
+        let mut notices = edit_notices(&edit, &editor.cos, &next, &impact);
         // Places applied redactions left that still hold the removed text, and what became of
         // the PDF/A or PDF/UA identification in the XMP they removed: said, not silent.
         notices.extend(cx.redaction_elsewhere.filter(|e| e.total() > 0 || e.unsearched).map(EditNotice::RedactionElsewhere));
@@ -502,31 +638,38 @@ impl Session {
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope, editor.redaction_lineage.clone()));
+        editor.undo.push(Snapshot {
+            label,
+            cos: previous,
+            keys: previous_keys,
+            scope,
+            impact: impact.clone(),
+            redaction_lineage: editor.redaction_lineage.clone(),
+        });
         if editor.undo.len() > MAX_UNDO {
             editor.undo.remove(0);
         }
         editor.redo.clear();
         Self::adopt_keys(doc);
         let refreshed = guard(|| match checked_bytes {
-            Some(bytes) if scope == Scope::Full => Self::refresh_written(doc, bytes),
-            _ if scope == Scope::Content => Self::refresh_content(doc, Some(&edit)),
-            _ => Self::refresh_scoped(doc, scope),
+            Some(bytes) if scope == Scope::Full => Self::refresh_written(runtime, doc, bytes),
+            _ if scope == Scope::Content => Self::refresh_content(runtime, doc, Some(&edit)),
+            _ => Self::refresh_scoped(runtime, doc, scope, &impact),
         })
         .unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             discard_edit_callbacks(&cx);
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _, lineage)) = ed.undo.pop()
+                && let Some(prev) = ed.undo.pop()
             {
-                ed.cos = prev;
-                ed.keys = keys;
-                ed.redaction_lineage = lineage;
+                ed.cos = prev.cos;
+                ed.keys = prev.keys;
+                ed.redaction_lineage = prev.redaction_lineage;
             }
             Self::adopt_keys(doc);
-            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
-                Self::show_released(doc);
+            if !matches!(guard(|| Self::refresh(runtime, doc)), Ok(Ok(()))) {
+                Self::show_released(runtime, doc);
             }
             return Err(e);
         }
@@ -536,6 +679,7 @@ impl Session {
         }
         doc.generation += 1;
         doc.content_generation += 1;
+        doc.record_impact(impact);
         if crate::history::applies_redactions(&edit)
             && let Some(editor) = doc.editor.as_mut()
         {
@@ -564,81 +708,113 @@ impl Session {
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
-        let doc = self.doc_mut(id)?;
+        self.ensure_scan_complete(id);
+        let (doc, runtime) = self.doc_and_runtime_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope, lineage) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
-        let current = std::mem::replace(&mut editor.cos, prev);
-        let current_keys = std::mem::replace(&mut editor.keys, keys);
-        let current_lineage = std::mem::replace(&mut editor.redaction_lineage, lineage);
-        editor.redo.push((label.clone(), current, current_keys, scope, current_lineage));
+        let snap = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let label = snap.label.clone();
+        let scope = snap.scope;
+        let mut restored_impact = snap.impact.clone();
+        restored_impact.deleted_annotation = None;
+        let current = std::mem::replace(&mut editor.cos, snap.cos);
+        let current_keys = std::mem::replace(&mut editor.keys, snap.keys);
+        let current_lineage = std::mem::replace(&mut editor.redaction_lineage, snap.redaction_lineage);
+        editor.redo.push(Snapshot {
+            label: snap.label,
+            cos: current,
+            keys: current_keys,
+            scope,
+            impact: snap.impact,
+            redaction_lineage: current_lineage,
+        });
         Self::adopt_keys(doc);
-        let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
-        if let Err(e) = refreshed {
-            if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope, current_lineage)) = ed.redo.pop()
-            {
-                let prev = std::mem::replace(&mut ed.cos, current);
-                let keys = std::mem::replace(&mut ed.keys, current_keys);
-                let lineage = std::mem::replace(&mut ed.redaction_lineage, current_lineage);
-                ed.undo.push((label, prev, keys, scope, lineage));
+        let refreshed = guard(|| Self::refresh_restored(runtime, doc, scope, &restored_impact)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        let renumbered = match refreshed {
+            Ok(renumbered) => renumbered,
+            Err(e) => {
+                if let Some(ed) = doc.editor.as_mut()
+                    && let Some(redo) = ed.redo.pop()
+                {
+                    let prev = std::mem::replace(&mut ed.cos, redo.cos);
+                    let keys = std::mem::replace(&mut ed.keys, redo.keys);
+                    let lineage = std::mem::replace(&mut ed.redaction_lineage, redo.redaction_lineage);
+                    ed.undo.push(Snapshot { label: redo.label, cos: prev, keys, scope: redo.scope, impact: redo.impact, redaction_lineage: lineage });
+                }
+                Self::adopt_keys(doc);
+                if !matches!(guard(|| Self::refresh(runtime, doc)), Ok(Ok(()))) {
+                    Self::show_released(runtime, doc);
+                }
+                return Err(e);
             }
-            Self::adopt_keys(doc);
-            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
-                Self::show_released(doc);
-            }
-            return Err(e);
-        }
+        };
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _, _)) = editor.redo.last()
+            && let Some(previous) = editor.redo.last()
         {
-            sync_script_history(doc, previous, &editor.cos);
+            sync_script_history(doc, &previous.cos, &editor.cos);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
         doc.generation += 1;
         doc.content_generation += 1;
+        doc.record_impact(if renumbered { EditImpact::all() } else { restored_impact });
         Ok(label)
     }
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
-        let doc = self.doc_mut(id)?;
+        self.ensure_scan_complete(id);
+        let (doc, runtime) = self.doc_and_runtime_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
-        let (label, next, keys, scope, lineage) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
-        let current = std::mem::replace(&mut editor.cos, next);
-        let current_keys = std::mem::replace(&mut editor.keys, keys);
-        let current_lineage = std::mem::replace(&mut editor.redaction_lineage, lineage);
-        editor.undo.push((label.clone(), current, current_keys, scope, current_lineage));
+        let snap = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let label = snap.label.clone();
+        let scope = snap.scope;
+        let mut restored_impact = snap.impact.clone();
+        restored_impact.deleted_annotation = None;
+        let current = std::mem::replace(&mut editor.cos, snap.cos);
+        let current_keys = std::mem::replace(&mut editor.keys, snap.keys);
+        let current_lineage = std::mem::replace(&mut editor.redaction_lineage, snap.redaction_lineage);
+        editor.undo.push(Snapshot {
+            label: snap.label,
+            cos: current,
+            keys: current_keys,
+            scope,
+            impact: snap.impact,
+            redaction_lineage: current_lineage,
+        });
         Self::adopt_keys(doc);
-        let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
-        if let Err(e) = refreshed {
-            if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope, current_lineage)) = ed.undo.pop()
-            {
-                let next = std::mem::replace(&mut ed.cos, current);
-                let keys = std::mem::replace(&mut ed.keys, current_keys);
-                let lineage = std::mem::replace(&mut ed.redaction_lineage, current_lineage);
-                ed.redo.push((label, next, keys, scope, lineage));
+        let refreshed = guard(|| Self::refresh_restored(runtime, doc, scope, &restored_impact)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        let renumbered = match refreshed {
+            Ok(renumbered) => renumbered,
+            Err(e) => {
+                if let Some(ed) = doc.editor.as_mut()
+                    && let Some(undo) = ed.undo.pop()
+                {
+                    let next = std::mem::replace(&mut ed.cos, undo.cos);
+                    let keys = std::mem::replace(&mut ed.keys, undo.keys);
+                    let lineage = std::mem::replace(&mut ed.redaction_lineage, undo.redaction_lineage);
+                    ed.redo.push(Snapshot { label: undo.label, cos: next, keys, scope: undo.scope, impact: undo.impact, redaction_lineage: lineage });
+                }
+                Self::adopt_keys(doc);
+                if !matches!(guard(|| Self::refresh(runtime, doc)), Ok(Ok(()))) {
+                    Self::show_released(runtime, doc);
+                }
+                return Err(e);
             }
-            Self::adopt_keys(doc);
-            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
-                Self::show_released(doc);
-            }
-            return Err(e);
-        }
+        };
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _, _)) = editor.undo.last()
+            && let Some(previous) = editor.undo.last()
         {
-            sync_script_history(doc, previous, &editor.cos);
+            sync_script_history(doc, &previous.cos, &editor.cos);
         }
         // The change whose exit ran is undone (or redone without its scripts): skip no exit.
         doc.xfa_exited.clear();
         doc.generation += 1;
         doc.content_generation += 1;
+        doc.record_impact(if renumbered { EditImpact::all() } else { restored_impact });
         Ok(label)
     }
 
@@ -660,107 +836,164 @@ impl Session {
     /// [`Self::refresh_scoped`] for a graph undo or redo just brought back. The history survives a
     /// full save, which renumbers the objects, so the graph may name the layers by other numbers
     /// than the open document's: the user's layer choices then follow their layers by name, as
-    /// after the save itself, and the layer list is read again whatever `scope` was.
-    fn refresh_restored(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+    /// after the save itself, and the layer list is read again whatever `scope` was. Returns
+    /// whether a full renumbered refresh ran.
+    fn refresh_restored(runtime: &RenderRuntime, doc: &mut Document, scope: Scope, impact: &EditImpact) -> Result<bool, EditError> {
         let renumbered =
             !doc.info.layers.is_empty() && doc.editor.as_ref().is_some_and(|e| layer_ids(&e.cos).iter().ne(doc.info.layers.iter().map(|l| &l.id)));
-        if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh_scoped(doc, scope) }
+        if renumbered {
+            Self::refresh_renumbered(runtime, doc)?;
+            Ok(true)
+        } else {
+            Self::refresh_scoped(runtime, doc, scope, impact)?;
+            Ok(false)
+        }
     }
 
-    /// Rebuild the working bytes and the view data that `scope` may have changed. Metadata edits
-    /// keep the renderer; other scopes also replace it.
-    /// Comment and form edits skip the full re-inspection (seconds on very large files): the
-    /// comment list and field values are re-read from the object graph instead.
-    pub(crate) fn refresh_scoped(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+    /// Rebuild only the view data that `scope` and `impact` may have changed.
+    /// Comment edits run an O(1)-per-page fast path with zero full-file serialization and never
+    /// evict `base_parsed`.
+    pub(crate) fn refresh_scoped(runtime: &RenderRuntime, doc: &mut Document, scope: Scope, impact: &EditImpact) -> Result<(), EditError> {
         if scope == Scope::Full || doc.info.encrypted != doc.editor.as_ref().is_some_and(|e| e.cos.output_handler().is_some()) {
-            return Self::refresh(doc);
+            return Self::refresh(runtime, doc);
         }
-        if scope == Scope::Content {
-            return Self::refresh_content(doc, None);
+        match scope {
+            Scope::Content => Self::refresh_content(runtime, doc, None),
+            Scope::Links => Self::refresh_links(runtime, doc),
+            Scope::Metadata => Self::refresh_metadata(runtime, doc),
+            Scope::Comments => Self::refresh_comments(runtime, doc, impact),
+            Scope::Form => Self::refresh_form(runtime, doc),
+            Scope::Full => Self::refresh(runtime, doc),
         }
-        if scope == Scope::Links {
-            return Self::refresh_links(doc);
-        }
-        // Metadata edits keep the renderer, which holds the working file anyway.
-        if scope != Scope::Metadata {
-            Self::release_working(doc);
-        }
+    }
+
+    fn refresh_metadata(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        // Comment edits, and form edits (a script may change annotation properties), may change
-        // annotation dictionaries, invalidating cached appearances.
-        if matches!(scope, Scope::Comments | Scope::Form) {
-            editor.appearances.clear();
-        }
         let bytes = if editor.cos.is_modified() {
             Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
         } else {
             editor.cos.bytes().clone()
         };
-        if scope == Scope::Metadata {
-            for (field, value) in info_fields(&mut doc.info, &editor.cos) {
-                *field = value;
-            }
-            doc.info.custom = pdfcraft_organize::custom_info(&editor.cos);
-            doc.info.file_size = bytes.len();
-            #[cfg(test)]
-            check_refresh_panic();
-            if !doc.signatures.is_empty() {
-                let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
-                // The display copy is kept for a metadata edit, and so are its marks, unless the
-                // edit changed a verdict (a certification can forbid it): the page then draws the
-                // new one.
-                if !carry_verdict_marks(&doc.signatures, &mut signatures) {
-                    doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
-                    doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
-                }
+        for (field, value) in info_fields(&mut doc.info, &editor.cos) {
+            *field = value;
+        }
+        doc.info.custom = pdfcraft_organize::custom_info(&editor.cos);
+        doc.info.file_size = bytes.len();
+        #[cfg(test)]
+        check_refresh_panic();
+        if !doc.signatures.is_empty() {
+            let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+            // The display copy is kept for a metadata edit, and so are its marks, unless the
+            // edit changed a verdict (a certification can forbid it): the page then draws the
+            // new one.
+            if !carry_verdict_marks(&doc.signatures, &mut signatures) {
+                let display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+                let next_parsed = ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from));
                 doc.signatures = Arc::new(signatures);
+                doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
+                return Ok(());
             }
-            doc.bytes = bytes;
+            doc.signatures = Arc::new(signatures);
+        }
+        doc.base_bytes = bytes.clone();
+        doc.materialized_bytes = OnceLock::from(bytes);
+        doc.approx_file_size = doc.base_bytes.len();
+        Ok(())
+    }
+
+    /// Fast per-page comment refresh: zero full-PDF copy, zero full page-tree walk, zero form scan,
+    /// and never evicts `doc.base_parsed`.
+    fn refresh_comments(runtime: &RenderRuntime, doc: &mut Document, impact: &EditImpact) -> Result<(), EditError> {
+        #[cfg(test)]
+        check_refresh_panic();
+        if doc.editor.is_none() {
             return Ok(());
         }
+        let touched_pages = match &impact.touched {
+            TouchedPages::Pages(pages) if !pages.is_empty() => Some(pages.as_slice()),
+            _ => None,
+        };
+        if let Some(pages) = touched_pages {
+            doc.invalidate_comment_pages(runtime, pages);
+            let mut updates = Vec::with_capacity(pages.len());
+            for &page in pages {
+                if let Some(page_ref) = doc.page_ref_cached(page)
+                    && let Some(editor) = doc.editor.as_ref()
+                {
+                    let annots = crate::comments::summaries_to_annotations(pdfcraft_annot::summaries_for_page(&editor.cos, page, page_ref));
+                    updates.push((page, annots));
+                }
+            }
+            crate::comments::splice_page_summaries(&mut doc.info.annotations, updates);
+            // Link indexes are positions in /Annots; reset only when cached and visuals/entries changed.
+            if doc.links.get().is_some() && impact.comment_visual_changed {
+                doc.links = OnceLock::new();
+            }
+        } else {
+            doc.invalidate_comment_pages(runtime, &[]);
+            if let Some(editor) = doc.editor.as_ref() {
+                doc.info.annotations = comment_list(&editor.cos);
+            }
+            if doc.links.get().is_some() {
+                doc.links = OnceLock::new();
+            }
+        }
+        if !doc.signatures.is_empty() {
+            Self::revalidate_after_comment_edit(runtime, doc)?;
+        }
+        Ok(())
+    }
+
+    /// Signed documents revalidate signatures after comment edits (certifications may forbid them).
+    fn revalidate_after_comment_edit(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
+        let bytes = doc.working_bytes();
+        let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
+        let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
+        let display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        let next_parsed = ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from));
+        doc.signatures = Arc::new(signatures);
+        doc.info.file_size = bytes.len();
+        doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
+        Ok(())
+    }
+
+    fn refresh_form(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
+        Self::release_working(runtime, doc);
+        let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
+        // Form scripts may change annotation properties, invalidating cached appearances.
+        editor.appearances.clear();
+        let bytes = if editor.cos.is_modified() {
+            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+        } else {
+            editor.cos.bytes().clone()
+        };
         let mut form = pdfcraft_forms::fields(&editor.cos);
         xfa::mark_script_buttons(&editor.cos, &mut form);
         let form = Arc::new(form);
-        match scope {
-            Scope::Metadata => return Ok(()),
-            Scope::Comments => {
-                doc.info.annotations = comment_list(&editor.cos);
-                // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
-                doc.links = OnceLock::new();
-            }
-            Scope::Form => {
-                // PERF: keystroke path, index once. A linear find per field is O(F^2);
-                // forms reach 10k fields.
-                let mut by_name = std::collections::HashMap::with_capacity(form.len());
-                for x in form.iter() {
-                    // First match wins (do not simplify to collect: it keeps the last).
-                    by_name.entry(x.name.as_str()).or_insert(x);
-                }
-                for f in &mut doc.info.fields {
-                    if let Some(ff) = by_name.get(f.name.as_str()) {
-                        f.value = match ff.kind {
-                            pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio => {
-                                Some(ff.value.first().cloned().unwrap_or_else(|| "Off".into()))
-                            }
-                            _ if ff.value.is_empty() => None,
-                            _ => Some(ff.value.join(", ")),
-                        };
+        // PERF: keystroke path, index once. A linear find per field is O(F^2); forms reach 10k fields.
+        let mut by_name = std::collections::HashMap::with_capacity(form.len());
+        for x in form.iter() {
+            // First match wins (do not simplify to collect: it keeps the last).
+            by_name.entry(x.name.as_str()).or_insert(x);
+        }
+        for f in &mut doc.info.fields {
+            if let Some(ff) = by_name.get(f.name.as_str()) {
+                f.value = match ff.kind {
+                    pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio => {
+                        Some(ff.value.first().cloned().unwrap_or_else(|| "Off".into()))
                     }
-                }
+                    _ if ff.value.is_empty() => None,
+                    _ => Some(ff.value.join(", ")),
+                };
             }
-            Scope::Links => return Self::refresh_links(doc),
-            // Handled above; kept as a full refresh so the match stays total.
-            Scope::Full => return Self::refresh(doc),
-            // Handled above (content-only refresh); the arm keeps the match total.
-            Scope::Content => return Self::refresh_content(doc, None),
         }
         doc.info.file_size = bytes.len();
         doc.form = form;
         let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        let display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
-        doc.bytes = bytes;
+        let next_parsed = ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from));
+        doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
         Ok(())
     }
 
@@ -801,14 +1034,14 @@ impl Session {
         (touches_added, touches_marks)
     }
 
-    /// Rebuild working bytes, display bytes and renderer after a content-only edit: page
+    /// Rebuild working bytes, display bytes and parsed handle after a content-only edit: page
     /// content streams, resources and added content/marks. The page tree, annotations, form
     /// fields, links, outline and fonts are unchanged, so the full re-inspection (seconds on
     /// very large files) is skipped. `edit` selects which derived lists are re-read (`None`,
     /// from undo/redo, re-reads both: always correct, rarely paid). The cached display
     /// appearances are kept: content edits leave every annotation dictionary alone.
-    fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
-        Self::release_working(doc);
+    fn refresh_content(runtime: &RenderRuntime, doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
+        Self::release_working(runtime, doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         let bytes = if editor.cos.is_modified() {
@@ -824,28 +1057,27 @@ impl Session {
         }
         doc.info.file_size = bytes.len();
         let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        let display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
-        doc.bytes = bytes;
+        let next_parsed = ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from));
+        doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
         doc.fonts_stale = true;
         Ok(())
     }
 
     /// Let go of the working file before the next one is written (gap 13). The working file is
     /// the original plus one appended revision, so on a 1 GiB file keeping the old one (in the
-    /// working bytes, the display bytes and the renderer) while writing the new one held three
-    /// copies at once; this keeps two. Until the refresh finishes, the working and display bytes
-    /// are the original's (already held by the editor, so free) and the renderer draws nothing.
-    /// A failed edit rolls back and refreshes again, which replaces all three; where a refresh
-    /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
-    /// from the editor, never from these.
-    pub(crate) fn release_working(doc: &mut Document) {
+    /// working bytes, the display bytes and the parsed handle / render runtime) while writing the
+    /// new one held three copies at once; this keeps two. Until the refresh finishes, the working
+    /// and display bytes are the original's (already held by the editor, so free) and the parsed
+    /// handle points at an empty buffer. A failed edit rolls back and refreshes again, which
+    /// replaces all three; where a refresh still fails, [`Self::show_released`] restores the
+    /// original rather than leaving an empty buffer. Save writes from the editor, never from these.
+    pub(crate) fn release_working(runtime: &RenderRuntime, doc: &mut Document) {
         let Some(original) = doc.editor.as_ref().map(|e| e.cos.bytes().clone()) else { return };
-        // Dropping the pool stops its workers; each lets go of the file when it exits.
-        doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
-        doc.display = original.clone();
-        doc.bytes = original;
+        // Evict cached parses/layers for the old working file and drop its buffer before writing.
+        let empty = ParsedPdfHandle::deferred(Arc::new(Vec::new()), None);
+        doc.reset_all_caches_for_new_base(runtime, original.clone(), original, empty);
         // The page shows the original's own artwork again, so nothing counts as drawn, even if
         // the refresh that follows fails.
         if doc.signatures.iter().any(|s| s.verdict_shown) {
@@ -857,36 +1089,40 @@ impl Session {
         check_refresh_panic();
     }
 
-    /// After a refresh failed: draw the display bytes it left (the original, once released),
-    /// so the page still shows a document.
-    pub(super) fn show_released(doc: &mut Document) {
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+    /// After a refresh failed: point `doc.base_parsed` at the display bytes it left (the original,
+    /// once released), so the page still shows a document.
+    pub(crate) fn show_released(runtime: &RenderRuntime, doc: &mut Document) {
+        let bytes = doc.base_bytes.clone();
+        let display = doc.base_display.clone();
+        let restored = ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from));
+        doc.reset_all_caches_for_new_base(runtime, bytes, display, restored);
     }
 
-    /// Rebuild working bytes, inspection and renderer from the current edit state.
-    pub(crate) fn refresh(doc: &mut Document) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, true, true, false, None)
+    /// Rebuild working bytes, inspection and parsed handle from the current edit state.
+    pub(crate) fn refresh(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
+        Self::refresh_with_indexes(runtime, doc, true, true, false, None)
     }
 
     /// [`Self::refresh`] for bytes already written from the editor's current state (what a page
     /// edit's check wrote and read), which are not written again.
-    fn refresh_written(doc: &mut Document, written: Arc<Vec<u8>>) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, true, true, false, Some(written))
+    fn refresh_written(runtime: &RenderRuntime, doc: &mut Document, written: Arc<Vec<u8>>) -> Result<(), EditError> {
+        Self::refresh_with_indexes(runtime, doc, true, true, false, Some(written))
     }
 
     /// [`Self::refresh`] after a full rewrite renumbered the objects: the user's layer choices
     /// follow their layers to the new numbers instead of being looked up by the old ones.
-    pub(super) fn refresh_renumbered(doc: &mut Document) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, true, true, true, None)
+    pub(super) fn refresh_renumbered(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
+        Self::refresh_with_indexes(runtime, doc, true, true, true, None)
     }
 
     /// Reinspect a link edit while preserving the page-content marker scan cache.
-    fn refresh_links(doc: &mut Document) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, false, true, false, None)
+    fn refresh_links(runtime: &RenderRuntime, doc: &mut Document) -> Result<(), EditError> {
+        Self::refresh_with_indexes(runtime, doc, false, true, false, None)
     }
 
     /// `written` are the editor's current bytes when the caller has them already.
     fn refresh_with_indexes(
+        runtime: &RenderRuntime,
         doc: &mut Document,
         invalidate_markers: bool,
         invalidate_links: bool,
@@ -896,11 +1132,12 @@ impl Session {
         #[cfg(test)]
         crate::record_full_refresh();
         // A full refresh may follow structural or annotation changes: cached appearances
-        // may be stale, so they are rebuilt below.
+        // and page-tree refs may be stale, so they are rebuilt below.
         if let Some(editor) = doc.editor.as_mut() {
             editor.appearances.clear();
+            editor.page_refs.clear();
         }
-        Self::release_working(doc);
+        Self::release_working(runtime, doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         let bytes = if let Some(written) = written {
@@ -910,9 +1147,10 @@ impl Session {
         } else {
             editor.cos.bytes().clone()
         };
-        let info = inspect(bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
+        let cos_ref = (!editor.cos.is_modified()).then_some(&editor.cos);
+        let (mut info, raw_parsed) = inspect_with_cos(bytes.clone(), cos_ref, doc.password.as_deref(), &InspectOptions::full(), None)
+            .map_err(|e| EditError::Reopen(e.to_string()))?;
         // Keep the user's layer choices where the layers still exist.
-        let mut info = info;
         if renumbered {
             carry_renumbered_layer_choices(&doc.info.layers, &mut info.layers);
             // The renderer's overrides name the layers by their numbers too.
@@ -929,14 +1167,15 @@ impl Session {
         note_warnings(&mut info.warnings, &doc.xfa_warnings);
         // As in `build_document`: the inspection reads only `/Info`, so fields stated only in XMP
         // are filled in again after every full refresh.
-        for (field, value) in info_fields(&mut info, &editor.cos) {
-            if field.is_none() {
-                *field = value;
-            }
-        }
+        fill_missing_info_fields(&mut info, &editor.cos);
         doc.info = info;
         doc.config.print_layers = print_preview_layers(Some(&editor.cos), &doc.info.layers);
         doc.fonts_stale = false;
+        doc.fonts_loaded = true;
+        doc.transitions_loaded = true;
+        doc.scan_complete = true;
+        doc.sig_timestamps_scanned = true;
+        doc.open_scripts_pending = false;
         let mut form = pdfcraft_forms::fields(&editor.cos);
         xfa::mark_script_buttons(&editor.cos, &mut form);
         doc.form = Arc::new(form);
@@ -947,10 +1186,14 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let mut signatures = editor_signatures(editor, &bytes, &doc.trust, &doc.sig_cache);
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        let display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
-        doc.bytes = bytes;
+        let next_parsed = if Arc::ptr_eq(&display, &bytes) {
+            ParsedPdfHandle::from_parsed(raw_parsed)
+        } else {
+            ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from))
+        };
+        doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
         Ok(())
     }
 }
@@ -1029,16 +1272,29 @@ fn take_xfa_output(doc: &mut Document, out: js::JsOutput, ran_away: bool) {
 }
 
 /// What `edit`, taking `prev` to `next`, wants said: never silent (app-agents.md rule 13).
-fn edit_notices(edit: &Edit, prev: &pdfcraft_cos::Document, next: &pdfcraft_cos::Document) -> Vec<EditNotice> {
+fn edit_notices(edit: &Edit, prev: &pdfcraft_cos::Document, next: &pdfcraft_cos::Document, impact: &EditImpact) -> Vec<EditNotice> {
     // What it drew with `?` (a value or comment text its font can't draw, stored as typed).
-    let mut notices: Vec<EditNotice> = if matches!(scope_of(edit), Scope::Form | Scope::Comments | Scope::Full) {
-        crate::doc_state::guard_logged("listing undrawn text", || undrawn_notices(prev, next))
+    let scope = scope_of(edit);
+    let mut notices: Vec<EditNotice> = match scope {
+        Scope::Comments => match &impact.touched {
+            TouchedPages::None => Vec::new(),
+            TouchedPages::Pages(pages) => crate::doc_state::guard_logged("listing undrawn text", || undrawn_notices_on_pages(prev, next, pages))
+                .unwrap_or_default()
+                .into_iter()
+                .map(EditNotice::Undrawn)
+                .collect(),
+            TouchedPages::All => crate::doc_state::guard_logged("listing undrawn text", || undrawn_notices(prev, next))
+                .unwrap_or_default()
+                .into_iter()
+                .map(EditNotice::Undrawn)
+                .collect(),
+        },
+        Scope::Form | Scope::Full => crate::doc_state::guard_logged("listing undrawn text", || undrawn_notices(prev, next))
             .unwrap_or_default()
             .into_iter()
             .map(EditNotice::Undrawn)
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        _ => Vec::new(),
     };
     // Pages whose own white backdrop Remove background couldn't turn back on.
     if matches!(edit, Edit::RemoveMarks { kind: MarkKind::Background }) {

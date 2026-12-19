@@ -43,16 +43,18 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
     let mut compare_action: Option<crate::compare_ui::PanelAction> = None;
     {
         let Some(doc) = app.session.get(id) else { return };
-        let view = &mut app.views[index];
+        let Some(view) = app.views.get_mut(index) else { return };
         let prefs = &app.comment_prefs;
         let sig_open = &mut app.sig_open;
         let a11y = &mut app.a11y;
         let tags_state = &mut app.tags_state;
         let compare = &app.compare;
-        let comment_allowed = doc.allows_annotation();
         match panel {
             RightPanel::Comments => {
-                if let Some(e) = crate::comments_panel::show(ui, doc, view, prefs, comment_allowed, &mut result.nav) {
+                let current_page = view.current();
+                if let Some(e) =
+                    crate::comments_panel::show(ui, doc, &mut view.session.comments, current_page, &mut view.comments_cache, prefs, &mut result.nav)
+                {
                     result.edit = Some(e);
                 }
             }
