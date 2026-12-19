@@ -107,6 +107,9 @@ impl PdfCraftApp {
     /// Hands the preferences to the settings store and writes them if they changed. A write that
     /// fails is logged: the preferences stay in the app and the next save tries again.
     pub(crate) fn save_settings(&mut self) {
+        if self.settings.is_none() {
+            return;
+        }
         let snapshot = self.settings_snapshot();
         if let Some(store) = self.settings.as_mut() {
             store.set(snapshot);

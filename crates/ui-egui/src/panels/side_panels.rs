@@ -201,6 +201,9 @@ pub(crate) const TOOLS_WIDTH: f32 = 272.0;
 /// after the splitter); the rail is 52 points wide, so it starts 10 points past the pane to end just inside that edge
 /// and leave the page's margin beyond it to the page.
 const TOOLBAR_INSET: f32 = 10.0;
+/// Maximum distance past the page area's start edge within which a floating toolbar is still
+/// considered anchored to that margin (rather than placed freely over the page by the user).
+const TOOLBAR_MARGIN_BAND: f32 = 64.0;
 
 /// The arrangement of a new install: Tools at the start edge, the side-panel rail at the window edge,
 /// and the toolbar floating at the start of the page area. The side panels form one collapsed group.
@@ -252,10 +255,11 @@ fn keep_toolbar_in_the_margin(app: &mut PdfCraftApp) {
     app.toolbar_tools_open = open;
     let Some(rect) = toolbar_rect(&app.dock) else { return };
     let x = rect.min.x;
+    let margin_band = rect.width().clamp(TOOLBAR_INSET + 48.0, TOOLBAR_MARGIN_BAND);
     let target = if open {
         (x < app.default_tools_width).then_some(x + app.default_tools_width)
     } else {
-        (x >= app.default_tools_width).then_some((x - app.default_tools_width).max(0.0))
+        (x >= app.default_tools_width && x < app.default_tools_width + margin_band).then_some((x - app.default_tools_width).max(0.0))
     };
     if let Some(x) = target.filter(|x| x.is_finite()) {
         move_toolbar(app, rect.translate(egui::vec2(x - rect.min.x, 0.0)));
@@ -293,7 +297,8 @@ fn keep_toolbar_beside_the_page_edge(app: &mut PdfCraftApp, columns: &[(PanelId,
         }
         return false;
     }
-    let beside = placed >= before - 1.0 && placed < before + rect.width();
+    let margin_band = rect.width().min(TOOLBAR_MARGIN_BAND);
+    let beside = placed >= before - 1.0 && placed < before + margin_band;
     let target = if beside { placed + moved } else { rect.left() };
     app.toolbar_margin = Some((edge, target));
     if (target - rect.left()).abs() < 0.5 {
@@ -385,6 +390,50 @@ fn restore_toolbar_steps(app: &mut PdfCraftApp, ui: &Ui) {
     let steps = grid.steps_within(width.unwrap_or_default());
     let no_rail = app.review_layout_default;
     drop(Arc::make_mut(&mut app.dock).apply(Action::set_column_steps(PanelId::Toolbar, steps), false, |p| permissions_for(p, no_rail)));
+}
+
+/// Keeps a stepped floating toolbar's stored `rect.size()` aligned with its fitted rail dimensions
+/// while preserving `rect.min` (so floating a toolbar out of a horizontal Top/Bottom dock does not
+/// leave behind a wide stale rect that blocks dragging toward the right edge or confuses margin
+/// tracking).
+fn fit_floating_toolbar_rect(app: &mut PdfCraftApp, ui: &Ui) {
+    let layout = app.dock.layout();
+    let Some(place) = layout.place(&PanelId::Toolbar) else { return };
+    let PanelPlace::Floating { window, .. } = place else { return };
+    let Some(floating) = layout.floating.get(window) else { return };
+    let Some(steps) = floating.column.steps else { return };
+    let rect = floating.rect;
+    let sizes = DockSizes::of_scope(ui);
+    let grid = DockGrid::rail(crate::hotbar::rail_cells(app)).resolved(&sizes);
+    if !grid.valid() {
+        return;
+    }
+    let width = grid.width(steps);
+    let content_height = crate::hotbar::measure_rail(app, ui, width);
+    let chrome = sizes.window_chrome_ruled(true, false);
+    let fitted = egui::vec2(width, content_height + chrome);
+    if !fitted.x.is_finite() || !fitted.y.is_finite() || fitted.x <= 0.0 || fitted.y <= 0.0 {
+        return;
+    }
+    if (rect.width() - fitted.x).abs() > 2.0 || (rect.height() - fitted.y).abs() > 2.0 {
+        move_toolbar(app, egui::Rect::from_min_size(rect.min, fitted));
+    }
+}
+
+/// Whether a dock action is a discrete committed layout/placement change (not a continuous
+/// per-frame resize drag) that should be persisted to settings immediately.
+fn should_persist_dock_action(action: &Action<PanelId>) -> bool {
+    !matches!(
+        action,
+        Action::ResizeSplit { .. }
+            | Action::ResizeColumn { .. }
+            | Action::ResizeStack { .. }
+            | Action::ResizeGroup { .. }
+            | Action::ResizeFlyoutHeight { .. }
+            | Action::ResizeFlyoutWidth { .. }
+            | Action::MoveFlyoutTop { .. }
+            | Action::ResizeIconic { .. }
+    )
 }
 
 /// Home fits the localized tool list. An open document also needs room for the editing controls
@@ -838,6 +887,7 @@ pub fn dock(app: &mut PdfCraftApp, ui: &mut Ui) {
     fit_tools_to_window(app, ui);
     if toolbar {
         restore_toolbar_steps(app, ui);
+        fit_floating_toolbar_rect(app, ui);
     }
     refresh_specs(app, ui);
     let workspace = Arc::clone(&app.dock);
@@ -897,8 +947,16 @@ pub fn dock(app: &mut PdfCraftApp, ui: &mut Ui) {
     let area = output.float_space.as_ref().map(|space| space.area);
     let mut moved = place && place_toolbar_by_the_page(app, &output.columns, area, rtl);
     // The toolbar follows the page edge while it is hidden too (Home, Read mode), so it is beside that edge when it
-    // shows again: a rail moved on Home moves the edge once a document opens.
-    moved |= keep_toolbar_beside_the_page_edge(app, &output.columns, area, rtl);
+    // shows again: a rail moved on Home moves the edge once a document opens. However, when Bookmarks is docked on the
+    // Start edge without Tools open, Home hides Bookmarks solely because no document is open; skipping edge tracking on
+    // Home keeps a saved or user-placed floating toolbar from drifting across Home <-> Document transitions.
+    let home_hides_start_bookmarks =
+        !active && !app.dock.layout().contains(&PanelId::Tools) && edge_of(&app.dock, PanelId::Bookmarks) == Some(DockEdge::Start);
+    if home_hides_start_bookmarks {
+        app.toolbar_margin = None;
+    } else {
+        moved |= keep_toolbar_beside_the_page_edge(app, &output.columns, area, rtl);
+    }
     // Only a document's view shows the panels at the page's start, so only there is the page edge where it stays.
     let page_edge = active && !read && !bare && !expanded;
     if page_edge && area.is_some() && std::mem::take(&mut app.toolbar_restored) {
@@ -910,12 +968,19 @@ pub fn dock(app: &mut PdfCraftApp, ui: &mut Ui) {
     let before = right_of_app(app);
     let toolbar_before = toolbar_rect(&app.dock);
     let actions: Vec<_> = output.actions.into_iter().chain(output.requested).filter_map(|a| keep_rail_icons(a, no_rail)).collect();
+    let mut persist_dock = false;
     if !actions.is_empty() {
         let dock = Arc::make_mut(&mut app.dock);
         for action in actions {
+            let persist = should_persist_dock_action(&action);
             // The area drops what the workspace refuses; one refused here is stale, not the user's mistake.
-            drop(dock.apply(action, false, |p| permissions_for(p, no_rail)));
+            if dock.apply(action, false, |p| permissions_for(p, no_rail)).is_ok() {
+                persist_dock |= persist;
+            }
         }
+    }
+    if persist_dock {
+        app.save_settings();
     }
     keep_a_placed_toolbar(app, toolbar_before);
     let after = right_of_app(app);

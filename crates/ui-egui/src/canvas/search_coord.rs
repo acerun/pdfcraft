@@ -580,6 +580,7 @@ fn config_text_hash(config: &RenderConfig) -> u64 {
     config.appearances.as_slice().hash(&mut hasher);
     config.system_fonts.hash(&mut hasher);
     config.for_print.hash(&mut hasher);
+    config.hide_watermarks.hash(&mut hasher);
     hasher.finish()
 }
 

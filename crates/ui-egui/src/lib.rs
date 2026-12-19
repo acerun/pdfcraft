@@ -515,6 +515,9 @@ pub struct PdfCraftApp {
     /// Hide PDF watermarks by default on newly opened documents so reading and text copy-paste
     /// are unobstructed until toggled on via `view.watermarks`.
     pub hide_watermarks_default: bool,
+    /// Sync the Bookmarks panel selection, scroll position, and ancestor fold expansion to the
+    /// active document's current page (`bookmark.follow_page`).
+    pub bookmarks_follow: bool,
     /// Preferences: ask for a newer release when the desktop app starts (#5737). Off, the app
     /// asks only from Help ▸ Check for updates.
     pub update_check_at_start: bool,

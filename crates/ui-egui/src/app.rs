@@ -407,6 +407,7 @@ impl PdfCraftApp {
             show_brand_welcome: true,
             review_layout_default: false,
             hide_watermarks_default: false,
+            bookmarks_follow: false,
             update_check_at_start: true,
             last_update_prompt_day: None,
             at_exit: None,
@@ -832,6 +833,7 @@ impl eframe::App for PdfCraftApp {
 
     /// Starts an update that waits for the exit. On macOS the process ends before the app is dropped.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = self.save_jobs.shutdown(std::time::Duration::from_secs(5));

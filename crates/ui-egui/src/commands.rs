@@ -296,6 +296,7 @@ impl PdfCraftApp {
                 self.enter_mode(ctx, Mode::AllTools);
             }
             "bookmark.paste" => self.bookmark_action(ctx, crate::panels::BmAction::Paste { parent: Vec::new(), index: usize::MAX }),
+            "bookmark.follow_page" => self.toggle_bookmarks_follow(),
             "bookmark.expand_all" | "bookmark.collapse_all" | "bookmark.expand_level" => {
                 let level = match id {
                     "bookmark.expand_all" => usize::MAX,
@@ -342,6 +343,17 @@ impl PdfCraftApp {
             _ => return false,
         }
         true
+    }
+
+    /// Toggles Bookmarks "Follow current page" and clears per-view follow markers so enabling
+    /// immediately synchronizes the active document's outline hierarchy.
+    fn toggle_bookmarks_follow(&mut self) {
+        self.bookmarks_follow = !self.bookmarks_follow;
+        if self.bookmarks_follow {
+            for view in &mut self.views {
+                view.bookmarks_followed = None;
+            }
+        }
     }
 
     /// Switches between light and dark from the mode the interface shows now.
@@ -916,9 +928,11 @@ impl PdfCraftApp {
             }
             "edit.advanced_search" => {
                 if let Some(i) = self.active {
-                    let f = self.views[i].find.get_or_insert_with(Default::default);
-                    f.in_panel = true;
-                    f.bar.open();
+                    self.views[i].open_find_for_selection();
+                    if let Some(f) = self.views[i].find.as_mut() {
+                        f.in_panel = true;
+                        f.bar.open();
+                    }
                     self.choose_right_panel(Some(crate::RightPanel::Search));
                 }
             }

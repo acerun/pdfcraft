@@ -663,3 +663,281 @@ fn history_navigation_works_from_canvas_focus_mouse_buttons_and_link_keeps_cente
         assert_eq!(h.state().views[0].current(), expected, "{label}");
     }
 }
+
+#[test]
+fn bookmarks_follow_current_page_auto_expands_nested_hierarchy() {
+    // 6-page PDF with two collapsed top-level parts, including a 3-level nested branch on page 5.
+    let page_stream = "BT /F1 12 Tf 72 700 Td (Section page) Tj ET";
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Count 6 >>".to_string(),
+    ];
+    for _ in 0..6 {
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 9 0 R /Resources << /Font << /F1 16 0 R >> >> >>".to_string());
+    }
+    objs.push(format!("<< /Length {} >>\nstream\n{page_stream}\nendstream", page_stream.len())); // 9
+    // Outlines root (10): children Part I (11, collapsed: Count -1), Part II (13, collapsed: Count -1)
+    objs.push("<< /Type /Outlines /First 11 0 R /Last 13 0 R /Count 2 >>".to_string()); // 10
+    objs.push("<< /Title (Part I) /Parent 10 0 R /Next 13 0 R /First 12 0 R /Last 12 0 R /Count -1 /Dest [3 0 R /Fit] >>".to_string()); // 11 -> page 0
+    objs.push("<< /Title (Section 1.1) /Parent 11 0 R /Dest [4 0 R /Fit] >>".to_string()); // 12 -> page 1
+    objs.push("<< /Title (Part II) /Parent 10 0 R /Prev 11 0 R /First 14 0 R /Last 14 0 R /Count -1 /Dest [6 0 R /Fit] >>".to_string()); // 13 -> page 3
+    objs.push("<< /Title (Chapter 2) /Parent 13 0 R /First 15 0 R /Last 15 0 R /Count -1 /Dest [6 0 R /Fit] >>".to_string()); // 14 -> page 3
+    objs.push("<< /Title (2.1 Deep Topic) /Parent 14 0 R /Dest [7 0 R /Fit] >>".to_string()); // 15 -> page 4
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()); // 16
+    let pdf = build_pdf(&objs);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "outline_follow.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+
+    assert!(!h.state().bookmarks_follow, "follow mode starts disabled");
+    assert!(h.query_by_label_contains("2.1 Deep Topic").is_none(), "deep child starts collapsed");
+
+    // Jump to page 5 while follow is OFF: nested ancestors stay collapsed.
+    h.state_mut().views[0].go_to_page(4);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("2.1 Deep Topic").is_none(), "collapsed while follow is off");
+
+    // Enable Follow current page: ancestors (Part II -> Chapter 2) auto-expand and reveal 2.1 Deep Topic.
+    h.get_by_label("Follow current page").click();
+    h.run_steps(4);
+    assert!(h.state().bookmarks_follow, "follow toggle enabled");
+    assert!(h.query_by_label_contains("2.1 Deep Topic").is_some(), "deep child auto-expanded on follow enable");
+
+    // Navigate to page 2: Part I auto-expands and reveals Section 1.1.
+    h.state_mut().views[0].go_to_page(1);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Section 1.1").is_some(), "Part I auto-expanded when navigating to page 2");
+
+    // Collapse all and turn Follow OFF, then jump to page 5: deep child stays collapsed.
+    h.get_by_label("Collapse all bookmarks").click();
+    h.run_steps(2);
+    h.get_by_label("Follow current page").click();
+    h.run_steps(2);
+    assert!(!h.state().bookmarks_follow, "follow toggle disabled");
+    h.state_mut().views[0].go_to_page(4);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("2.1 Deep Topic").is_none(), "stays collapsed after follow disabled");
+}
+
+#[test]
+fn toolbar_position_persists_across_restart_home_and_docking() {
+    use craft::behavior::DockSide;
+    use craft::behavior::dock::{Action, DockPlacement, PanelPlace, Permissions, Target};
+    use egui::accesskit::Role;
+    use pdfcraft_ui_egui::side_panels::PanelId;
+    use std::sync::Arc;
+
+    let pdf = pdfcraft_engine::Session::new().create_from_text("t", "Sample review document").unwrap().to_vec();
+
+    // 1. Floating toolbar moved to a custom (x, y) — even starting from a wide stale rect left
+    //    behind by floating out of a Top dock — heals its size, survives Home <-> Document, and
+    //    reopens at the exact saved (x, y) after restart.
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "toolbar_pos.pdf", None, pdf.clone()).unwrap();
+    h.run_steps(4);
+
+    let custom_min = egui::pos2(373.0, 160.0);
+    // Simulate a stale wide horizontal rect (as left after tearing off from Split::Top).
+    let stale_wide = egui::Rect::from_min_size(custom_min, egui::vec2(480.0, 40.0));
+    Arc::make_mut(&mut h.state_mut().dock)
+        .apply(Action::move_floating(PanelId::Toolbar, stale_wide), false, |_| Permissions::ALL)
+        .expect("move floating toolbar");
+    h.run_steps(4);
+
+    let bar_rect = h.get_by_role_and_label(Role::Toolbar, "Toolbar").rect();
+    assert!((bar_rect.left() - custom_min.x).abs() < 4.0, "custom x kept: {bar_rect:?}");
+    // FloatingGroup places the grip chrome above Role::Toolbar, so the rail's top sits below `custom_min.y`.
+    assert!(bar_rect.top() >= custom_min.y && bar_rect.top() - custom_min.y < 60.0, "custom y kept: {bar_rect:?}");
+    let stored = h.state().dock.layout().floating.iter().find(|w| w.contains(&PanelId::Toolbar)).expect("floating toolbar").rect;
+    assert!(stored.width() < 120.0, "stale 480px width healed to fitted 1-column rail width: {stored:?}");
+
+    // Opening and closing All tools must not shift a toolbar placed far out over the page.
+    let far_right = egui::Rect::from_min_size(egui::pos2(760.0, 180.0), stored.size());
+    Arc::make_mut(&mut h.state_mut().dock)
+        .apply(Action::move_floating(PanelId::Toolbar, far_right), false, |_| Permissions::ALL)
+        .expect("move toolbar right");
+    h.run_steps(4);
+    h.state_mut().set_left_open(true);
+    h.run_steps(4);
+    h.state_mut().set_left_open(false);
+    h.run_steps(4);
+    let after_tools = h.get_by_role_and_label(Role::Toolbar, "Toolbar").rect();
+    assert!((after_tools.left() - 760.0).abs() < 4.0, "opening/closing Tools kept custom x=760: {after_tools:?}");
+
+    // Move back to custom_min, snapshot settings, restart on Home, then open a document.
+    Arc::make_mut(&mut h.state_mut().dock)
+        .apply(Action::move_floating(PanelId::Toolbar, egui::Rect::from_min_size(custom_min, stored.size())), false, |_| Permissions::ALL)
+        .expect("move toolbar to custom_min");
+    h.run_steps(4);
+    let saved_bar = h.get_by_role_and_label(Role::Toolbar, "Toolbar").rect();
+    let saved_floating = h.state().settings_snapshot();
+
+    let mut restored = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&saved_floating);
+        app
+    });
+    // Start on Home first (where Bookmarks is temporarily hidden), then open a PDF.
+    restored.run_steps(4);
+    let ctx2 = restored.ctx.clone();
+    restored.state_mut().open_bytes(&ctx2, "reopened.pdf", None, pdf.clone()).unwrap();
+    restored.run_steps(4);
+    let restored_bar = restored.get_by_role_and_label(Role::Toolbar, "Toolbar").rect();
+    assert!(
+        (restored_bar.left() - saved_bar.left()).abs() < 2.0 && (restored_bar.top() - saved_bar.top()).abs() < 2.0,
+        "floating toolbar restored at exact saved position {saved_bar:?}, got {restored_bar:?}"
+    );
+
+    // 2. Docking toolbar to Split::Top persists across restart (Home -> Document).
+    Arc::make_mut(&mut restored.state_mut().dock)
+        .apply(Action::move_panel(PanelId::Toolbar, Target::at(PanelId::Document, DockPlacement::Split(DockSide::Top))), false, |_| Permissions::ALL)
+        .expect("dock toolbar at top");
+    restored.run_steps(4);
+    assert!(matches!(restored.state().dock.layout().place(&PanelId::Toolbar), Some(PanelPlace::Node(_))), "toolbar docked in split tree");
+    let saved_docked = restored.state().settings_snapshot();
+
+    let mut docked_restored = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&saved_docked);
+        app
+    });
+    docked_restored.run_steps(4);
+    let ctx3 = docked_restored.ctx.clone();
+    docked_restored.state_mut().open_bytes(&ctx3, "reopened_top.pdf", None, pdf).unwrap();
+    docked_restored.run_steps(4);
+    assert!(
+        matches!(docked_restored.state().dock.layout().place(&PanelId::Toolbar), Some(PanelPlace::Node(_))),
+        "docked toolbar placement survives restart"
+    );
+    let top_bar = docked_restored.get_by_role_and_label(Role::Toolbar, "Toolbar").rect();
+    assert!(top_bar.width() > top_bar.height(), "top-docked toolbar stays horizontal: {top_bar:?}");
+}
+
+#[test]
+fn search_sidebar_scrolls_with_wheel_steps_and_initializes_cleanly() {
+    use egui::accesskit::Role;
+
+    // 30-page PDF with 1 unique match per page (30 instances total -> overflows sidebar vertically).
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{}] /Count 30 >>", (0..30).map(|i| format!("{} 0 R", 3 + i * 2)).collect::<Vec<_>>().join(" ")),
+    ];
+    let font_obj = 3 + 30 * 2;
+    for i in 0..30 {
+        let page_obj = 3 + i * 2;
+        let stream_obj = page_obj + 1;
+        objs.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {stream_obj} 0 R /Resources << /Font << /F1 {font_obj} 0 R >> >> >>"
+        ));
+        let stream = format!("BT /F1 12 Tf 72 700 Td (Register section {i:02} CFMU_HIT_{i:02} detail line) Tj ET");
+        objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+    }
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+    let pdf = build_pdf(&objs);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 620.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "search_scroll.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+
+    // Switching directly to Search panel when `view.find` is None must render the Search UI cleanly (never blank).
+    assert!(h.state().views[0].find.is_none());
+    h.state_mut().choose_right_panel(Some(pdfcraft_ui_egui::RightPanel::Search));
+    h.run_steps(3);
+    h.get_by_label("What word or phrase would you like to search for?");
+    assert!(h.state().views[0].find.is_some(), "opening Search panel initializes Find state");
+
+    // Search for "CFMU_HIT" -> 30 instances across 30 pages.
+    h.state_mut().views[0].find.as_mut().unwrap().query = "CFMU_HIT".into();
+    for _ in 0..400 {
+        h.run_steps(2);
+        if h.state().views[0].find.as_ref().is_some_and(|f| f.matches.len() == 30) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 30);
+    h.get_by_label("30 instances");
+
+    // Results list must own a bounded scrollable viewport (virtualized; match 29 starts off-screen).
+    let list_rect = h.get_by_role_and_label(Role::List, "Search results").rect();
+    assert!(list_rect.bottom() <= 625.0 && list_rect.height() > 100.0, "bounded list viewport: {list_rect:?}");
+    let first_before = h.get_by_label_contains("Register section 00").rect();
+    assert!(h.query_by_label_contains("Register section 29").is_none(), "last result starts below viewport");
+
+    // Mouse wheel down over the Search results list must scroll the list smoothly.
+    let wheel_pos = list_rect.center();
+    h.hover_at(wheel_pos);
+    for _ in 0..24 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -180.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(2);
+    }
+    assert!(
+        h.query_by_label_contains("Register section 00").map_or(true, |n| n.rect().top() < first_before.top() - 20.0),
+        "wheel scroll moved first result upward/out of view"
+    );
+    assert!(
+        h.query_by_label_contains("Register section 25").is_some()
+            || h.query_by_label_contains("Register section 28").is_some()
+            || h.query_by_label_contains("Register section 29").is_some(),
+        "wheel scroll revealed deep results near the end"
+    );
+
+    // Next match / Previous match buttons step cleanly and reveal the active match.
+    h.get_by_label("Next match").click();
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.current(), Some(1));
+    assert_eq!(h.state().views[0].current(), 1);
+    h.get_by_label("Previous match").click();
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.current(), Some(0));
+    assert_eq!(h.state().views[0].current(), 0);
+
+    // Clicking an already-selected result after scrolling away in the PDF jumps back to it.
+    h.state_mut().views[0].go_to_page(15);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].current(), 15);
+    h.get_by_label_contains("Register section 00").click();
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].current(), 0, "clicking already-selected match returns to page 1");
+}

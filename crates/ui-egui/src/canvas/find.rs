@@ -67,6 +67,9 @@ pub struct Find {
     pub(crate) search_epoch: u64,
     /// Page of the current match awaiting its `PageText` to centre pixel-accurately in the viewport.
     pub(crate) pending_flash: Option<usize>,
+    /// Last `(matches_gen, current)` revealed in the Search panel so keyboard/button stepping
+    /// scrolls the active result into view once without fighting manual wheel scrolling.
+    pub(crate) last_revealed_match: Option<(u64, Option<usize>)>,
 }
 
 impl Find {

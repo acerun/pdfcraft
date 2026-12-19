@@ -217,6 +217,8 @@ impl DocView {
     ) {
         self.comments_cache = None;
         self.bookmarks_cache = None;
+        self.bookmarks_follow_index = None;
+        self.bookmarks_followed = None;
         self.ui_index.invalidate();
         let geometry_changed =
             self.page_count != info.pages.len() || info.pages.iter().zip(&self.page_sizes).any(|(p, &(w, h))| p.width != w || p.height != h);

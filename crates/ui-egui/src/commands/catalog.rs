@@ -36,6 +36,7 @@ pub(crate) const CATALOG_ONLY: &[(&str, &str, &str)] = &[
     ("view.rail.in_rail", "Show navigation controls in the Rail", "panel-right"),
     ("view.fit_toggle", "Toggle fit", "scan"),
     ("bookmark.paste", "Paste bookmarks", "clipboard-paste"),
+    ("bookmark.follow_page", "Follow current page", "sampler"),
     ("bookmark.expand_all", "Expand all bookmarks", "chevrons-down"),
     ("bookmark.collapse_all", "Collapse all bookmarks", "chevrons-up"),
     ("bookmark.expand_level", "Expand top-level bookmarks", "chevron_down"),
@@ -68,7 +69,8 @@ fn kind_of(id: &str) -> CommandKind {
         | "view.tools_pane"
         | "view.split"
         | "view.rulers"
-        | "view.watermarks" => CommandKind::Toggle,
+        | "view.watermarks"
+        | "bookmark.follow_page" => CommandKind::Toggle,
         _ => CommandKind::Command,
     }
 }
@@ -272,6 +274,7 @@ impl CommandStateKey {
             app.page_clipboard.is_some(),
             app.comment_clipboard.is_some(),
             app.show_rulers,
+            app.bookmarks_follow,
             app.left_open(),
             app.panes.split.is_some(),
         ]);
@@ -335,6 +338,7 @@ fn build_states(app: &PdfCraftApp, ctx: &egui::Context, gated: bool) -> CommandS
     commands.extend((0..app.recent.len()).map(|index| CommandRef::with_params("file.open_recent", serde_json::json!({ "index": index }))));
     commands.extend((0..app.views.len()).map(|index| CommandRef::with_params(DOCUMENT, serde_json::json!({ "index": index }))));
     commands.extend(PANELS.iter().map(|(_, name, _)| menus::panel_command(name)));
+    commands.push(CommandRef::new("bookmark.follow_page"));
     let mut states = CommandStates::new();
     for command in commands {
         let state = state_of(app, ctx, &command, gated);
@@ -425,6 +429,7 @@ fn enabled(app: &PdfCraftApp, ctx: &egui::Context, command: &CommandRef) -> bool
         // ⌘V and the platform's delivered paste are this command.
         PASTE => has_doc,
         SELECT_ALL | DELETE => has_doc || app.combine_showing() && !app.combine_draft.is_empty(),
+        "bookmark.follow_page" => doc.is_some_and(|d| !d.info.outline.is_empty()),
         id if id.starts_with("view.zoom.") || id.starts_with("view.rotate.") => has_doc,
         id if menus::is_panel_command(id) => menus::panel(command).is_some(),
         id => enabled_id(id),
@@ -445,6 +450,7 @@ fn checked(app: &PdfCraftApp, command: &CommandRef) -> Option<bool> {
         "view.read_mode" => app.mode == Mode::Read,
         "view.rulers" => app.show_rulers,
         "view.watermarks" => app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| !d.watermarks_hidden()),
+        "bookmark.follow_page" => app.bookmarks_follow,
         "view.side_panel" => app.right().is_some(),
         "view.tools_pane" => app.left_open(),
         "view.split" => app.panes.split.is_some(),

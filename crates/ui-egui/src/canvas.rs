@@ -285,6 +285,12 @@ pub struct DocView {
     pub(crate) bookmarks_open: OpenSet<Vec<usize>>,
     /// Generation counter bumped whenever `bookmarks_open` changes, so the cached bookmark tree invalidates.
     pub(crate) bookmarks_open_gen: u64,
+    /// The bookmark path currently selected/highlighted in the Bookmarks panel.
+    pub(crate) bookmarks_selected: Option<Arc<[usize]>>,
+    /// Last document position synced by Bookmarks "Follow current page" (`bookmark.follow_page`).
+    pub(crate) bookmarks_followed: Option<crate::panels::bookmarks::FollowedBookmark>,
+    /// Cached flat outline anchor index for O(1) steady-state bookmark following.
+    pub(crate) bookmarks_follow_index: Option<crate::panels::bookmarks::OutlineFollowIndex>,
     /// Per-page UI indices over annotations, links, open pop-ups and form widgets (synced on demand).
     pub(crate) ui_index: ui_index::DocUiIndex,
     /// Cached threads and map for the Comments panel, invalidated on content or author changes.
@@ -724,6 +730,9 @@ impl DocView {
             grid_reveal: None,
             bookmarks_open: crate::panels::bookmarks::opened_as_filed(&info.outline),
             bookmarks_open_gen: 0,
+            bookmarks_selected: None,
+            bookmarks_followed: None,
+            bookmarks_follow_index: None,
             ui_index: ui_index::DocUiIndex::default(),
             comments_cache: None,
             bookmarks_cache: None,
@@ -746,6 +755,8 @@ impl DocView {
         self.invalidate_content();
         self.comments_cache = None;
         self.bookmarks_cache = None;
+        self.bookmarks_follow_index = None;
+        self.bookmarks_followed = None;
         self.search_cache = None;
         self.search_coord.invalidate_all();
         if let Some(f) = self.find.as_mut() {

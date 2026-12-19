@@ -8,13 +8,15 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Selection, SelectionChange};
 use craft::text::find::FindMatch;
+use craft::theme::TypeRole;
+use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
-use craft::ui::display::Text;
+use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
-use craft::ui::list::{List, ListRow};
+use craft::ui::list::{List, ListRow, RowInk};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::style::Span;
@@ -29,8 +31,8 @@ use crate::canvas::search_coord::SearchIndex;
 
 /// Characters of context shown on each side of a match.
 const CONTEXT: usize = 36;
-/// The most results listed.
-const MAX_RESULTS: usize = 2000;
+/// The most results listed in the Search sidebar (virtualized list).
+const MAX_RESULTS: usize = 5000;
 
 /// A row of the results: a page's heading or a match by its index in the search's matches.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -122,6 +124,10 @@ impl DisplayOrder<Hit> for CachedSearchResults {
     fn revision(&self) -> Option<u64> {
         Some(self.revision)
     }
+
+    fn is_section(&self, at: usize) -> bool {
+        matches!(self.rows.get(at), Some(Hit::Page(_)))
+    }
 }
 
 impl ItemSource<Hit> for CachedSearchResults {}
@@ -169,16 +175,19 @@ fn render_row(key: &Hit, cached: &CachedSearchResults, page_info: &[PageInfo]) -
             let label = page_info.get(*p).map_or_else(|| (p + 1).to_string(), |info| info.label.clone());
             ListRow::new(crate::i18n::fmt(tl!("Page {label}"), &[("label", &label)])).section_heading()
         }
-        Hit::Match(_) => {
+        Hit::Match(i) => {
             let Some(snip) = cached.snippet_for(key) else {
                 return ListRow::new(Label::Empty);
             };
-            ListRow::new(Label::Empty)
+            ListRow::new(format!("#{}", i + 1))
+                .role(TypeRole::Caption)
+                .ink(RowInk::Muted)
                 .lines(vec![
                     Span::new(snip.before_text.clone()).muted(),
                     Span::new(snip.hit.clone()).highlight().strong(),
                     Span::new(snip.after_text.clone()).muted(),
                 ])
+                .line_limit(3)
                 .accessible_name(snip.name.clone())
                 .tooltip(tl!("Go to this result").to_string())
         }
@@ -193,14 +202,25 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let pages = page_info.len();
     let runs_inline = app.host.jobs_shared().runs_inline();
     let Some(view) = app.views.get_mut(index) else { return result };
-    let Some(find) = view.find.as_mut() else { return result };
+    let find = view.find.get_or_insert_with(Default::default);
     find.in_panel = true;
     Text::new(tl!("What word or phrase would you like to search for?").to_string()).show(ui);
-    let field = TextField::search(tl!("Search").to_string(), Bind::bound(&mut find.query)).placeholder(tl!("Search")).select_on_focus().show(ui);
-    // The bar was asked for (⇧⌘F, also with the panel open): the field takes the focus once.
-    if find.bar.taken() {
+    let opening = find.bar.is_opening();
+    let field = TextField::search(tl!("Search").to_string(), Bind::bound(&mut find.query))
+        .placeholder(tl!("Search"))
+        .select_on_focus()
+        .select_all(opening)
+        .submits()
+        .show(ui);
+    // The bar was asked for (⇧⌘F, also with the panel open): keep asking across measuring runs
+    // until the field actually holds focus (matching FindBar).
+    if opening {
         focus::request(ui.ctx(), FocusTarget::Id(field.response.id));
+        if focus::is_focused(ui.ctx(), field.response.id) {
+            let _ = find.bar.taken();
+        }
     }
+    let mut step = field.submitted.then_some(!field.submit_mods.shift);
     let before = (find.options.whole_word, find.options.match_case);
     Row::new().show(ui, |ui, _| {
         Checkbox::new(Bind::bound(&mut find.options.whole_word)).label(tl!("Whole words only").to_string()).show(ui);
@@ -214,13 +234,40 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     }
     view.sync_search(&app.session, ui.ctx(), runs_inline);
     let searched = view.search_progress();
-    let DocView { find, search_coord, search_cache, session, .. } = &mut *view;
-    let Some(find) = find.as_ref() else { return result };
-    let matches = find.matches.matches();
-    let status = status_text(&find.query, matches.len(), searched, pages);
+    let (status, match_count, current_idx, show_empty) = match view.find.as_ref() {
+        Some(find) => {
+            let count = find.matches.len();
+            let status = status_text(&find.query, count, searched, pages);
+            let show_empty = !find.query.trim().is_empty() && searched >= pages && count == 0;
+            (status, count, find.matches.current(), show_empty)
+        }
+        None => return result,
+    };
     if !status.is_empty() {
-        Text::new(status).show(ui);
+        Row::new().show(ui, |ui, _| {
+            Text::new(status.clone()).show(ui);
+            if match_count > 0 {
+                if let Some(cur) = current_idx {
+                    Text::new(format!("({}/{})", cur + 1, match_count)).shade(Shade::Muted).show(ui);
+                }
+                if clicked(&IconButton::new(IconId::new("chevron_up")).label(tl!("Previous match").to_string()).show(ui)) {
+                    step = Some(false);
+                }
+                if clicked(&IconButton::new(IconId::new("chevron_down")).label(tl!("Next match").to_string()).show(ui)) {
+                    step = Some(true);
+                }
+            }
+        });
+        if match_count > MAX_RESULTS {
+            Text::new(crate::i18n::fmt(tl!("Showing first {n} results"), &[("n", &MAX_RESULTS.to_string())])).shade(Shade::Muted).show(ui);
+        }
     }
+    if let Some(forward) = step {
+        view.find_step(forward);
+    }
+    let DocView { find, search_coord, search_cache, session, .. } = &mut *view;
+    let Some(find) = find.as_mut() else { return result };
+    let matches = find.matches.matches();
     let cache_key = SearchCacheKey {
         doc_id: id,
         matches_gen: find.matches_gen,
@@ -233,12 +280,27 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
         *search_cache = Some(CachedSearchResults::build(cache_key, matches, search_coord.index(), &session.texts));
     }
     let Some(cached) = search_cache.as_ref() else { return result };
-    let current = find.matches.current().map(|i| Selection::single(Hit::Match(i))).unwrap_or_default();
-    let out = List::<Hit>::new(tl!("Search results").to_string())
+    let current_match = find.matches.current();
+    let reveal_key = (find.matches_gen, current_match);
+    let reveal_hit = if find.last_revealed_match != Some(reveal_key) {
+        find.last_revealed_match = Some(reveal_key);
+        current_match.filter(|&i| i < MAX_RESULTS).map(Hit::Match)
+    } else {
+        None
+    };
+    let current = current_match.map(|i| Selection::single(Hit::Match(i))).unwrap_or_default();
+    let mut list = List::<Hit>::new(tl!("Search results").to_string())
+        .id(egui::Id::unique(("search-results", id.0)))
         .select(SelectMode::Single)
-        .selection(Bind::given(current))
-        .natural_height(true)
-        .show_items(ui, cached, &mut |key, _| render_row(key, cached, page_info));
+        .activate(ActivateOn::Click)
+        .selection(Bind::given(current));
+    if let Some(hit) = reveal_hit {
+        list = list.reveal(hit);
+    }
+    if show_empty {
+        list = list.empty(tl!("No matches."));
+    }
+    let out = list.show_items(ui, cached, &mut |key, _| render_row(key, cached, page_info));
     let mut go = None;
     for event in &out.events {
         match event {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::right::PanelResult;
 use super::{Nav, PdfCraftApp};
 use craft::behavior::IconId;
-use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Mixed, Selection};
+use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Mixed, Selection, SelectionChange};
 use craft::i18n::matcher::Matcher;
 use craft::keymap::CommandRef;
 use craft::theme::ControlSize;
@@ -20,7 +20,7 @@ use craft::ui::notices::Notice;
 use craft::ui::primitives::IconSpec;
 use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
-use pdfcraft_render::{DocInfo, OutlineItem, PageInfo};
+use pdfcraft_render::{DestView, DocInfo, OutlineItem, PageInfo};
 
 /// What the user asked to do with a bookmark (applied after the panel is drawn).
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +104,7 @@ pub(super) fn options_menu(_app: &PdfCraftApp) -> Vec<PanelRow> {
         "bookmark.from_structure",
         "bookmark.from_text_styles",
         "bookmark.paste",
+        "bookmark.follow_page",
         "bookmark.expand_all",
         "bookmark.collapse_all",
         "bookmark.expand_level",
@@ -113,13 +114,20 @@ pub(super) fn options_menu(_app: &PdfCraftApp) -> Vec<PanelRow> {
     .collect()
 }
 
-/// The header's Expand all, Collapse all, and New bookmark buttons.
+/// The header's Follow current page, Expand all, Collapse all, and New bookmark buttons.
 pub(super) fn header(app: &PdfCraftApp, ui: &mut egui::Ui) {
     let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
+    let has_outline = doc.is_some_and(|d| !d.info.outline.is_empty());
     let has_nested = doc.is_some_and(|d| d.info.outline.iter().any(|item| !item.children.is_empty()));
     let editable = doc.is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
     let prev_gap = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
+    if has_outline {
+        IconButton::command(IconSpec::svg(IconId::new("sampler")), CommandRef::new("bookmark.follow_page"))
+            .size(ControlSize::Sm)
+            .selected(app.bookmarks_follow)
+            .show(ui);
+    }
     if has_nested {
         IconButton::command(IconSpec::svg(IconId::new("chevrons-down")), CommandRef::new("bookmark.expand_all")).size(ControlSize::Sm).show(ui);
         IconButton::command(IconSpec::svg(IconId::new("chevrons-up")), CommandRef::new("bookmark.collapse_all")).size(ControlSize::Sm).show(ui);
@@ -205,6 +213,127 @@ fn groups(items: &[OutlineItem], path: &mut Vec<usize>, out: &mut Vec<Vec<usize>
         }
         path.pop();
     }
+}
+
+/// Last document position synchronized by "Follow current page".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FollowedBookmark {
+    doc_id: pdfcraft_engine::DocId,
+    generation: u64,
+    reload_generation: u64,
+    page: usize,
+    top_bucket: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OutlineAnchor {
+    page: usize,
+    top_frac: f32,
+    path: Arc<[usize]>,
+}
+
+/// Flat DFS outline anchor table cached per outline generation so bookmark following stays O(1)
+/// on steady-state frames and never walks the nested outline tree during scrolling.
+#[derive(Debug)]
+pub(crate) struct OutlineFollowIndex {
+    doc_id: pdfcraft_engine::DocId,
+    generation: u64,
+    reload_generation: u64,
+    anchors: Vec<OutlineAnchor>,
+    multi_on_page: HashMap<usize, u16>,
+}
+
+impl OutlineFollowIndex {
+    fn matches(&self, doc_id: pdfcraft_engine::DocId, generation: u64, reload_generation: u64) -> bool {
+        self.doc_id == doc_id && self.generation == generation && self.reload_generation == reload_generation
+    }
+
+    fn build(doc_id: pdfcraft_engine::DocId, generation: u64, reload_generation: u64, info: &DocInfo) -> Self {
+        fn walk(items: &[OutlineItem], pages: &[PageInfo], path: &mut Vec<usize>, out: &mut Vec<OutlineAnchor>, counts: &mut HashMap<usize, u16>) {
+            if path.len() >= MAX_DEPTH {
+                return;
+            }
+            for (i, item) in items.iter().enumerate() {
+                path.push(i);
+                if let Some(page) = item.page {
+                    let top_frac = pages.get(page).map_or(0.0, |p| dest_top_fraction(p, item.view));
+                    out.push(OutlineAnchor { page, top_frac, path: Arc::from(path.as_slice()) });
+                    let count = counts.entry(page).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                if !item.children.is_empty() {
+                    walk(&item.children, pages, path, out, counts);
+                }
+                path.pop();
+            }
+        }
+        let mut anchors = Vec::new();
+        let mut multi_on_page = HashMap::new();
+        walk(&info.outline, &info.pages, &mut Vec::new(), &mut anchors, &mut multi_on_page);
+        multi_on_page.retain(|_, c| *c > 1);
+        Self { doc_id, generation, reload_generation, anchors, multi_on_page }
+    }
+
+    fn has_multiple_on_page(&self, page: usize) -> bool {
+        self.multi_on_page.contains_key(&page)
+    }
+
+    /// Returns the deepest/latest bookmark in outline order covering `(page, top_frac)`.
+    /// A bookmark near the top of `page` (within 12% of the viewport top) activates as soon as
+    /// `page` is reached so chapter headings below the top margin highlight immediately.
+    fn match_position(&self, page: usize, top_frac: f32) -> Option<Arc<[usize]>> {
+        const SAME_PAGE_SLACK: f32 = 0.12;
+        let mut best: Option<&OutlineAnchor> = None;
+        let mut first_on_page: Option<&OutlineAnchor> = None;
+        for anchor in &self.anchors {
+            if anchor.page < page {
+                best = Some(anchor);
+            } else if anchor.page == page {
+                if first_on_page.is_none() {
+                    first_on_page = Some(anchor);
+                }
+                if anchor.top_frac <= top_frac + SAME_PAGE_SLACK {
+                    best = Some(anchor);
+                }
+            }
+        }
+        best.or(first_on_page).map(|a| Arc::clone(&a.path))
+    }
+}
+
+fn dest_top_fraction(page: &PageInfo, dest: DestView) -> f32 {
+    let top = match dest {
+        DestView::Xyz { top: Some(y), .. } | DestView::FitH { top: Some(y) } => Some(y),
+        DestView::FitR { rect } => Some(rect[1].max(rect[3])),
+        _ => None,
+    };
+    top.and_then(|y| page.dest_fraction(None, Some(y), 0)[1]).map_or(0.0, |f| f.clamp(0.0, 1.0))
+}
+
+fn ensure_follow_index<'a>(
+    cache: &'a mut Option<OutlineFollowIndex>,
+    doc_id: pdfcraft_engine::DocId,
+    generation: u64,
+    reload_generation: u64,
+    info: &DocInfo,
+) -> &'a OutlineFollowIndex {
+    if cache.as_ref().is_some_and(|c| !c.matches(doc_id, generation, reload_generation)) {
+        *cache = None;
+    }
+    cache.get_or_insert_with(|| OutlineFollowIndex::build(doc_id, generation, reload_generation, info))
+}
+
+/// Ensures every ancestor group of `path` is expanded in `open`; returns whether any fold opened.
+pub(crate) fn expand_ancestors(open: &mut OpenSet<Vec<usize>>, path: &[usize]) -> bool {
+    let mut changed = false;
+    for len in 1..path.len() {
+        let ancestor = path[..len].to_vec();
+        if !open.is_open(&ancestor) {
+            open.set(&ancestor, true);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// One flattened bookmark row ready for `List` display without walking `DocInfo::outline`.
@@ -541,6 +670,30 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let kept_before = rename_keep.as_ref().map(RenameKeep::path_arc);
     let kept_for_search = if searching { rename_keep.as_ref().map(RenameKeep::path) } else { None };
 
+    let mut reveal_path: Option<Arc<[usize]>> = None;
+    if app.bookmarks_follow && !searching {
+        let top_frac = if view.view.go_to.is_some() {
+            0.0
+        } else {
+            view.page_screen_rect(current)
+                .map_or(0.0, |r| if r.height() > 1.0 { ((view.viewport_rect().top() - r.top()) / r.height()).clamp(0.0, 1.0) } else { 0.0 })
+        };
+        let follow_index = ensure_follow_index(&mut view.bookmarks_follow_index, id, generation, reload_generation, info);
+        let top_bucket = if follow_index.has_multiple_on_page(current) { (top_frac * 20.0).round() as i32 } else { 0 };
+        let pos = FollowedBookmark { doc_id: id, generation, reload_generation, page: current, top_bucket };
+        if view.bookmarks_followed != Some(pos) {
+            let matched = follow_index.match_position(current, top_frac);
+            view.bookmarks_followed = Some(pos);
+            if let Some(path) = matched {
+                if expand_ancestors(&mut view.bookmarks_open, &path) {
+                    view.bookmarks_open_gen = view.bookmarks_open_gen.wrapping_add(1);
+                }
+                view.bookmarks_selected = Some(Arc::clone(&path));
+                reveal_path = Some(path);
+            }
+        }
+    }
+
     let cache_key = BookmarksCacheKey {
         doc_id: id,
         generation,
@@ -552,8 +705,13 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     };
     let rows = ensure_bookmarks_cache(&mut view.bookmarks_cache, info, &view.bookmarks_open, &cache_key);
 
-    let mut held = Selection::<Arc<[usize]>>::default();
-    let list = List::<Arc<[usize]>>::new(tl!("Bookmarks"))
+    let mut held = view
+        .bookmarks_selected
+        .as_ref()
+        .filter(|path| rows.index_of(path).is_some())
+        .map(|path| Selection::single(Arc::clone(path)))
+        .unwrap_or_default();
+    let mut list = List::<Arc<[usize]>>::new(tl!("Bookmarks"))
         .id(list_id)
         .tree(true)
         .select(SelectMode::Single)
@@ -562,6 +720,9 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
         .selection(Bind::bound(&mut held))
         .rows_stamp(query_stamp(trimmed))
         .empty(tl!("No matches."));
+    if let Some(path) = reveal_path {
+        list = list.reveal(path);
+    }
 
     let out = list.show_items(ui, rows, &mut |path, icx| {
         let Some(row) = rows.row(path) else { return ListRow::new("") };
@@ -582,7 +743,14 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let mut target: Option<Arc<[usize]>> = ui.data(|d| d.get_temp::<Option<Arc<[usize]>>>(menu_id)).flatten();
     for event in out.events {
         match event {
+            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
+                view.bookmarks_selected = keys.last().cloned();
+            }
+            CollectionEvent::Selection { change: SelectionChange::Clear, .. } => {
+                view.bookmarks_selected = None;
+            }
             CollectionEvent::Activate(path) => {
+                view.bookmarks_selected = Some(Arc::clone(&path));
                 if let Some(item) = item_at(outline, &path) {
                     let page = rows.row(&path).and_then(|r| r.page).or(item.page);
                     result.nav = match (page, &item.action) {
@@ -715,5 +883,39 @@ mod tests {
         let with_rename = ensure_bookmarks_cache(&mut cache, &info, &open, &key_rename);
         let titles: Vec<&str> = with_rename.rows.iter().map(|r| r.title.as_ref()).collect();
         assert_eq!(titles, ["Reports", "Résumé results", "Untitled"]);
+    }
+
+    #[test]
+    fn follow_index_matches_nested_and_same_page_bookmarks_and_expands_ancestors() {
+        let page_info = PageInfo { width: 612.0, height: 792.0, label: String::new(), crop: [0.0, 0.0, 612.0, 792.0], rotation: 0 };
+        let mut mid_dest_item = item("2.1.2 Lower Half", Some(4), false, vec![]);
+        mid_dest_item.view = DestView::Xyz { left: None, top: Some(320.0), zoom: None };
+        let mut top_dest_item = item("2.1.1 Upper Half", Some(4), false, vec![]);
+        top_dest_item.view = DestView::Xyz { left: None, top: Some(740.0), zoom: None };
+
+        let info = DocInfo {
+            pages: vec![page_info; 6],
+            outline: vec![
+                item("Part I", Some(1), false, vec![item("1.1 Intro", Some(2), false, vec![])]),
+                item("Part II", None, false, vec![item("2.1 Registers", Some(4), false, vec![top_dest_item, mid_dest_item])]),
+            ],
+            ..Default::default()
+        };
+
+        let index = OutlineFollowIndex::build(pdfcraft_engine::DocId(1), 1, 0, &info);
+        assert_eq!(index.match_position(0, 0.0), None, "cover page before first bookmark");
+        assert_eq!(index.match_position(1, 0.0).as_deref(), Some(&[0][..]));
+        assert_eq!(index.match_position(3, 0.0).as_deref(), Some(&[0, 0][..]), "page between sections stays on prior child");
+        assert_eq!(index.match_position(4, 0.0).as_deref(), Some(&[1, 0, 0][..]), "top of page 5 matches upper child");
+        assert_eq!(index.match_position(4, 0.65).as_deref(), Some(&[1, 0, 1][..]), "scrolled down page 5 matches lower child");
+        assert_eq!(index.match_position(5, 0.0).as_deref(), Some(&[1, 0, 1][..]));
+
+        let mut open = opened_as_filed(&info.outline);
+        assert!(!open.is_open(&vec![1]));
+        assert!(!open.is_open(&vec![1, 0]));
+        assert!(expand_ancestors(&mut open, &[1, 0, 1]), "opens collapsed parent and grandparent");
+        assert!(open.is_open(&vec![1]));
+        assert!(open.is_open(&vec![1, 0]));
+        assert!(!expand_ancestors(&mut open, &[1, 0, 1]), "second call is a no-op");
     }
 }
