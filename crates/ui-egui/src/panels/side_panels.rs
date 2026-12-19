@@ -223,10 +223,10 @@ pub fn default_workspace(rail_side: DockSide) -> Workspace<PanelId> {
 /// Comments open by default in the right-hand rail.
 pub fn review_workspace(rail_side: DockSide) -> Workspace<PanelId> {
     let single = |panel| Column::new(vec![Group::new(vec![panel], 0)]);
-    let bookmarks = single(PanelId::Bookmarks).with_width(TOOLS_WIDTH);
+    let bookmarks = single(PanelId::Bookmarks).with_width(280.0);
     let tools = single(PanelId::Tools).with_width(TOOLS_WIDTH);
     let toolbar = single(PanelId::Toolbar).with_steps(1);
-    let right_side = Column::new(vec![Group::new(SIDE_RIGHT.to_vec(), 0)]);
+    let right_side = Column::new(vec![Group::new(SIDE_RIGHT.to_vec(), 0)]).with_width(320.0);
     let (start, end) = if rail_edge(rail_side) == DockEdge::Start {
         (vec![right_side, bookmarks, tools], Vec::new())
     } else {

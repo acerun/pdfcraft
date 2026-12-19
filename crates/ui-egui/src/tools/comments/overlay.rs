@@ -52,7 +52,6 @@ pub(crate) fn show(
         map = map.with_ui_index(ui_index);
     }
     let all = bridge::annotations(info, &map, QuickTool::Select, hover.allowed);
-    let markers = bridge::markers_from(&map, &all, hover.pick.1);
     let in_flight = session.comments.tool.in_flight();
     let selected: Vec<AnnotationId> = session
         .comments
@@ -78,7 +77,7 @@ pub(crate) fn show(
                 on_page.push(a);
             }
         }
-        let mut overlay = AnnotationOverlay::new(tl!("Comments"), &on_page, &selected).bodies(BodyPaint::Only(&settling_ids));
+        let mut overlay = AnnotationOverlay::new(tl!("Comments"), &on_page, &selected).bodies(BodyPaint::Only(&settling_ids)).markers(false);
         if let Some(edit) = &in_flight {
             overlay = overlay.live(edit);
         }
@@ -86,7 +85,7 @@ pub(crate) fn show(
         let Some(at) = hover.pointer.filter(|p| idle && page.rect.contains(*p)) else { continue };
         let at = body.view.to_doc(at);
         let (tolerance, icon_side) = hover.pick;
-        let under = pick_at(&on_page, at, tolerance, icon_side, &markers).and_then(|id| on_page.iter().find(|a| a.id == id));
+        let under = pick_at(&on_page, at, tolerance, icon_side, &[]).and_then(|id| on_page.iter().find(|a| a.id == id));
         if let Some(a) = under
             && let (page_of, index) = bridge::key_of(a.id)
             && map.annotation(page_of, index).is_some_and(|e| e.subtype == "Redact")
@@ -100,7 +99,7 @@ pub(crate) fn show(
                     && !settling_ids.contains(&a.id)
                     && bridge::reaches(&map, tool, a.id)
             })
-            .map(|a| hover_shape(a, &markers, icon_side));
+            .map(|a| hover_shape(a, &[], icon_side));
         HoverOutline::new(tl!("Comment under the pointer"), shape).show(ui);
     }
 }

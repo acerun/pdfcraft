@@ -190,6 +190,82 @@ lto = "thin"
 # Give LLVM room to compile in parallel without dropping ThinLTO.
 codegen-units = 4
 
+# Self-contained distribution profile: shrink cold UI/format code while keeping Read & Comment
+# Review hot paths at full opt-level = 3, with fat LTO and symbol stripping (keeping panic = unwind
+# for doc_state/frame_guard catch_unwind safety).
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false
+
+[profile.dist.package.hayro]
+opt-level = 3
+[profile.dist.package.hayro-interpret]
+opt-level = 3
+[profile.dist.package.hayro-syntax]
+opt-level = 3
+[profile.dist.package.hayro-ccitt]
+opt-level = 3
+[profile.dist.package.hayro-jbig2]
+opt-level = 3
+[profile.dist.package.hayro-jpeg2000]
+opt-level = 3
+[profile.dist.package.hayro-cmap]
+opt-level = 3
+[profile.dist.package.vello_cpu]
+opt-level = 3
+[profile.dist.package.vello_common]
+opt-level = 3
+[profile.dist.package.flate2]
+opt-level = 3
+[profile.dist.package.zlib-rs]
+opt-level = 3
+[profile.dist.package.miniz_oxide]
+opt-level = 3
+[profile.dist.package.weezl]
+opt-level = 3
+[profile.dist.package.zune-inflate]
+opt-level = 3
+[profile.dist.package.zune-jpeg]
+opt-level = 3
+[profile.dist.package.skrifa]
+opt-level = 3
+[profile.dist.package.kurbo]
+opt-level = 3
+[profile.dist.package.pdfcraft-render]
+opt-level = 3
+[profile.dist.package.pdfcraft-cos]
+opt-level = 3
+[profile.dist.package.pdfcraft-filters]
+opt-level = 3
+[profile.dist.package.pdfcraft-model]
+opt-level = 3
+[profile.dist.package.pdfcraft-annot]
+opt-level = 3
+[profile.dist.package.pdfcraft-engine]
+opt-level = 3
+[profile.dist.package.craft-pdf]
+opt-level = 3
+[profile.dist.package.craft-pages]
+opt-level = 3
+[profile.dist.package.craft-text]
+opt-level = 3
+[profile.dist.package.craft-review]
+opt-level = 3
+[profile.dist.package.egui]
+opt-level = 3
+[profile.dist.package.epaint]
+opt-level = 3
+[profile.dist.package.memchr]
+opt-level = 3
+[profile.dist.package.aho-corasick]
+opt-level = 3
+[profile.dist.package.rayon]
+opt-level = 3
+
 # Vendored, patched third-party crates (see vendor/README.md). Each patch is meant to go upstream.
 [workspace.metadata.cl]
 selection = ["pdfcraft", "pdfcraft-ui-egui", "pdfcraft-web"]
@@ -202,6 +278,7 @@ craft-pdf = { path = "vendor/craft-libs/crates/pdf" }
 craft-pages = { path = "vendor/craft-libs/crates/pages" }
 craft-host = { path = "vendor/craft-libs/crates/host" }
 craft-ui-contract = { path = "vendor/craft-libs/crates/ui-contract" }
+craft-ui-panels = { path = "vendor/craft-libs/crates/ui-panels" }
 craft-ui-canvas = { path = "vendor/craft-libs/crates/ui-canvas" }
 craft-review = { path = "vendor/craft-libs/crates/review" }
 craft-text = { path = "vendor/craft-libs/crates/text" }

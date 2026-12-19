@@ -214,6 +214,9 @@ pub struct AnnotationOverlay<'a> {
     /// The in-flight edit, painted live.
     #[prop]
     live: Option<&'a AnnotationEdit>,
+    /// Whether to draw the corner note marker icon beside commented text markups (default `true`).
+    #[prop]
+    markers: bool,
 }
 
 /// Which bodies the overlay paints.
@@ -239,7 +242,7 @@ impl BodyPaint<'_> {
 impl<'a> AnnotationOverlay<'a> {
     /// An overlay named `label` for `annotations`, with `selected` drawing handles.
     pub fn new(label: impl Into<Label>, annotations: &'a [Annotation], selected: &'a [AnnotationId]) -> Self {
-        AnnotationOverlay { common: Common::new(), annotations, selected, bodies: BodyPaint::All, live: None }.label(label)
+        AnnotationOverlay { common: Common::new(), annotations, selected, bodies: BodyPaint::All, live: None, markers: true }.label(label)
     }
 }
 
@@ -283,7 +286,7 @@ impl Component for AnnotationOverlay<'_> {
         }
         // Markers keep one size on screen, so their side in page units follows the zoom.
         let scale = f64::from((to_screen(Point::new(1.0, 0.0)) - to_screen(Point::ZERO)).length());
-        if scale > 0.0 {
+        if self.markers && scale > 0.0 {
             let icon_side = f64::from(cx.style.icon_side) / scale;
             let room = cx.response.rect;
             let page = space

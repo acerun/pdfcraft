@@ -164,6 +164,25 @@ impl DocView {
         self.view.go_to_fraction(last, 1.0);
     }
 
+    /// Reveal a user-space rectangle without changing zoom, centred vertically while preserving
+    /// the reader's current horizontal scroll offset (so zoomed-in centred pages stay centred when
+    /// clicking comments in the Comments panel).
+    pub(crate) fn reveal_rect_vertical(&mut self, page: usize, rect: [f32; 4], info: &DocInfo) {
+        let page = page.min(self.page_count.saturating_sub(1));
+        self.go_to_page(page);
+        let Some(p) = info.pages.get(page) else { return };
+        if !rect.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let x = rect[0] * 0.5 + rect[2] * 0.5;
+        let y = rect[1] * 0.5 + rect[3] * 0.5;
+        let rotation = self.view.rotation;
+        let mut at = point_of(p.dest_fraction(Some(x), Some(y), rotation), displayed(p, rotation));
+        // NaN on X tells PageView's GoTo::Point to preserve the user's current horizontal offset.
+        at.x = f64::NAN;
+        self.view.go_to_point(page, at, (0.5, 0.5));
+    }
+
     /// Reveal a user-space rectangle without changing zoom, centred where the scroll bounds allow.
     pub(crate) fn reveal_rect(&mut self, page: usize, rect: [f32; 4], info: &DocInfo) {
         let page = page.min(self.page_count.saturating_sub(1));

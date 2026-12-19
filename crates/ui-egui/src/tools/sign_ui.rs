@@ -724,6 +724,7 @@ impl PdfCraftApp {
                 let Some(doc) = self.session.get(new) else { return };
                 let mut view = DocView::new(new, &doc.info, self.view_defaults, self.highlight_fields);
                 view.session.selection_footer_percent = self.selection_footer_percent;
+                view.keep_horizontal_on_search = self.review_layout_default;
                 if self.full_screen() {
                     view.enter_full_screen(self.full_screen_fill);
                 }
@@ -778,6 +779,7 @@ impl PdfCraftApp {
                 let Some(doc) = self.session.get(new) else { return };
                 let mut view = DocView::new(new, &doc.info, self.view_defaults, self.highlight_fields);
                 view.session.selection_footer_percent = self.selection_footer_percent;
+                view.keep_horizontal_on_search = self.review_layout_default;
                 if self.full_screen() {
                     view.enter_full_screen(self.full_screen_fill);
                 }

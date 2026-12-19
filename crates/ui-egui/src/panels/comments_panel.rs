@@ -732,12 +732,44 @@ pub(crate) fn header(
     let cached = ensure_cached(cache, doc, prefs);
     let list = &cached.threads;
     let env = Env::of(ui);
-    // The dock supplies the small Close button immediately after these three actions; reserve one
-    // extra gap so More options never touches Close.
-    let action_width = 4.0 * env.tokens.size.control.sm + 4.0 * env.tokens.space.gap.item;
+    let has_review = doc.shared_review().is_some();
+    // Close Comments lives in the dock header's end slot separated by a divider, so these buttons
+    // fill only the host action cluster using compact icon spacing.
+    let btn_count = if has_review { 5.0 } else { 3.0 };
+    let icon_gap = env.tokens.space.gap.tight;
+    let action_width = btn_count * env.tokens.size.control.sm + (btn_count - 1.0) * icon_gap;
     let room = ui.available_width();
     if room.is_finite() && !ui.is_sizing_pass() && room > action_width {
         ui.add_space(room - action_width);
+    }
+    let prev_gap = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = icon_gap;
+    let mut review_cmd: Option<&'static str> = None;
+    if has_review {
+        let sync = IconButton::new(IconSpec::svg(IconId::new("rotate_cw")))
+            .size(ControlSize::Sm)
+            .label(tl!("Sync comments").to_string())
+            .enabled(enabled("comment.review_check"))
+            .show(ui);
+        if clicked(&sync) {
+            review_cmd = Some("comment.review_check");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_pending = prefs.review_identity().is_some_and(|id| doc.shared_review_pending(&id).total() > 0);
+        #[cfg(target_arch = "wasm32")]
+        let has_pending = false;
+        let publish = IconButton::new(IconSpec::svg(IconId::new("cloud-upload")))
+            .size(ControlSize::Sm)
+            .label(tl!("Publish").to_string())
+            .selected(has_pending)
+            .enabled(enabled("comment.review_publish"))
+            .show(ui);
+        if has_pending {
+            super::comments_filter::paint_active_dot(ui, &publish);
+        }
+        if clicked(&publish) {
+            review_cmd = Some("comment.review_publish");
+        }
     }
     let search = IconButton::new(IconSpec::svg(IconId::new("search")))
         .label(tl!("Search comments").to_string())
@@ -761,6 +793,7 @@ pub(crate) fn header(
     }
     let filter_cmd = super::comments_filter::show(ui, &filter, list, state, doc.comments_hidden(), enabled("comment.hide_all"));
     let more = IconButton::new(IconSpec::svg(IconId::new("more"))).size(ControlSize::Sm).label(tl!("More options").to_string()).show(ui);
+    ui.spacing_mut().item_spacing.x = prev_gap;
     let hide_all = if doc.comments_hidden() { tl!("Show all comments") } else { tl!("Hide all comments") };
     let mut rows = vec![
         Entry::new("comment.hide_all", hide_all.to_string()).enabled(enabled("comment.hide_all")),
@@ -777,7 +810,7 @@ pub(crate) fn header(
     rows.push(Entry::separator());
     rows.push(Entry::new("comment.flatten", tl!("Flatten comments").to_string()).enabled(enabled("comment.flatten")));
     let more_cmd = comments_more_menu(ui, &more, list, state, &rows);
-    filter_cmd.or(more_cmd)
+    review_cmd.or(filter_cmd).or(more_cmd)
 }
 
 #[cfg(test)]

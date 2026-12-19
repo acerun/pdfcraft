@@ -440,33 +440,72 @@ impl DocView {
         self.flash_match(p);
     }
 
-    /// The centre of the current match in page points on its displayed page (from the top-left
-    /// corner, after the view rotation), where the page view's go-to point takes it.
-    fn match_centre(&self) -> Option<Point> {
+    /// Bounding horizontal span `(mx0, mx1)`, displayed page width `dw`, and centre of the current
+    /// match in page points on its displayed page (from the top-left corner, after view rotation),
+    /// where the page view's go-to point takes it.
+    fn match_display_bounds(&self) -> Option<(f64, f64, f64, Point)> {
         let m = self.find.as_ref()?.matches.current_match()?;
         let glyphs = self.session.texts.get(&m.page)?.glyphs.get(m.range.clone())?;
         let [x0, y0, x1, y1] = glyphs.iter().map(|g| g.rect).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
         let &(w, h) = self.page_sizes.get(m.page).filter(|(w, h)| *w > 0.0 && *h > 0.0)?;
         let (w, h) = (f64::from(w), f64::from(h));
-        let cx = (f64::from(x0 + x1) / 2.0).clamp(0.0, w);
-        let cy = (f64::from(y0 + y1) / 2.0).clamp(0.0, h);
+        let (x0, y0, x1, y1) = (f64::from(x0).clamp(0.0, w), f64::from(y0).clamp(0.0, h), f64::from(x1).clamp(0.0, w), f64::from(y1).clamp(0.0, h));
+        let cx = ((x0 + x1) / 2.0).clamp(0.0, w);
+        let cy = ((y0 + y1) / 2.0).clamp(0.0, h);
         // Turned clockwise by the view rotation.
         Some(match self.view.rotation % 360 {
-            90 => Point::new(h - cy, cx),
-            180 => Point::new(w - cx, h - cy),
-            270 => Point::new(cy, w - cx),
-            _ => Point::new(cx, cy),
+            90 => ((h - y1).min(h - y0), (h - y1).max(h - y0), h, Point::new(h - cy, cx)),
+            180 => ((w - x1).min(w - x0), (w - x1).max(w - x0), w, Point::new(w - cx, h - cy)),
+            270 => (y0.min(y1), y0.max(y1), h, Point::new(cy, w - cx)),
+            _ => (x0.min(x1), x0.max(x1), w, Point::new(cx, cy)),
         })
+    }
+
+    /// Whether a match spanning `[mx0, mx1]` on a displayed page of width `dw` already sits inside
+    /// the horizontal viewport at the reader's current horizontal scroll offset.
+    fn match_horizontally_visible(&self, page: usize, mx0: f64, mx1: f64, dw: f64) -> bool {
+        let vp = self.viewport_rect();
+        if !vp.is_positive() || !dw.is_finite() || dw <= 0.0 {
+            return false;
+        }
+        let rot = self.view.rotation % 360;
+        let (page_left, scale) = if let Some(rect) = self.page_screen_rect(page).filter(|r| r.width() > 0.0) {
+            (f64::from(rect.left()), f64::from(rect.width()) / dw)
+        } else if self.view.display == craft::pages::PageDisplay::Single
+            && let Some(placed) = self.session.placed.first().filter(|p| p.rect.width() > 0.0)
+            && let Some(&(pw, ph)) = self.page_sizes.get(placed.page).filter(|(w, h)| *w > 0.0 && *h > 0.0)
+        {
+            let ref_dw = if rot == 90 || rot == 270 { f64::from(ph) } else { f64::from(pw) };
+            let scale = f64::from(placed.rect.width()) / ref_dw;
+            (f64::from(placed.rect.center().x) - dw * scale * 0.5, scale)
+        } else {
+            return false;
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let scx = page_left + 0.5 * (mx0 + mx1) * scale;
+        let vp_l = f64::from(vp.left());
+        let vp_r = f64::from(vp.right());
+        let margin = 8.0_f64.min((vp_r - vp_l) * 0.25);
+        scx >= vp_l + margin && scx <= vp_r - margin
     }
 
     fn flash_match(&mut self, page: usize) {
         // Put the match's centre at the window's centre, as Acrobat does (#3530) and as a /FitR
         // destination's rectangle is: a page wider or taller than the window no longer leaves it
-        // off to one side or near an edge.
+        // off to one side or near an edge. When `keep_horizontal_on_search` is enabled and the
+        // match is already horizontally visible inside the viewport, keep the reader's horizontal
+        // scroll offset steady so centred pages do not jitter left and right across Next/Previous.
         // Finite only: a hostile page's glyphs can span -inf..inf, and NaN survives `clamp`.
-        if let Some(centre) = self.match_centre().filter(|c| c.x.is_finite() && c.y.is_finite()) {
+        if let Some((mx0, mx1, dw, mut centre)) =
+            self.match_display_bounds().filter(|(mx0, mx1, _, c)| mx0.is_finite() && mx1.is_finite() && c.x.is_finite() && c.y.is_finite())
+        {
             if let Some(f) = self.find.as_mut() {
                 f.pending_flash = None;
+            }
+            if self.keep_horizontal_on_search && self.match_horizontally_visible(page, mx0, mx1, dw) {
+                centre.x = f64::NAN;
             }
             self.view.go_to_point(page, centre, (0.5, 0.5));
         } else {

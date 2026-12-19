@@ -332,6 +332,23 @@ fn desktop_review_layout_hides_welcome_docks_bookmarks_left_and_filters_comments
     // Shared Review sync card sits inside the right-hand Comments panel, not over the left canvas.
     let check_btn = h.get_by_label("Check for new comments");
     assert!(check_btn.rect().center().x > 900.0, "Shared Review card is inside the right-hand Comments panel");
+    // Comments header also exposes compact Sync & Publish quick shortcuts, with generous space
+    // between More options and Close Comments so Close is never misclicked.
+    assert!(h.get_by_label("Sync comments").rect().center().x > 900.0);
+    assert!(h.get_by_label("Publish").rect().center().x > 900.0);
+    let more_comments = h.get_by_label("More options").rect();
+    let close_comments = h.get_by_label("Close Comments").rect();
+    assert!(
+        more_comments.right() + 12.0 <= close_comments.left(),
+        "More options ({more_comments:?}) keeps generous separation from Close Comments ({close_comments:?})"
+    );
+    // Bookmarks header keeps Panel menu vertically aligned with and well separated from Close Bookmarks.
+    let bm_menu = h.get_by_label(craft::ui::docking::DockWords::default().panel_menu.as_str()).rect();
+    let bm_close = h.get_by_label("Close Bookmarks").rect();
+    assert!(bm_menu.right() + 12.0 <= bm_close.left(), "Bookmarks panel menu ({bm_menu:?}) keeps clear separation from Close ({bm_close:?})");
+    assert!((bm_menu.center().y - bm_close.center().y).abs() < 4.0, "Bookmarks panel menu and Close share the same vertical centerline");
+    // Column bars above Bookmarks and Comments are hidden (no empty gray strip at top of columns).
+    assert!(h.get_by_label("Expand all bookmarks").rect().top() < 120.0, "Bookmarks header sits near the top without an empty column bar");
 
     // Add two comments (one Accepted, one None) and verify the chip-based filter popover.
     let hl1 = Shape::TextMarkup { kind: Markup::Highlight, quads: vec![[40.0, 650.0, 120.0, 650.0, 40.0, 640.0, 120.0, 640.0]] };
@@ -371,4 +388,81 @@ fn desktop_review_layout_hides_welcome_docks_bookmarks_left_and_filters_comments
 
     assert!(h.query_by_label_contains("Accepted highlight").is_some(), "Accepted comment stays visible");
     assert!(h.query_by_label_contains("Unreviewed highlight").is_none(), "None-status comment is filtered out");
+}
+
+#[test]
+fn search_next_preserves_horizontal_centering_when_match_is_visible() {
+    // Build a 2-page PDF with matches on the left and right sides of the text column.
+    let page1 = "BT /F1 12 Tf 100 700 Td (target left) Tj ET BT /F1 12 Tf 430 400 Td (target right) Tj ET";
+    let page2 = "BT /F1 12 Tf 110 650 Td (target page2) Tj ET";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{page1}\nendstream", page1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{page2}\nendstream", page2.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "search_center.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+
+    // Zoom in slightly wider than the viewport (~135%) and centre horizontally so the whole text
+    // column (x=100..500) is visible while page margins extend past the viewport edges.
+    {
+        let v = &mut h.state_mut().views[0];
+        v.view.fit = pdfcraft_ui_egui::canvas::Fit::None;
+        v.view.zoom = 1.35;
+    }
+    h.run_steps(4);
+    let vp = h.state().views[0].viewport_rect();
+    let page_rect = h.state().views[0].page_screen_rect(0).expect("page 0 placed");
+    assert!(page_rect.width() > vp.width(), "page is wider than viewport so horizontal scrolling is active");
+    let shift = page_rect.center().x - vp.center().x;
+    h.state_mut().views[0].view.offset.0 += f64::from(shift);
+    h.run_steps(4);
+    let centered_offset_x = h.state().views[0].view.offset.0;
+
+    // Search for "target" and wait until all 3 matches across both pages are found.
+    h.state_mut().views[0].open_find();
+    h.state_mut().views[0].find.as_mut().unwrap().query = "target".into();
+    h.state_mut().views[0].rerun_find();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && h.state().views[0].find.as_ref().unwrap().matches.len() < 3 {
+        h.run_steps(2);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 3);
+    h.run_steps(4);
+
+    // Stepping Next across left -> right -> page 2 keeps horizontal scroll centred without jitter.
+    for step in 0..3 {
+        h.state_mut().views[0].find_step(true);
+        h.run_steps(4);
+        let after_x = h.state().views[0].view.offset.0;
+        assert!((after_x - centered_offset_x).abs() < 2.0, "step {step}: horizontal offset shifted from {centered_offset_x} to {after_x}");
+    }
 }

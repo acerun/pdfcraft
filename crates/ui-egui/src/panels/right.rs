@@ -156,7 +156,7 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
         Some(Nav::Flash(p, r)) => {
             let v = &mut app.views[index];
             if let Some(doc) = app.session.get(id) {
-                v.reveal_rect(p, r, &doc.info);
+                v.reveal_rect_vertical(p, r, &doc.info);
             } else {
                 v.go_to_page(p);
             }

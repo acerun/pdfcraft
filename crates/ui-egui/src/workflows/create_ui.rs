@@ -116,6 +116,7 @@ impl PdfCraftApp {
         let info = &self.session.get(id).ok_or_else(|| tl!("the new document could not be opened").to_string())?.info;
         let mut view = crate::DocView::new(id, info, self.view_defaults, self.highlight_fields);
         view.session.selection_footer_percent = self.selection_footer_percent;
+        view.keep_horizontal_on_search = self.review_layout_default;
         // PLAN: assumed `full_screen() -> bool` (pdf-shell-w8)
         if self.full_screen() {
             view.enter_full_screen(self.full_screen_fill);

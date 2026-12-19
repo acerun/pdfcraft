@@ -323,6 +323,9 @@ pub struct DocView {
     pub(crate) lock_offer_dismissed: bool,
     /// Shared-review sync status, folder override, and notice bar state for this tab.
     pub shared_review: crate::SharedReviewViewState,
+    /// When true, Find Next / Previous keeps the reader's horizontal scroll offset steady whenever
+    /// the target match is already horizontally visible inside the viewport.
+    pub keep_horizontal_on_search: bool,
 }
 
 /// What the page body works on: the pages placed this pass, the text selection, and the state of every tool,
@@ -732,6 +735,7 @@ impl DocView {
             redactions_delivered_lineage: Arc::new(Vec::new()),
             lock_offer_dismissed: false,
             shared_review: Default::default(),
+            keep_horizontal_on_search: false,
         }
     }
 
@@ -844,6 +848,7 @@ impl DocView {
         v.scripts_off_noted = self.scripts_off_noted;
         v.full_screen_fill = self.full_screen_fill;
         v.shared_review = self.shared_review.clone();
+        v.keep_horizontal_on_search = self.keep_horizontal_on_search;
         v
     }
 

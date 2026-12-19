@@ -118,6 +118,8 @@ pub(super) fn header(app: &PdfCraftApp, ui: &mut egui::Ui) {
     let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
     let has_nested = doc.is_some_and(|d| d.info.outline.iter().any(|item| !item.children.is_empty()));
     let editable = doc.is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
+    let prev_gap = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
     if has_nested {
         IconButton::command(IconSpec::svg(IconId::new("chevrons-down")), CommandRef::new("bookmark.expand_all")).size(ControlSize::Sm).show(ui);
         IconButton::command(IconSpec::svg(IconId::new("chevrons-up")), CommandRef::new("bookmark.collapse_all")).size(ControlSize::Sm).show(ui);
@@ -125,6 +127,7 @@ pub(super) fn header(app: &PdfCraftApp, ui: &mut egui::Ui) {
     if editable {
         IconButton::command(IconSpec::svg(IconId::new("bookmark-plus")), CommandRef::new("bookmark.add")).size(ControlSize::Sm).show(ui);
     }
+    ui.spacing_mut().item_spacing.x = prev_gap;
 }
 
 /// Opens the groups of `outline` shallower than `level` and closes the others: `usize::MAX` opens every group, `0`

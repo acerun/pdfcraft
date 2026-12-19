@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pdf", "crates/pages", "crates/host", "crates/ui-contract", "crates/ui-canvas", "crates/review", "crates/text"]
+members = ["crates/pdf", "crates/pages", "crates/host", "crates/ui-contract", "crates/ui-panels", "crates/ui-canvas", "crates/review", "crates/text"]
 exclude = ["vendor/hayro", "vendor/hayro-interpret", "vendor/hayro-syntax"]
 
 [workspace.package]

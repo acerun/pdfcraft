@@ -9,25 +9,28 @@
 //! - `Hide All Comments` toggle switch
 //! - Footer with `Clear All` and `Apply` pill button
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use craft::review::ui::annotate::AnnotateWords;
 use craft::review::ui::comments::{CommentsPanelState, CommentsWords};
 use craft::review::{AnnotationKind, CommentFilter, CommentThread, ReviewStatus};
 use craft::theme::Rgba;
-use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
-use craft::ui::display::Divider;
+use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::Env;
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
-const POPOVER_WIDTH: f32 = 286.0;
+const POPOVER_WIDTH: f32 = 268.0;
 const POPOVER_MAX_HEIGHT: f32 = 460.0;
 const CHIP_HEIGHT: f32 = 26.0;
 const CHIP_PAD_X: f32 = 10.0;
 const CHIP_RADIUS: u8 = 5;
 const SWATCH_DIAMETER: f32 = 28.0;
 const SWITCH_SIZE: Vec2 = vec2(36.0, 20.0);
+/// Squared Euclidean sRGB threshold below which two raw comment colours are visually
+/// indistinguishable (e.g. `#FF484A` vs `#FF494B` from PDF/XFDF float rounding) and merge into
+/// one filter swatch. Distance <= 16 keeps distinct palette hues apart while merging near-clones.
+const COLOR_MERGE_DIST_SQ: i32 = 16 * 16;
 
 fn c32(rgba: Rgba) -> Color32 {
     let [r, g, b, a] = rgba.0;
@@ -55,12 +58,69 @@ struct FilterDraft {
     hide_all: bool,
 }
 
+/// Visually clustered comment colour swatch backed by all raw PDF RGB values in that cluster so
+/// near-identical shades (`#FF484A` and `#FF494B`) appear as one swatch and filter together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ColorGroup {
+    swatch: Option<[u8; 3]>,
+    members: Vec<Option<[u8; 3]>>,
+}
+
+fn color_distance_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = i32::from(a[0]) - i32::from(b[0]);
+    let dg = i32::from(a[1]) - i32::from(b[1]);
+    let db = i32::from(a[2]) - i32::from(b[2]);
+    dr * dr + dg * dg + db * db
+}
+
+fn group_colors(counts: HashMap<Option<[u8; 3]>, usize>) -> Vec<ColorGroup> {
+    let mut has_none = false;
+    let mut colored: Vec<([u8; 3], usize)> = Vec::new();
+    for (color, count) in counts {
+        match color {
+            Some(rgb) => colored.push((rgb, count)),
+            None => has_none = true,
+        }
+    }
+    // Seed each cluster with the most frequent raw shade (tie-breaking deterministically by RGB).
+    colored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut groups: Vec<ColorGroup> = Vec::new();
+    for (rgb, _) in colored {
+        let nearest = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, group)| {
+                let rep = group.swatch?;
+                let d2 = color_distance_sq(rep, rgb);
+                (d2 <= COLOR_MERGE_DIST_SQ).then_some((idx, d2))
+            })
+            .min_by_key(|&(_, d2)| d2);
+        if let Some((idx, _)) = nearest {
+            groups[idx].members.push(Some(rgb));
+        } else {
+            groups.push(ColorGroup { swatch: Some(rgb), members: vec![Some(rgb)] });
+        }
+    }
+
+    groups.sort_by(|a, b| match (a.swatch, b.swatch) {
+        (Some(ca), Some(cb)) => color_sort_key(ca).cmp(&color_sort_key(cb)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    if has_none {
+        groups.push(ColorGroup { swatch: None, members: vec![None] });
+    }
+    groups
+}
+
 /// Distinct filterable values collected from the document's comment threads.
 struct Facets {
     statuses: Vec<ReviewStatus>,
     authors: Vec<String>,
     types: Vec<(Option<AnnotationKind>, String)>,
-    colors: Vec<Option<[u8; 3]>>,
+    colors: Vec<ColorGroup>,
 }
 
 impl Facets {
@@ -68,7 +128,7 @@ impl Facets {
         let mut present_statuses = HashSet::new();
         let mut author_set = HashSet::new();
         let mut kind_set = HashSet::new();
-        let mut color_set = HashSet::new();
+        let mut color_counts: HashMap<Option<[u8; 3]>, usize> = HashMap::new();
 
         for thread in threads {
             if thread.statuses.is_empty() {
@@ -81,7 +141,7 @@ impl Facets {
             let author = thread.messages.first().map_or("", |m| m.author.as_str());
             author_set.insert(author.to_owned());
             kind_set.insert(thread.kind);
-            color_set.insert(thread.color);
+            *color_counts.entry(thread.color).or_insert(0) += 1;
         }
 
         // Preserve any status currently allowed by an active filter so the user can always see/deselect it.
@@ -105,14 +165,7 @@ impl Facets {
         let mut types: Vec<(Option<AnnotationKind>, String)> = kind_set.into_iter().map(|k| (k, kind_display_name(words, kinds, k))).collect();
         types.sort_by_cached_key(|a| a.1.to_lowercase());
 
-        let mut colors: Vec<Option<[u8; 3]>> = color_set.into_iter().collect();
-        // Put coloured swatches first in stable order, then `None` (no color) at the end.
-        colors.sort_by(|a, b| match (a, b) {
-            (Some(ca), Some(cb)) => color_sort_key(*ca).cmp(&color_sort_key(*cb)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
+        let colors = group_colors(color_counts);
 
         Self { statuses, authors, types, colors }
     }
@@ -182,7 +235,7 @@ impl FilterDraft {
         let selected_colors = if filter.hidden_colors.is_empty() {
             Vec::new()
         } else {
-            facets.colors.iter().copied().filter(|c| !filter.hidden_colors.contains(c)).collect()
+            facets.colors.iter().filter(|group| group.members.iter().any(|c| !filter.hidden_colors.contains(c))).map(|group| group.swatch).collect()
         };
         Self { selected_checks, selected_statuses, selected_authors, selected_types, selected_colors, hide_all }
     }
@@ -211,7 +264,12 @@ impl FilterDraft {
         let hidden_colors = if self.selected_colors.is_empty() {
             Vec::new()
         } else {
-            facets.colors.iter().copied().filter(|c| !self.selected_colors.contains(c)).collect()
+            facets
+                .colors
+                .iter()
+                .filter(|group| !self.selected_colors.contains(&group.swatch))
+                .flat_map(|group| group.members.iter().copied())
+                .collect()
         };
         CommentFilter { hidden_types, hidden_authors, hidden_statuses, hidden_colors, hidden_checks }
     }
@@ -298,103 +356,111 @@ pub(super) fn show(
     Popover::new(tl!("Filter comments").to_string(), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
         ui.set_min_width(POPOVER_WIDTH);
         ui.set_max_width(POPOVER_WIDTH);
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+        let inner_w = POPOVER_WIDTH - 8.0;
+        let scroll_content_w = inner_w - 8.0;
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
             egui::ScrollArea::vertical().id_salt(opener.id.with("filter-scroll")).max_height(POPOVER_MAX_HEIGHT).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
-                    ui.set_width(POPOVER_WIDTH - 24.0);
+                    // Inner margin inside the ScrollArea keeps top/left focus rings and swatch halos unclipped.
+                    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 4, top: 6, bottom: 6 }).show(ui, |ui| {
+                        ui.set_width(scroll_content_w);
 
-                    // Top row: Checked / Unchecked pills.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        for (marked, label) in [(true, words.checked.as_str()), (false, words.unchecked.as_str())] {
-                            let selected = draft.selected_checks.contains(&marked);
-                            if filter_chip(ui, label, selected, POPOVER_WIDTH - 28.0).clicked() {
-                                toggle_item(&mut draft.selected_checks, marked);
+                        // Top row: Checked / Unchecked pills.
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            for (marked, label) in [(true, words.checked.as_str()), (false, words.unchecked.as_str())] {
+                                let selected = draft.selected_checks.contains(&marked);
+                                if filter_chip(ui, label, selected, scroll_content_w).clicked() {
+                                    toggle_item(&mut draft.selected_checks, marked);
+                                }
+                            }
+                        });
+
+                        // STATUS section.
+                        ui.add_space(8.0);
+                        section_heading(ui, tl!("STATUS"));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for &status in &facets.statuses {
+                                let selected = draft.selected_statuses.contains(&status);
+                                if filter_chip(ui, status_display_name(&words, status), selected, scroll_content_w).clicked() {
+                                    toggle_item(&mut draft.selected_statuses, status);
+                                }
+                            }
+                        });
+
+                        // COMMENT BY section.
+                        if !facets.authors.is_empty() {
+                            ui.add_space(6.0);
+                            section_heading(ui, tl!("COMMENT BY"));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for author in &facets.authors {
+                                    let label = if author.is_empty() { words.unknown_author.as_str() } else { author.as_str() };
+                                    let selected = draft.selected_authors.iter().any(|a| a == author);
+                                    if filter_chip(ui, label, selected, scroll_content_w).clicked() {
+                                        toggle_item(&mut draft.selected_authors, author.clone());
+                                    }
+                                }
+                            });
+                        }
+
+                        // TYPES section.
+                        if !facets.types.is_empty() {
+                            ui.add_space(6.0);
+                            section_heading(ui, tl!("TYPES"));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (kind, label) in &facets.types {
+                                    let selected = draft.selected_types.contains(kind);
+                                    if filter_chip(ui, label, selected, scroll_content_w).clicked() {
+                                        toggle_item(&mut draft.selected_types, *kind);
+                                    }
+                                }
+                            });
+                        }
+
+                        // COLOR section.
+                        if !facets.colors.is_empty() {
+                            ui.add_space(6.0);
+                            section_heading(ui, tl!("COLOR"));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                for group in &facets.colors {
+                                    let selected = draft.selected_colors.contains(&group.swatch);
+                                    let name = color_accessible_name(&words, group.swatch);
+                                    if color_swatch_circle(ui, group.swatch, &name, selected).clicked() {
+                                        toggle_item(&mut draft.selected_colors, group.swatch);
+                                    }
+                                }
+                            });
+                        }
+
+                        // Hide All Comments toggle row.
+                        if can_hide_all {
+                            ui.add_space(8.0);
+                            if hide_all_switch_row(ui, tl!("Hide All Comments"), draft.hide_all) {
+                                draft.hide_all = !draft.hide_all;
                             }
                         }
                     });
-
-                    // STATUS section.
-                    ui.add_space(4.0);
-                    section_heading(ui, tl!("STATUS"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for &status in &facets.statuses {
-                            let selected = draft.selected_statuses.contains(&status);
-                            if filter_chip(ui, status_display_name(&words, status), selected, POPOVER_WIDTH - 28.0).clicked() {
-                                toggle_item(&mut draft.selected_statuses, status);
-                            }
-                        }
-                    });
-
-                    // COMMENT BY section.
-                    if !facets.authors.is_empty() {
-                        ui.add_space(4.0);
-                        section_heading(ui, tl!("COMMENT BY"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for author in &facets.authors {
-                                let label = if author.is_empty() { words.unknown_author.as_str() } else { author.as_str() };
-                                let selected = draft.selected_authors.iter().any(|a| a == author);
-                                if filter_chip(ui, label, selected, POPOVER_WIDTH - 28.0).clicked() {
-                                    toggle_item(&mut draft.selected_authors, author.clone());
-                                }
-                            }
-                        });
-                    }
-
-                    // TYPES section.
-                    if !facets.types.is_empty() {
-                        ui.add_space(4.0);
-                        section_heading(ui, tl!("TYPES"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for (kind, label) in &facets.types {
-                                let selected = draft.selected_types.contains(kind);
-                                if filter_chip(ui, label, selected, POPOVER_WIDTH - 28.0).clicked() {
-                                    toggle_item(&mut draft.selected_types, *kind);
-                                }
-                            }
-                        });
-                    }
-
-                    // COLOR section.
-                    if !facets.colors.is_empty() {
-                        ui.add_space(4.0);
-                        section_heading(ui, tl!("COLOR"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                            for &color in &facets.colors {
-                                let selected = draft.selected_colors.contains(&color);
-                                let name = color_accessible_name(&words, color);
-                                if color_swatch_circle(ui, color, &name, selected).clicked() {
-                                    toggle_item(&mut draft.selected_colors, color);
-                                }
-                            }
-                        });
-                    }
-
-                    // Hide All Comments toggle row.
-                    if can_hide_all {
-                        ui.add_space(6.0);
-                        if hide_all_switch_row(ui, tl!("Hide All Comments"), draft.hide_all) {
-                            draft.hide_all = !draft.hide_all;
-                        }
-                    }
                 },
             );
 
-            ui.add_space(6.0);
-            Divider::horizontal().show(ui);
+            ui.add_space(4.0);
+            let (div_rect, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+            if ui.is_rect_visible(div_rect) {
+                ui.painter().hline(div_rect.x_range(), div_rect.center().y, Stroke::new(1.0, c32(env.tokens.color.line.border)));
+            }
             ui.add_space(6.0);
 
             // Footer: Clear All (left) and Apply pill (right).
             let can_clear = draft.is_any_selected() || state.filter.is_active() || comments_hidden;
             let dirty = draft != baseline || draft.to_filter(&facets) != state.filter || draft.hide_all != comments_hidden;
             ui.horizontal(|ui| {
-                ui.set_width(POPOVER_WIDTH - 24.0);
+                ui.set_width(inner_w);
                 if clear_all_button(ui, tl!("Clear All"), can_clear).clicked() && can_clear {
                     clear_now = true;
                 }
@@ -448,11 +514,11 @@ fn filter_chip(ui: &mut Ui, label: &str, selected: bool, max_width: f32) -> Resp
     let tokens = &env.tokens.color;
     let font = FontId::proportional(12.5);
     let max_text_w = (max_width - 2.0 * CHIP_PAD_X).max(40.0);
-    let galley = ui.painter().layout(label.to_owned(), font.clone(), Color32::WHITE, max_text_w);
+    let galley = ui.painter().layout(label.to_owned(), font.clone(), Color32::PLACEHOLDER, max_text_w);
     let clipped = galley.rect.height() > CHIP_HEIGHT;
     let display_galley = if clipped {
         // Single-line truncated display; full label appears in the hover tooltip.
-        let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, Color32::WHITE));
+        let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, Color32::PLACEHOLDER));
         job.wrap = egui::text::TextWrapping { max_width: max_text_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         ui.fonts_mut(|f| f.layout_job(job))
     } else {
@@ -599,7 +665,7 @@ fn clear_all_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let env = Env::of(ui);
     let tokens = &env.tokens.color;
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 8.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
@@ -623,12 +689,12 @@ fn apply_pill_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let env = Env::of(ui);
     let tokens = &env.tokens.color;
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let size = vec2((galley.size().x + 28.0).max(72.0), 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
-        let (fill, text_color) = if enabled {
+        let (fill, border, text_color) = if enabled {
             let bg = if resp.is_pointer_button_down_on() {
                 c32(tokens.accent.strong_pressed)
             } else if resp.hovered() {
@@ -636,12 +702,12 @@ fn apply_pill_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             } else {
                 c32(tokens.accent.strong)
             };
-            (bg, c32(tokens.text.on_strong))
+            (bg, bg, c32(tokens.text.on_strong))
         } else {
-            (c32(tokens.state.disabled_fill), c32(tokens.text.disabled))
+            (c32(tokens.state.disabled_fill), c32(tokens.line.border), c32(tokens.text.disabled))
         };
         let radius = CornerRadius::same(15);
-        ui.painter().rect_filled(rect, radius, fill);
+        ui.painter().rect(rect, radius, fill, Stroke::new(1.0, border), StrokeKind::Inside);
         if resp.has_focus() && enabled {
             ui.painter().rect_stroke(rect.expand(1.5), CornerRadius::same(16), Stroke::new(2.0, c32(tokens.line.focus)), StrokeKind::Outside);
         }
@@ -691,7 +757,10 @@ mod tests {
             statuses: vec![ReviewStatus::None, ReviewStatus::Accepted],
             authors: vec!["Alice".into(), "Bob".into()],
             types: vec![(Some(AnnotationKind::Highlight), "Highlight".into()), (Some(AnnotationKind::Note), "Note".into())],
-            colors: vec![Some([56, 152, 255]), Some([255, 209, 0])],
+            colors: vec![
+                ColorGroup { swatch: Some([56, 152, 255]), members: vec![Some([56, 152, 255])] },
+                ColorGroup { swatch: Some([255, 209, 0]), members: vec![Some([255, 209, 0])] },
+            ],
         };
 
         // Empty draft => unrestricted filter showing every thread.
@@ -722,5 +791,34 @@ mod tests {
         draft.clear();
         assert!(!draft.is_any_selected());
         assert!(!draft.to_filter(&facets).is_active());
+    }
+
+    #[test]
+    fn near_identical_colors_merge_into_one_swatch_and_filter_together() {
+        let mut counts = HashMap::new();
+        counts.insert(Some([255, 72, 74]), 10);
+        counts.insert(Some([255, 73, 75]), 4);
+        counts.insert(Some([255, 209, 0]), 8);
+        counts.insert(Some([60, 169, 255]), 3);
+        let groups = group_colors(counts);
+        assert_eq!(groups.len(), 3, "near-identical reds merge into a single swatch");
+        let red_group = groups.iter().find(|g| g.swatch == Some([255, 72, 74])).expect("dominant red kept as swatch");
+        assert!(red_group.members.contains(&Some([255, 72, 74])));
+        assert!(red_group.members.contains(&Some([255, 73, 75])));
+
+        let facets = Facets { statuses: Vec::new(), authors: Vec::new(), types: Vec::new(), colors: groups };
+        let mut draft = FilterDraft::default();
+        toggle_item(&mut draft.selected_colors, Some([255, 209, 0]));
+        let filter = draft.to_filter(&facets);
+        assert!(filter.hidden_colors.contains(&Some([255, 72, 74])));
+        assert!(filter.hidden_colors.contains(&Some([255, 73, 75])));
+        assert!(!filter.hidden_colors.contains(&Some([255, 209, 0])));
+
+        let mut red_only = FilterDraft::default();
+        toggle_item(&mut red_only.selected_colors, Some([255, 72, 74]));
+        let red_filter = red_only.to_filter(&facets);
+        assert!(!red_filter.hidden_colors.contains(&Some([255, 72, 74])));
+        assert!(!red_filter.hidden_colors.contains(&Some([255, 73, 75])));
+        assert!(red_filter.hidden_colors.contains(&Some([255, 209, 0])));
     }
 }
