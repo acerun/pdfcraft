@@ -67,7 +67,8 @@ fn kind_of(id: &str) -> CommandKind {
         | "view.side_panel"
         | "view.tools_pane"
         | "view.split"
-        | "view.rulers" => CommandKind::Toggle,
+        | "view.rulers"
+        | "view.watermarks" => CommandKind::Toggle,
         _ => CommandKind::Command,
     }
 }
@@ -244,6 +245,7 @@ fn doc_flags(doc: Option<&pdfcraft_engine::Document>) -> u32 {
         d.is_signed(),
         d.shared_review().is_some(),
         d.comments_hidden(),
+        d.watermarks_hidden(),
         d.dirty,
     ])
 }
@@ -442,6 +444,7 @@ fn checked(app: &PdfCraftApp, command: &CommandRef) -> Option<bool> {
         "view.full_screen_with_menu_bar" => app.screen_mode == craft::ui::shell::ScreenMode::FullScreenWithMenuBar,
         "view.read_mode" => app.mode == Mode::Read,
         "view.rulers" => app.show_rulers,
+        "view.watermarks" => app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| !d.watermarks_hidden()),
         "view.side_panel" => app.right().is_some(),
         "view.tools_pane" => app.left_open(),
         "view.split" => app.panes.split.is_some(),

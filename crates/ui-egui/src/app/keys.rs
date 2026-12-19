@@ -17,6 +17,16 @@ impl PdfCraftApp {
         if cancel {
             self.escape(ctx);
         }
+        // Mouse Back / Forward side buttons navigate view history just like Alt+Left / Alt+Right.
+        if !self.covers_pages() {
+            let (back, forward) =
+                ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+            if back {
+                let _ = self.execute(ctx, "view.previous_view");
+            } else if forward {
+                let _ = self.execute(ctx, "view.next_view");
+            }
+        }
     }
 
     /// The app's one Escape arm, run once after the tool host has taken Escape: it ends Select All

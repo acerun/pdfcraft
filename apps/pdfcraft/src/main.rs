@@ -793,9 +793,11 @@ fn app_creator<'a>(
         // - Disable official update checks/prompts and hide welcome/community chrome.
         // - Use the reading & review dock layout (Bookmarks on the left without a rail strip,
         //   Comments on the right).
+        // - Hide PDF watermarks by default for clean reading and text copy-paste.
         app.updates_enabled = false;
         app.show_brand_welcome = false;
         app.review_layout_default = true;
+        app.hide_watermarks_default = true;
         let settings = initial_settings.try_borrow_mut().ok().and_then(|mut slot| slot.take()).unwrap_or_else(pdfcraft_ui_egui::settings::open);
         app.apply_settings(settings.get());
         app.attach_settings(settings);

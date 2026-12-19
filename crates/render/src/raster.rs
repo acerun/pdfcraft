@@ -70,6 +70,9 @@ pub struct RenderConfig {
     pub layers: Arc<Vec<(i32, i32, bool)>>,
     /// View ▸ Hide all comments: markup annotations aren't drawn (fields and links still are).
     pub hide_comments: bool,
+    /// View ▸ Show watermarks (off = hidden): omit PDF watermarks from rendering and text
+    /// extraction so copying and searching body text is unobstructed.
+    pub hide_watermarks: bool,
     /// Annotations shown or hidden for viewing in place of their Hidden and NoView flags (object
     /// number, generation, shown): fields a document's page actions and timers showed or hid
     /// (an animation's frames). Display only; the document never changes.
@@ -129,6 +132,7 @@ impl RenderConfig {
             ocg_overrides: self.layers.clone(),
             view_auto_state: !self.for_print,
             hide_comments: self.hide_comments,
+            hide_watermarks: self.hide_watermarks,
             annotation_overrides: self.annotations.clone(),
             appearance_overrides: self.appearances.clone(),
             font_resolver: Arc::new(move |query| {
@@ -478,12 +482,13 @@ pub(crate) fn render_page<'a>(
     let print = req.tag & PRINT_TAG != 0;
     let print_layers = config.print_layers.as_ref().filter(|_| print);
     let live = !settings.annotation_overrides.is_empty() || !settings.appearance_overrides.is_empty();
-    let settings = if print && (config.system_fonts || print_layers.is_some() || live) {
+    let settings = if print && (config.system_fonts || print_layers.is_some() || live || settings.hide_watermarks) {
         print_settings = InterpreterSettings {
             font_resolver: RenderConfig { system_fonts: false, ..config.clone() }.settings().font_resolver,
             ocg_overrides: print_layers.cloned().unwrap_or_else(|| settings.ocg_overrides.clone()),
             annotation_overrides: Arc::default(),
             appearance_overrides: Arc::default(),
+            hide_watermarks: false,
             ..settings.clone()
         };
         &print_settings

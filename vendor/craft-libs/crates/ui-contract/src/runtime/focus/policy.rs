@@ -584,11 +584,12 @@ impl KeyUse {
         self.chrome_key && matches!(self.owner, OwnerClass::Text)
     }
 
-    /// Whether the focused component keeps an arrow pressed with `mods` (`nudge_mods`). A component that takes the
-    /// arrows as nudges (a canvas) keeps every one while it has the focus; its `nudge_mods` speak for the window with
-    /// nothing focused.
+    /// Whether the focused component keeps an arrow pressed with `mods` (`nudge_mods`).
+    /// Components whose arrows are nudges (a document canvas) declare the modifiers they act on in
+    /// `nudge_mods` so undeclared chords such as Alt+Left / Alt+Right (view history) reach the
+    /// app's shortcuts even while the canvas holds focus.
     pub const fn keeps_arrow_mods(&self, mods: Mods) -> bool {
-        self.nudge || self.nudge_mods.contains(mods)
+        self.nudge_mods.contains(mods)
     }
 
     /// Whether the component claims `chord`.

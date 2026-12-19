@@ -251,7 +251,7 @@ impl CommentTool {
             Self::PolyLine => "spline",
             Self::Cloud => "cloud",
             Self::Callout => "message-square-quote",
-            Self::Caret => "message-square-text",
+            Self::Caret => "text-cursor-input",
             Self::ReplaceText => "replace",
             Self::Attach => "paperclip",
             Self::Eraser => "eraser",

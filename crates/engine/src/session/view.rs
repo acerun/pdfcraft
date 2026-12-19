@@ -344,6 +344,19 @@ impl Session {
         true
     }
 
+    /// Hide or show PDF watermarks for viewing and text extraction. Returns whether anything
+    /// changed; callers must drop cached rasters, text, and search results for the document.
+    pub fn set_hide_watermarks(&mut self, id: DocId, hide: bool) -> bool {
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return false };
+        if doc.config.hide_watermarks == hide {
+            return false;
+        }
+        doc.config.hide_watermarks = hide;
+        doc.generation += 1;
+        doc.record_impact(EditImpact::all());
+        true
+    }
+
     /// Set the document's reading colours (Acrobat's Replace Document Colors). Returns whether
     /// anything changed; callers must drop cached rasters and text for the document.
     pub fn set_reading_colors(&mut self, id: DocId, colors: ReadingColors) -> bool {

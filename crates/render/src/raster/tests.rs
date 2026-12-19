@@ -2752,6 +2752,74 @@ trailer << /Root 1 0 R >>
     assert_eq!(px(&hidden, 20, 80), vec![255, 0, 0, 255], "fields stay");
 }
 
+#[test]
+fn hiding_watermarks_suppresses_rendering_and_text_extraction() {
+    let stream = concat!(
+        "0 g BT /F1 12 Tf 40 700 Td (BODY_TEXT) Tj ET\n",
+        "0 g BT /F1 10 Tf 0 1 -1 0 500 500 Tm (REG_FIELD) Tj ET\n",
+        "/Artifact << /Type /Pagination /Subtype /Watermark >> BDC\n",
+        "0 g BT /F1 18 Tf 40 600 Td (ARTIFACT_WM) Tj ET\n",
+        "EMC\n",
+        "/OC /OC1 BDC\n",
+        "0 g BT /F1 18 Tf 40 500 Td (LAYER_WM) Tj ET\n",
+        "EMC\n",
+        "0.8 g BT /F1 42 Tf 0.707 0.707 -0.707 0.707 120 200 Tm (Yuntu Microelectronics) Tj ET\n",
+    );
+    let ap_stream = "0 1 0 rg 0 0 40 40 re f";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /BaseState /ON >> >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [7 0 R] /Resources << /Font << /F1 5 0 R >> /Properties << /OC1 6 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /OCG /Name (Watermark Layer) >>".to_string(),
+        "<< /Type /Annot /Subtype /Watermark /F 4 /Rect [20 20 60 60] /AP << /N 8 0 R >> >>".to_string(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Length {} >>\nstream\n{ap_stream}\nendstream", ap_stream.len()),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+    let extract = |hide: bool| {
+        let mut r = PageRenderer::new(Arc::new(pdf.clone()), RenderConfig { hide_watermarks: hide, ..RenderConfig::default() });
+        let out = r.render(RenderRequest { page: 0, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, ..Default::default() });
+        out.text.expect("text").glyphs.iter().map(|g| g.text.as_str()).collect::<String>()
+    };
+    let render = |hide: bool| {
+        let mut r = PageRenderer::new(Arc::new(pdf.clone()), RenderConfig { hide_watermarks: hide, ..RenderConfig::default() });
+        r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 0, ..Default::default() })
+    };
+    let px = |p: &RenderedPage, x: u32, y: u32| p.rgba[((y * p.width + x) * 4) as usize..][..4].to_vec();
+
+    let shown_text = extract(false);
+    assert!(shown_text.contains("BODY_TEXT"), "{shown_text}");
+    assert!(shown_text.contains("REG_FIELD"), "{shown_text}");
+    assert!(shown_text.contains("ARTIFACT_WM"), "{shown_text}");
+    assert!(shown_text.contains("LAYER_WM"), "{shown_text}");
+    assert!(shown_text.contains("Yuntu"), "{shown_text}");
+
+    let hidden_text = extract(true);
+    assert!(hidden_text.contains("BODY_TEXT"), "body text preserved: {hidden_text}");
+    assert!(hidden_text.contains("REG_FIELD"), "90-degree table label preserved: {hidden_text}");
+    assert!(!hidden_text.contains("ARTIFACT_WM"), "artifact watermark omitted: {hidden_text}");
+    assert!(!hidden_text.contains("LAYER_WM"), "OCG watermark omitted: {hidden_text}");
+    assert!(!hidden_text.contains("Yuntu"), "diagonal light watermark omitted: {hidden_text}");
+
+    let shown_img = render(false);
+    assert_eq!(px(&shown_img, 40, 792 - 40), vec![0, 255, 0, 255], "watermark annotation renders when shown");
+    let hidden_img = render(true);
+    assert_eq!(px(&hidden_img, 40, 792 - 40), vec![255, 255, 255, 255], "watermark annotation hidden when hide_watermarks is true");
+}
+
 /// The viewer's overrides (patches 105 and 106) show a hidden widget, hide a shown one and draw
 /// one with another form, by object; an entry of `/Annots` that isn't a dictionary is skipped.
 #[test]

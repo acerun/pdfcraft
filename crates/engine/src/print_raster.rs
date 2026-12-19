@@ -21,8 +21,10 @@ pub fn rasterize(doc: &Document, pages: &[usize], raster: &Raster, content: Cont
     let dpi = raster.dpi.clamp(72.0, 600.0);
     let src = doc.export_source();
     let mut config = src.config.clone();
-    // The copy below holds only what prints, so the viewer's own comment hiding plays no part.
+    // The copy below holds only what prints, so the viewer's own comment and watermark hiding
+    // play no part.
     config.hide_comments = false;
+    config.hide_watermarks = false;
     // Printing is not the View event: a layer the auto state turns off on screen keeps its
     // configured state on paper, as in a print that goes out as vectors.
     config.for_print = true;

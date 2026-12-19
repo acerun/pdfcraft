@@ -71,6 +71,27 @@ Cargo stores custom-profile artifacts separately under `target/low-disk`. Switch
 normal and low-disk profiles can therefore leave both sets of artifacts on disk. To remove only
 the low-disk artifacts, run `cargo clean --profile low-disk`.
 
+## Distribution profile (Windows self-contained build)
+
+To build a standalone Windows x64 `pdfcraft.exe` that requires no Visual C++ redistributable
+(`VCRUNTIME140.dll`) and reduces binary size without slowing down reading or commenting, use the
+`dist` profile with target-scoped static CRT and MSVC COMDAT folding:
+
+```powershell
+Get-Process pdfcraft -ErrorAction SilentlyContinue | Stop-Process -Force
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static -C link-arg=/OPT:REF -C link-arg=/OPT:ICF'
+$env:PDFCRAFT_REQUIRE_WINRES = '1'
+cargo build --profile dist --locked -p pdfcraft --target x86_64-pc-windows-msvc
+```
+
+The resulting GUI binary is written to `target/x86_64-pc-windows-msvc/dist/pdfcraft.exe`
+(~134 MiB; `.pdb` is not needed for distribution). `[profile.dist]` in `Cargo.toml` compiles cold
+UI and import/export crates at `opt-level = "s"` while pinning 32 Read & Comment Review hot-path
+crates at `opt-level = 3`, using `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and
+`debug = false`. Do not enable `panic = "abort"` (required `catch_unwind` guards live in
+`crates/engine/src/doc_state.rs` and `crates/ui-egui/src/frame_guard.rs`) and avoid `lto = "fat"`
+on 16 GB machines (fat LTO exceeds 12 GB private memory and swaps heavily).
+
 Building PdfCraft requires Rust 1.95 or later: the UI crate and its `egui` and `craft-ui`
 dependencies need it, and the workspace `rust-version` states the same minimum.
 

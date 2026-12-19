@@ -400,13 +400,16 @@ impl Session {
         let at = self.docs.iter().position(|d| d.id == new_id).ok_or_else(|| OpenError::Invalid("the new version was not kept".into()))?;
         let mut doc = self.docs.remove(at);
         doc.id = id;
-        // How the document is shown is the reader's, not the file's: reading colours and hidden
-        // comments stay as they were (#3443).
+        // How the document is shown is the reader's, not the file's: reading colours, hidden
+        // comments, and watermark visibility stay as they were (#3443).
         if let Some(old_doc) = self.docs.get(old)
-            && (doc.config.reading_colors != old_doc.config.reading_colors || doc.config.hide_comments != old_doc.config.hide_comments)
+            && (doc.config.reading_colors != old_doc.config.reading_colors
+                || doc.config.hide_comments != old_doc.config.hide_comments
+                || doc.config.hide_watermarks != old_doc.config.hide_watermarks)
         {
             doc.config.reading_colors = old_doc.config.reading_colors;
             doc.config.hide_comments = old_doc.config.hide_comments;
+            doc.config.hide_watermarks = old_doc.config.hide_watermarks;
         }
         // Caches keyed by the edit generation (edit lines, images, measurements) must see a new one.
         doc.recent_impacts_base = generation;

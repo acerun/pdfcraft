@@ -912,6 +912,11 @@ impl Document {
         self.config.hide_comments
     }
 
+    /// Whether watermarks are hidden from viewing and text extraction.
+    pub fn watermarks_hidden(&self) -> bool {
+        self.config.hide_watermarks
+    }
+
     /// Whether `Edit::DeleteAnnotation` would delete the annotation at `(page, index)`: the
     /// engine's own check (it, and every reply that would go with it, unlocked), for a Delete
     /// command to ask before it is offered.

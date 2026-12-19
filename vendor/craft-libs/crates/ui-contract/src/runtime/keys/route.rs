@@ -1130,7 +1130,7 @@ fn press_route(ctx: &Context, os: Os, rec: &StopRec, press: &Press, driven: Opti
         None if press.key == Key::Tab && press.mods == Mods::SHIFT && stop.keys.keep == focus::KeepKeys::Tab && stop.keys.is_document_editor() => {
             PressRoute::Intent(Intent::BackTab)
         }
-        None if stop.role.nudge => nudge_of(press).map_or(PressRoute::Free, PressRoute::Nudge),
+        None if stop.role.nudge && stop.keys.keeps_arrow_mods(press.mods) => nudge_of(press).map_or(PressRoute::Free, PressRoute::Nudge),
         None => PressRoute::Free,
     }
 }

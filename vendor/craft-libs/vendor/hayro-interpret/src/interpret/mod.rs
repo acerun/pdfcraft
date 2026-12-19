@@ -114,6 +114,11 @@ pub struct InterpreterSettings {
     /// PdfCraft patch: hide comments (markup annotations) but keep form fields (`/Widget`)
     /// and links, for the viewer's "Hide all comments".
     pub hide_comments: bool,
+    /// PdfCraft patch: hide PDF watermarks (Watermark annotations, marked-content
+    /// `/Watermark` / `/Artifact << /Subtype /Watermark >>` / `/PCMark /Watermark`,
+    /// watermark OCG layers, watermark Form XObjects, and untagged diagonal translucent
+    /// or light-tinted watermark text) from both rendering and text extraction.
+    pub hide_watermarks: bool,
     /// PdfCraft patch: viewer overrides for optional content groups (object number, generation,
     /// visible), applied on top of the document's default configuration (Layers panel toggles).
     pub ocg_overrides: Arc<Vec<(i32, i32, bool)>>,
@@ -174,6 +179,7 @@ impl Default for InterpreterSettings {
             extended_warning_sink: Arc::new(|_| {}),
             render_annotations: true,
             hide_comments: false,
+            hide_watermarks: false,
             ocg_overrides: Arc::new(Vec::new()),
             view_auto_state: true,
             annotation_overrides: Arc::new(Vec::new()),
@@ -306,6 +312,10 @@ pub fn interpret_page<'a>(
                 && annot.get::<Dict<'_>>(IRT).is_some()
                 && annot.get::<hayro_syntax::object::Name<'_>>(RT).as_deref() != Some(b"Group")
             {
+                continue;
+            }
+            // PdfCraft patch: hide Watermark annotations when watermark hiding is enabled.
+            if context.settings.hide_watermarks && subtype.as_deref() == Some(b"Watermark") {
                 continue;
             }
             // PdfCraft patch: "Hide all comments" keeps widgets and links.
@@ -909,45 +919,55 @@ fn interpret_window<'a>(
                 // 1. A Name that references an entry in the Resources/Properties dictionary
                 // 2. An inline dictionary with an OC key
 
+                let props_dict = dict_or_stream(bdc.1)
+                    .map(|(props, _)| props.clone())
+                    .or_else(|| {
+                        let name = bdc.1.clone().into_name()?;
+                        resources.properties.get::<Dict<'_>>(name)
+                    });
                 let mcid = dict_or_stream(bdc.1).and_then(|(props, _)| props.get::<i32>(MCID));
 
-                let oc = bdc
-                    .1
-                    .clone()
-                    .into_name()
-                    .and_then(|name| {
-                        let r = resources.properties.get_ref(name.as_ref())?;
-                        let d = resources
-                            .properties
-                            .get::<Dict<'_>>(name)
-                            .unwrap_or_default();
-                        Some((d, r))
-                    })
-                    .or_else(|| {
-                        let (props, _) = dict_or_stream(bdc.1)?;
-                        let r = props.get_ref(OC)?;
-                        let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
-                        Some((d, r))
-                    });
+                let is_watermark_mc = context.settings.hide_watermarks
+                    && (is_watermark_name(bdc.0.as_ref())
+                        || props_dict.as_ref().is_some_and(dict_is_watermark_props));
 
-                if let Some((dict, oc_ref)) = oc {
-                    context.ocg_state.begin_ocg(&dict, oc_ref.into());
+                if is_watermark_mc {
+                    context.ocg_state.begin_hidden_marked_content();
                 } else {
-                    context.ocg_state.begin_marked_content();
+                    let oc = bdc
+                        .1
+                        .clone()
+                        .into_name()
+                        .and_then(|name| {
+                            let r = resources.properties.get_ref(name.as_ref())?;
+                            let d = resources
+                                .properties
+                                .get::<Dict<'_>>(name)
+                                .unwrap_or_default();
+                            Some((d, r))
+                        })
+                        .or_else(|| {
+                            let (props, _) = dict_or_stream(bdc.1)?;
+                            let r = props.get_ref(OC)?;
+                            let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
+                            Some((d, r))
+                        });
+
+                    if let Some((dict, oc_ref)) = oc {
+                        context.ocg_state.begin_ocg(&dict, oc_ref.into());
+                    } else {
+                        context.ocg_state.begin_marked_content();
+                    }
                 }
 
                 device.begin_marked_content(bdc.0, mcid);
 
                 // PdfCraft patch (25): hand the device the sequence's `/ActualText`, from an inline
                 // property list or one named in the resources' `/Properties`.
-                let actual = dict_or_stream(bdc.1)
-                    .map(|(props, _)| props.clone())
-                    .or_else(|| {
-                        let name = bdc.1.clone().into_name()?;
-                        resources.properties.get::<Dict<'_>>(name)
-                    })
-                    .and_then(|props| props.get::<hayro_syntax::object::String<'_>>(ACTUAL_TEXT));
-                if let Some(text) = actual {
+                if context.ocg_state.is_visible()
+                    && let Some(text) = props_dict
+                        .and_then(|props| props.get::<hayro_syntax::object::String<'_>>(ACTUAL_TEXT))
+                {
                     device.actual_text(text.as_bytes());
                 }
             }
@@ -958,7 +978,11 @@ fn interpret_window<'a>(
             }
             TypedInstruction::MarkedContentPoint(_) => {}
             TypedInstruction::BeginMarkedContent(bmc) => {
-                context.ocg_state.begin_marked_content();
+                if context.settings.hide_watermarks && is_watermark_name(bmc.0.as_ref()) {
+                    context.ocg_state.begin_hidden_marked_content();
+                } else {
+                    context.ocg_state.begin_marked_content();
+                }
                 device.begin_marked_content(bmc.0, None);
             }
             TypedInstruction::BeginText(_) => {
@@ -1080,6 +1104,11 @@ fn interpret_window<'a>(
             }
             TypedInstruction::ShapeGlyph(_) => {}
             TypedInstruction::XObject(x) => {
+                if context.settings.hide_watermarks
+                    && bytes_contain_watermark_ascii(x.0.as_ref())
+                {
+                    continue;
+                }
                 let cache = context.interpreter_cache.object_cache.clone();
                 // PdfCraft patch: decoded images are cached per quality (preview or final).
                 let decoded_cache = context
@@ -1301,4 +1330,26 @@ fn interpret_content<'a>(
     if crate::color::take_color_fallback() {
         (context.settings.extended_warning_sink)(ExtendedWarning::ColorFallback);
     }
+}
+
+pub(crate) fn is_watermark_name(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"Watermark")
+}
+
+pub(crate) fn bytes_contain_watermark_ascii(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"watermark";
+    bytes
+        .windows(NEEDLE.len())
+        .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
+fn dict_is_watermark_props(dict: &Dict<'_>) -> bool {
+    dict.get::<hayro_syntax::object::Name<'_>>(SUBTYPE)
+        .is_some_and(|n| is_watermark_name(n.as_ref()))
+        || dict
+            .get::<hayro_syntax::object::Name<'_>>(b"Type")
+            .is_some_and(|n| is_watermark_name(n.as_ref()))
+        || dict
+            .get::<hayro_syntax::object::Name<'_>>(b"PCMark")
+            .is_some_and(|n| is_watermark_name(n.as_ref()))
 }

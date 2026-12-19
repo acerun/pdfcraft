@@ -724,6 +724,18 @@ impl PdfCraftApp {
             "view.full_screen_with_menu_bar" => self.toggle_full_screen_with_menu_bar(),
             "view.read_mode" => self.switch_mode(ctx, if self.mode == Mode::Read { Mode::AllTools } else { Mode::Read }, false),
             "view.rulers" => self.show_rulers = !self.show_rulers,
+            "view.watermarks" => {
+                if let Some(id) = active.and_then(|i| self.views.get(i)).map(|v| v.id) {
+                    let hide = !self.session.get(id).is_some_and(|d| d.watermarks_hidden());
+                    if self.session.set_hide_watermarks(id, hide) {
+                        for view in &mut self.views {
+                            if view.id == id {
+                                view.invalidate_content();
+                            }
+                        }
+                    }
+                }
+            }
             "view.split" => self.toggle_split(ctx),
             crate::viewer_prefs::TOGGLE => self.toggle_interface(),
             "view.previous_view" | "view.next_view" => {

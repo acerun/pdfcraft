@@ -117,13 +117,45 @@ fn current_tool(app: &PdfCraftApp) -> String {
     }
 }
 
+/// Direct 1-click comment tool slots shown on the floating Toolbar in reading & review mode
+/// (exposing Underline, Strikethrough, Replace text, Insert text at cursor, and Text box directly
+/// alongside Note, Highlight, and Draw/Shapes without digging into nested flyouts).
+const REVIEW_COMMENT_SLOTS: &[&[comments::CommentTool]] = &[
+    &[comments::CommentTool::Note, comments::CommentTool::Attach],
+    &[comments::CommentTool::Highlight, comments::CommentTool::FreehandHighlight],
+    &[comments::CommentTool::Underline, comments::CommentTool::Squiggly],
+    &[comments::CommentTool::StrikeOut],
+    &[comments::CommentTool::ReplaceText],
+    &[comments::CommentTool::Caret],
+    &[comments::CommentTool::TextBox, comments::CommentTool::Callout],
+    &[
+        comments::CommentTool::Ink,
+        comments::CommentTool::Line,
+        comments::CommentTool::Arrow,
+        comments::CommentTool::Rectangle,
+        comments::CommentTool::Oval,
+        comments::CommentTool::PolyLine,
+        comments::CommentTool::Polygon,
+        comments::CommentTool::Cloud,
+        comments::CommentTool::Eraser,
+    ],
+];
+
 /// The tool each slot shows while its tools aren't current. The comment groups and Fill & Sign show the app's own last
 /// tool of theirs, which every pick sets (a command, a menu, the control channel), with the toolbar shown or not; the
 /// other slots show the rail's own memory.
 fn last_used(app: &PdfCraftApp) -> LastUsed<String> {
     let mut last = app.hotbar.last_used.clone();
-    for (g, tool) in app.comment_prefs.group_tool.iter().enumerate() {
-        last.set(SLOT_COMMENT + g as SlotId, tool.command().to_owned());
+    if app.review_layout_default {
+        if let QuickTool::Comment(tool) = app.quick_tool
+            && let Some(g) = REVIEW_COMMENT_SLOTS.iter().position(|tools| tools.contains(&tool))
+        {
+            last.set(SLOT_COMMENT + g as SlotId, tool.command().to_owned());
+        }
+    } else {
+        for (g, tool) in app.comment_prefs.group_tool.iter().enumerate() {
+            last.set(SLOT_COMMENT + g as SlotId, tool.command().to_owned());
+        }
     }
     last.set(SLOT_FILL, app.fill_tool.command().to_owned());
     last
@@ -136,8 +168,9 @@ fn slots_with(app: &PdfCraftApp, user: &[String]) -> Vec<ToolSlot<String>> {
         ToolSlot::new(SLOT_HAND, vec![rail_tool(TOOL_HAND)]),
         ToolSlot::ending_group(SLOT_CROP, vec![rail_tool(TOOL_CROP)]),
     ];
-    let groups = comments::GROUPS.len();
-    for (g, tools) in comments::GROUPS.iter().enumerate() {
+    let comment_groups: &[&[comments::CommentTool]] = if app.review_layout_default { REVIEW_COMMENT_SLOTS } else { &comments::GROUPS };
+    let groups = comment_groups.len();
+    for (g, tools) in comment_groups.iter().enumerate() {
         let tools = tools.iter().map(|tool| rail_tool(tool.command())).collect();
         let id = SLOT_COMMENT + g as SlotId;
         slots.push(if g + 1 == groups { ToolSlot::ending_group(id, tools) } else { ToolSlot::new(id, tools) });

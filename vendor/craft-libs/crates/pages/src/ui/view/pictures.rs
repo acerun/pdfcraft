@@ -24,7 +24,7 @@ pub(super) const BASE_MAX_SIDE: u32 = 2048;
 pub(super) const TILE_SIZE: u32 = 512;
 
 /// Maximum longest side (in physical pixels) of a fast progressive LOD preview texture.
-pub(super) const PREVIEW_MAX_SIDE: u32 = 384;
+pub(super) const PREVIEW_MAX_SIDE: u32 = 768;
 
 /// How far from the viewport (in view heights) preview textures stay resident in `preview_store`.
 pub(super) const PREVIEW_REACH: f32 = 12.0;
@@ -97,7 +97,7 @@ fn tiles_options(ctx: &Context) -> ThumbnailOptions {
 fn previews_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(PREVIEW_MAX_SIDE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(48 * MIB, 512).uploads(24, 16 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(96 * MIB, 256).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages().budget(TextureBudget::new(16 * MIB, 128));
     ThumbnailOptions::new().max_side(max_side).store(store)

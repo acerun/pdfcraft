@@ -261,8 +261,14 @@ impl DocView {
             }
         };
         if at.iter().any(Option::is_some) {
+            let mut pt = point_of(at, size);
+            // In review layout, keep zoomed-in horizontal centering steady when following
+            // zoom-preserving `/XYZ` links or bookmarks instead of snapping to the left margin.
+            if self.keep_horizontal_on_search && matches!(dest, DestView::Xyz { zoom: None, .. }) {
+                pt.x = f64::NAN;
+            }
             // The pass places the point at the viewport's start corner beside the page gutter.
-            self.view.go_to = Some(GoTo::Corner { page, at: point_of(at, size) });
+            self.view.go_to = Some(GoTo::Corner { page, at: pt });
         }
     }
 

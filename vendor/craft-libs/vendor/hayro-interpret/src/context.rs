@@ -331,6 +331,10 @@ pub struct Context<'a> {
     /// so a `/DeviceCMYK` fill or stroke colour paints as its gray (ISO 32000-2 §11.5.3,
     /// §10.4.2.3) rather than through the CMYK profile used for display.
     pub(crate) luminosity_in_device_cmyk: bool,
+    /// PdfCraft patch: product of enclosing transparency-group opacities (1.0 outside groups),
+    /// used by diagonal watermark detection when a watermark lives inside a semi-transparent
+    /// transparency group Form XObject.
+    pub(crate) group_alpha: f32,
 }
 
 /// PdfCraft patch: most graphics states saved at once. Every `q` copies the current state, dash
@@ -390,7 +394,14 @@ impl<'a> Context<'a> {
         let mut ocg_state = {
             let root_ref = xref.root_id();
             xref.get::<Dict<'_>>(root_ref)
-                .map(|catalog| OcgState::from_catalog(&catalog, xref, settings.view_auto_state))
+                .map(|catalog| {
+                    OcgState::from_catalog(
+                        &catalog,
+                        xref,
+                        settings.view_auto_state,
+                        settings.hide_watermarks,
+                    )
+                })
                 .unwrap_or_default()
         };
         // PdfCraft patch: apply viewer layer toggles.
@@ -416,6 +427,7 @@ impl<'a> Context<'a> {
             skipped_saves: Vec::new(),
             stream_floor: 0,
             luminosity_in_device_cmyk: false,
+            group_alpha: 1.0,
         }
     }
 
@@ -567,6 +579,13 @@ impl<'a> Context<'a> {
     pub(crate) fn root_transform(&self) -> Affine {
         self.root_transforms
             .last()
+            .copied()
+            .unwrap_or(Affine::IDENTITY)
+    }
+
+    pub(crate) fn page_root_transform(&self) -> Affine {
+        self.root_transforms
+            .first()
             .copied()
             .unwrap_or(Affine::IDENTITY)
     }

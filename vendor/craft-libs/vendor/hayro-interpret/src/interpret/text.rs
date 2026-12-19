@@ -141,6 +141,7 @@ fn show_string_pass<'a>(
     // in the content stream, or an invalid one), we only want to show the glyphs
     // using Helvetica if the bytes are actually valid ASCII.
     let show_glyphs = ctx.ocg_state.is_visible()
+        && !(ctx.settings.hide_watermarks && is_diagonal_watermark_text(ctx))
         && (matches!(font, TextStateFont::Font(_))
             || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii()));
 
@@ -325,4 +326,65 @@ pub(crate) enum TextRenderingMode {
     StrokeAndClip,
     FillAndStrokeAndClip,
     Clip,
+}
+
+/// PdfCraft patch: detect untagged diagonal translucent or light-tinted watermark text
+/// (e.g. corporate DLP / Word / ReportLab diagonal page watermarks) while preserving
+/// axis-aligned body text, 90° vertical table headers, invisible OCR text layers, and
+/// dark or small diagram labels.
+fn is_diagonal_watermark_text(ctx: &Context<'_>) -> bool {
+    let state = ctx.get();
+    let render_mode = state.text_state.render_mode;
+    if matches!(render_mode, TextRenderingMode::Invisible) {
+        return false;
+    }
+
+    let total = state.ctm * state.text_state.full_transform();
+    let [a, b, c, d, _, _] = total.as_coeffs();
+    let x_len = a.hypot(b);
+    if !x_len.is_finite() || x_len <= 1e-6 {
+        return false;
+    }
+    let cos = (a / x_len).abs();
+    let sin = (b / x_len).abs();
+    if cos <= 0.15 || sin <= 0.15 {
+        return false;
+    }
+
+    let [ra, rb, _, _, _, _] = ctx.page_root_transform().as_coeffs();
+    let root_scale = ra.hypot(rb).max(1e-6);
+    let font_size_pt = c.hypot(d) / root_scale;
+    if !font_size_pt.is_finite() || font_size_pt < 14.0 {
+        return false;
+    }
+
+    let is_stroke = matches!(
+        render_mode,
+        TextRenderingMode::Stroke | TextRenderingMode::StrokeAndClip
+    );
+    let gs_alpha = if is_stroke {
+        state.graphics_state.stroke_alpha
+    } else {
+        state.graphics_state.non_stroke_alpha
+    };
+    if gs_alpha * ctx.group_alpha < 0.72 {
+        return true;
+    }
+
+    match get_paint(ctx, is_stroke) {
+        Paint::Color(color) => {
+            let [r, g, b, a] = color.to_rgba().components();
+            if a * ctx.group_alpha < 0.72 {
+                return true;
+            }
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            (luma >= 0.58 && chroma <= 0.25)
+                || (luma >= 0.62 && min_c >= 0.45)
+                || (font_size_pt >= 36.0 && luma >= 0.48)
+        }
+        Paint::Pattern(_) => false,
+    }
 }

@@ -196,6 +196,10 @@ fn draw_form_xobject_once<'a, 'b>(
         return;
     }
 
+    if context.settings.hide_watermarks && form_is_watermark(&x_object.dict) {
+        return;
+    }
+
     // Disjoint inherited clips leave no painted area. Illustrator can reuse a complete
     // artboard in such a clip before drawing the visible copy, including all its nested forms.
     let clip = context.bbox();
@@ -308,10 +312,13 @@ fn draw_form_xobject_once<'a, 'b>(
         return;
     }
     let own_layer = x_object.is_transparency_group && (!neutral || knockout_element);
+    let prev_group_alpha = context.group_alpha;
 
     if own_layer {
+        let layer_alpha = context.get().graphics_state.non_stroke_alpha;
+        context.group_alpha *= layer_alpha;
         device.push_transparency_group(
-            context.get().graphics_state.non_stroke_alpha,
+            layer_alpha,
             std::mem::take(&mut context.get_mut().graphics_state.soft_mask),
             std::mem::take(&mut context.get_mut().graphics_state.blend_mode),
         );
@@ -367,9 +374,40 @@ fn draw_form_xobject_once<'a, 'b>(
 
     if own_layer {
         device.pop_transparency_group();
+        context.group_alpha = prev_group_alpha;
     }
 
     finish_form_xobject(context, device, narrowed_bbox, has_oc);
+}
+
+fn form_is_watermark(dict: &Dict<'_>) -> bool {
+    if dict
+        .get::<Name<'_>>(b"PCMark")
+        .is_some_and(|n| n.as_ref().eq_ignore_ascii_case(b"Watermark"))
+        || dict
+            .get::<Name<'_>>(b"Subtype2")
+            .is_some_and(|n| n.as_ref().eq_ignore_ascii_case(b"Watermark"))
+    {
+        return true;
+    }
+
+    if let Some(piece_info) = dict.get::<Dict<'_>>(b"PieceInfo") {
+        if piece_info
+            .get::<Dict<'_>>(b"ADBE_CompoundType")
+            .and_then(|d| d.get::<Name<'_>>(b"Private"))
+            .is_some_and(|n| n.as_ref().eq_ignore_ascii_case(b"Watermark"))
+        {
+            return true;
+        }
+        if piece_info
+            .keys()
+            .any(|k| interpret::bytes_contain_watermark_ascii(k.as_ref()))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// The contents of form `x_object`, in `context` as prepared for them (the form's `/Matrix`

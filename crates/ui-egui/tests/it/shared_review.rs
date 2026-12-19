@@ -466,3 +466,200 @@ fn search_next_preserves_horizontal_centering_when_match_is_visible() {
         assert!((after_x - centered_offset_x).abs() < 2.0, "step {step}: horizontal offset shifted from {centered_offset_x} to {after_x}");
     }
 }
+
+fn build_pdf(objs: &[String]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    pdf
+}
+
+#[test]
+fn watermark_toggle_defaults_hidden_and_refreshes_text_layer() {
+    let page = concat!(
+        "0 g BT /F1 12 Tf 72 700 Td (Clean body text) Tj ET\n",
+        "0.8 g BT /F1 42 Tf 0.707 0.707 -0.707 0.707 120 200 Tm (Yuntu Microelectronics) Tj ET\n",
+    );
+    let pdf = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{page}endstream", page.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ]);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.hide_watermarks_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "wm.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+
+    let doc_id = h.state().views[0].id;
+    assert!(h.state().session.get(doc_id).unwrap().watermarks_hidden(), "watermarks hidden by default in review build");
+
+    // Verify Show watermarks toggle button sits right next to Bookmarks in the top mode bar.
+    let bm_rect = h.get_by_role_and_label(egui::accesskit::Role::Button, "Bookmarks").rect();
+    let wm_rect = h.get_by_label("Show watermarks").rect();
+    assert!((wm_rect.center().y - bm_rect.center().y).abs() < 4.0, "watermark button aligns with Bookmarks button");
+    assert!(wm_rect.left() >= bm_rect.right() - 1.0 && wm_rect.left() - bm_rect.right() < 24.0, "watermark button sits beside Bookmarks");
+
+    let wait_text = |h: &mut Harness<PdfCraftApp>| -> String {
+        h.state_mut().views[0].view.continuous = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            h.run_steps(2);
+            if h.state_mut().views[0].select_all()
+                && let Some(text) = h.state().views[0].selected_text()
+            {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for extracted page text");
+    };
+
+    let initial = wait_text(&mut h);
+    assert!(initial.contains("Clean body text"), "body text extracted: {initial}");
+    assert!(!initial.contains("Yuntu"), "watermark omitted from text layer by default: {initial}");
+
+    // Verify the floating review Toolbar directly exposes Underline, Strikethrough, Replace, and Insert text.
+    for (label, expected) in [
+        ("Underline text", pdfcraft_ui_egui::comments::CommentTool::Underline),
+        ("Strikethrough text", pdfcraft_ui_egui::comments::CommentTool::StrikeOut),
+        ("Replace text", pdfcraft_ui_egui::comments::CommentTool::ReplaceText),
+        ("Insert text", pdfcraft_ui_egui::comments::CommentTool::Caret),
+        ("Add a text box", pdfcraft_ui_egui::comments::CommentTool::TextBox),
+    ] {
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        assert_eq!(h.state().quick_tool, pdfcraft_ui_egui::QuickTool::Comment(expected), "toolbar button {label} activates {expected:?}");
+    }
+    h.get_by_label("Select").click();
+    h.run_steps(2);
+
+    // Toggle watermarks ON via the toolbar button.
+    h.get_by_label("Show watermarks").click();
+    h.run_steps(4);
+    assert!(!h.state().session.get(doc_id).unwrap().watermarks_hidden(), "watermarks shown after click");
+    let shown = wait_text(&mut h);
+    assert!(shown.contains("Yuntu"), "watermark text extracted after toggling on: {shown}");
+
+    // Toggle watermarks OFF again.
+    h.get_by_label("Show watermarks").click();
+    h.run_steps(4);
+    assert!(h.state().session.get(doc_id).unwrap().watermarks_hidden(), "watermarks hidden again");
+    let hidden_again = wait_text(&mut h);
+    assert!(!hidden_again.contains("Yuntu"), "watermark omitted again: {hidden_again}");
+}
+
+#[test]
+fn history_navigation_works_from_canvas_focus_mouse_buttons_and_link_keeps_centering() {
+    let p1 = "BT /F1 12 Tf 100 700 Td (Page one link) Tj ET";
+    let p2 = "BT /F1 12 Tf 100 700 Td (Page two) Tj ET";
+    let p3 = "BT /F1 12 Tf 100 700 Td (Page three target) Tj ET";
+    let pdf = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 9 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 9 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{p2}\nendstream", p2.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{p3}\nendstream", p3.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ]);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "nav.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+
+    // Zoom in and center horizontally, then click the PDF canvas so the canvas holds focus.
+    {
+        let v = &mut h.state_mut().views[0];
+        v.view.fit = pdfcraft_ui_egui::canvas::Fit::None;
+        v.view.zoom = 1.35;
+    }
+    h.run_steps(4);
+    let vp = h.state().views[0].viewport_rect();
+    let page_rect = h.state().views[0].page_screen_rect(0).expect("page 0 placed");
+    assert!(page_rect.width() > vp.width());
+    h.state_mut().views[0].view.offset.0 += f64::from(page_rect.center().x - vp.center().x);
+    h.run_steps(4);
+    let centered_x = h.state().views[0].view.offset.0;
+
+    // Click inside the PDF canvas to focus it.
+    let center = vp.center();
+    h.input_mut().events.push(egui::Event::PointerMoved(center));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+
+    // Follow a zoom-preserving `/XYZ 54 700 null` link from page 0 to page 2.
+    let doc_id = h.state().views[0].id;
+    let info = h.state().session.get(doc_id).unwrap().info.clone();
+    h.state_mut().views[0].go_to_dest(2, pdfcraft_render::DestView::Xyz { left: Some(54.0), top: Some(700.0), zoom: None }, &info);
+    h.run_steps(4);
+    assert_eq!(h.state().views[0].current(), 2, "link jumped to page 3");
+    assert!(
+        (h.state().views[0].view.offset.0 - centered_x).abs() < 2.0,
+        "following /XYZ link preserves horizontal centering: expected {centered_x}, got {}",
+        h.state().views[0].view.offset.0
+    );
+
+    // Alt+Left and Alt+Right must work even while the PDF canvas holds focus.
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowLeft);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].current(), 0, "Alt+Left returns to page 1 from focused canvas");
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowRight);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].current(), 2, "Alt+Right goes forward to page 3 from focused canvas");
+
+    // Mouse Back (Extra1) and Forward (Extra2) side buttons navigate view history.
+    for (btn, expected, label) in [
+        (egui::PointerButton::Extra1, 0usize, "Mouse Back returns to page 1"),
+        (egui::PointerButton::Extra2, 2usize, "Mouse Forward goes forward to page 3"),
+    ] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: center, button: btn, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        h.input_mut().events.push(egui::Event::PointerButton { pos: center, button: btn, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert_eq!(h.state().views[0].current(), expected, "{label}");
+    }
+}

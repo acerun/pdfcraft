@@ -362,7 +362,18 @@ impl<'a> DocPages<'a> {
         let (base_gen, comment_gen) = self.revisions.map_or(((self.generation, 0), (self.generation, 0)), |r| (r.base_of(page), r.comment_of(page)));
         let region = request.region.map(|r| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()]);
         let effective_preview = self.effective_preview(request, print);
-        Revision::of(&(self.id, base_gen, comment_gen, self.config.hide_comments, request.side, region, self.rotation, print, effective_preview))
+        Revision::of(&(
+            self.id,
+            base_gen,
+            comment_gen,
+            self.config.hide_comments,
+            self.config.hide_watermarks,
+            request.side,
+            region,
+            self.rotation,
+            print,
+            effective_preview,
+        ))
     }
 
     fn page_render_spec(&self, page: usize, request: &ThumbRequest, print: Option<bool>) -> Result<PageRenderSpec, LoadFailure> {
@@ -622,6 +633,7 @@ fn hash_base_config(config: &RenderConfig) -> u64 {
     config.reading_colors.params.map(|p| (p.text, p.background, p.only_black, p.line_art)).hash(&mut hasher);
     config.jbig2_work.hash(&mut hasher);
     config.transparent.hash(&mut hasher);
+    config.hide_watermarks.hash(&mut hasher);
     hasher.finish()
 }
 

@@ -13,16 +13,20 @@ const ZOOM_SETTLE_SECS: f64 = 0.120;
 const RESIZE_SETTLE_SECS: f64 = 0.100;
 
 /// Cooldown window after fast scrolling or a scrollbar drag ends before submitting sharp renders (seconds).
-const SCROLL_SETTLE_SECS: f64 = 0.080;
+const SCROLL_SETTLE_SECS: f64 = 0.045;
 
 /// Vertical scroll velocity EMA threshold, in viewports per second, above which sharp/tile renders pause.
-const FAST_SCROLL_VIEWPORTS_PER_SEC: f64 = 2.5;
+const FAST_SCROLL_VIEWPORTS_PER_SEC: f64 = 12.0;
+
+/// Minimum time window (seconds) used to turn a single scroll delta into an instantaneous velocity,
+/// preventing discrete mouse-wheel ticks from spiking the EMA and triggering blurry preview hold.
+const SCROLL_VEL_MIN_DT: f64 = 0.050;
 
 /// Exponential moving average smoothing factor for scroll velocity (`0 < alpha <= 1`).
 const SCROLL_VEL_EMA_ALPHA: f64 = 0.35;
 
 /// Exponential decay time constant (seconds) for scroll velocity while stationary.
-const SCROLL_VEL_DECAY_SECS: f64 = 0.05;
+const SCROLL_VEL_DECAY_SECS: f64 = 0.030;
 
 /// Frame gap (seconds) above which stale scroll velocity resets before sampling a new move.
 const SCROLL_VEL_RESET_DT: f64 = 0.25;
@@ -70,8 +74,8 @@ impl MotionDecision {
     }
 
     /// Whether high-zoom `512×512` tile rendering should be held this pass.
-    pub(super) fn hold_tiles(&self, pointer_zoom: bool, travel: f64) -> bool {
-        pointer_zoom || self.zoom_debouncing || self.resize_debouncing || self.scroll_held || travel != 0.0
+    pub(super) fn hold_tiles(&self, pointer_zoom: bool, _travel: f64) -> bool {
+        pointer_zoom || self.zoom_debouncing || self.resize_debouncing || self.scroll_held
     }
 
     /// Whether off-screen sharp page prefetching should pause this pass.
@@ -198,8 +202,10 @@ impl MotionState {
             self.scroll_vel_ema = 0.0;
         }
         if dy > super::OFFSET_EPSILON {
-            let inst_vel = dy / dt.max(1e-4);
+            let inst_vel = dy / dt.max(SCROLL_VEL_MIN_DT);
             self.scroll_vel_ema = SCROLL_VEL_EMA_ALPHA * inst_vel + (1.0 - SCROLL_VEL_EMA_ALPHA) * self.scroll_vel_ema;
+        } else if dt >= SCROLL_SETTLE_SECS {
+            self.scroll_vel_ema = 0.0;
         } else {
             self.scroll_vel_ema *= (-dt / SCROLL_VEL_DECAY_SECS).exp();
             if self.scroll_vel_ema < 1.0 {
@@ -220,14 +226,17 @@ impl MotionState {
         let (scroll_cooldown, scroll_rem) = settle_remaining(self.last_scroll_fast_at, sample.now, SCROLL_SETTLE_SECS);
         let scroll_held = sample.bar_drag || vel_fast || scroll_cooldown;
 
-        let repaint_after = [
-            (!sample.pointer_zoom).then_some(zoom_rem).flatten(),
-            resize_rem,
-            (!sample.bar_drag && !vel_fast).then_some(scroll_rem).flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(f64::min);
+        let scroll_wake = if sample.bar_drag {
+            None
+        } else if vel_fast {
+            let decay = SCROLL_VEL_DECAY_SECS * (self.scroll_vel_ema / fast_threshold).ln().max(0.0);
+            let wait = scroll_rem.unwrap_or(SCROLL_SETTLE_SECS).max(decay + 0.005);
+            Some(wait.clamp(0.016, 0.080))
+        } else {
+            scroll_rem
+        };
+
+        let repaint_after = [(!sample.pointer_zoom).then_some(zoom_rem).flatten(), resize_rem, scroll_wake].into_iter().flatten().reduce(f64::min);
 
         MotionDecision { zoom_debouncing, resize_debouncing, scroll_held, repaint_after, scroll_dir: self.scroll_dir }
     }
@@ -241,4 +250,60 @@ fn settle_remaining(changed_at: Option<f64>, now: f64, window: f64) -> (bool, Op
     }
     let elapsed = now - at;
     if elapsed < window { (true, Some((window - elapsed).max(0.001))) } else { (false, None) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(now: f64, scroll_y: f64) -> MotionSample {
+        MotionSample {
+            now,
+            scale: 1.0,
+            viewport_width: 1000.0,
+            viewport_height: 900.0,
+            scroll_y,
+            fitting: false,
+            bar_drag: false,
+            pointer_zoom: false,
+            teleported: false,
+        }
+    }
+
+    #[test]
+    fn normal_wheel_ticks_stay_sharp_and_fast_fling_always_schedules_wakeup() {
+        let mut state = MotionState::default();
+        let _ = state.update(sample(1.0, 0.0));
+
+        // Brisk discrete mouse-wheel scrolling (240 pt every 32 ms) must not drop to blurry preview hold.
+        let mut y = 0.0;
+        for i in 1..=6 {
+            y += 240.0;
+            let d = state.update(sample(1.0 + f64::from(i) * 0.032, y));
+            assert!(!d.scroll_held, "wheel tick {i} should keep sharp rendering active");
+        }
+
+        // Sustained extreme scroll fling triggers hold, ALWAYS returns a wakeup delay, and settles cleanly.
+        let mut t = 2.0;
+        let mut held = false;
+        let mut last_decision = state.update(sample(t, y));
+        for _ in 0..8 {
+            t += 0.016;
+            y += 2500.0;
+            last_decision = state.update(sample(t, y));
+            if last_decision.scroll_held {
+                held = true;
+                assert!(last_decision.repaint_after.is_some(), "held fast scroll must schedule a settle repaint");
+            }
+        }
+        assert!(held, "extreme fling should trigger fast-scroll hold");
+
+        // Advancing stationary time by the scheduled wakeups must clear scroll_held automatically.
+        for _ in 0..4 {
+            let Some(wait) = last_decision.repaint_after else { break };
+            t += wait + 0.001;
+            last_decision = state.update(sample(t, y));
+        }
+        assert!(!last_decision.scroll_held, "scroll hold must clear after settle wakeup");
+    }
 }

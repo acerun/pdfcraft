@@ -62,6 +62,7 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         let shown = MODES.iter().position(|(mode, _)| app.left_open() && *mode == app.mode);
         let show_bookmarks_btn = app.review_layout_default && app.active.is_some();
         let bookmarks_open = show_bookmarks_btn && crate::side_panels::panel_is_front(&app.dock, crate::side_panels::PanelId::Bookmarks);
+        let watermarks_shown = show_bookmarks_btn && app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| !d.watermarks_hidden());
         Bar::new(tl!("Modes"), BarKind::Tool)
             .trailing(|ui, _| {
                 if hidden.toolbar {
@@ -78,6 +79,10 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         IconButton::command(IconId::new("bookmark"), crate::menus::panel_command("bookmarks"))
                             .label(tl!("Bookmarks"))
                             .selected(bookmarks_open)
+                            .show(ui);
+                        IconButton::command(IconId::new("stamp"), "view.watermarks")
+                            .label(tl!("Show watermarks"))
+                            .selected(watermarks_shown)
                             .show(ui);
                     }
                     IconButton::command(IconId::new("info"), "file.properties").show(ui);

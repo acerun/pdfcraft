@@ -35,8 +35,14 @@ impl OcgState {
 
     /// The groups' states as the document opens: the default configuration (`/BaseState`, then
     /// `/ON` and `/OFF`), then, when `view_auto_state` is set (PdfCraft patch (103)), the auto
-    /// state its `/AS` array gives for the View event ([`apply_view_auto_state`]).
-    pub(crate) fn from_catalog(catalog: &Dict<'_>, xref: &XRef, view_auto_state: bool) -> Self {
+    /// state its `/AS` array gives for the View event ([`apply_view_auto_state`]), and when
+    /// `hide_watermarks` is set, any watermark OCG layer is deactivated before user overrides.
+    pub(crate) fn from_catalog(
+        catalog: &Dict<'_>,
+        xref: &XRef,
+        view_auto_state: bool,
+        hide_watermarks: bool,
+    ) -> Self {
         let Some(oc_properties) = catalog.get::<Dict<'_>>(OCPROPERTIES) else {
             return Self::dummy();
         };
@@ -91,6 +97,10 @@ impl OcgState {
 
         if view_auto_state {
             apply_view_auto_state(&config, xref, &mut inactive);
+        }
+
+        if hide_watermarks {
+            deactivate_watermark_ocgs(&known, xref, &mut inactive);
         }
 
         Self {
@@ -202,6 +212,10 @@ impl OcgState {
         self.visibility_stack.push(visible);
     }
 
+    pub(crate) fn begin_hidden_marked_content(&mut self) {
+        self.visibility_stack.push(false);
+    }
+
     pub(crate) fn end_marked_content(&mut self) {
         self.visibility_stack.pop();
     }
@@ -305,6 +319,58 @@ fn apply_view_auto_state(config: &Dict<'_>, xref: &XRef, inactive: &mut HashSet<
             inactive.insert(id);
         }
     }
+}
+
+fn deactivate_watermark_ocgs(
+    known: &HashSet<ObjectIdentifier>,
+    xref: &XRef,
+    inactive: &mut HashSet<ObjectIdentifier>,
+) {
+    for &id in known {
+        let Some(ocg) = xref.get::<Dict<'_>>(id) else {
+            continue;
+        };
+        if ocg_is_watermark(&ocg) {
+            inactive.insert(id);
+        }
+    }
+}
+
+fn ocg_is_watermark(ocg: &Dict<'_>) -> bool {
+    let page_element_watermark = ocg
+        .get::<Dict<'_>>(USAGE)
+        .and_then(|u| u.get::<Dict<'_>>(b"PageElement"))
+        .and_then(|pe| pe.get::<Name<'_>>(b"Subtype"))
+        .is_some_and(|s| s.as_ref().eq_ignore_ascii_case(b"Watermark"));
+    if page_element_watermark {
+        return true;
+    }
+
+    let Some(name_obj) = ocg.get::<hayro_syntax::object::String<'_>>(b"Name") else {
+        return false;
+    };
+    let name = decode_pdf_text_string(name_obj.as_bytes());
+    name.to_ascii_lowercase().contains("watermark") || name.contains("水印")
+}
+
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return char::decode_utf16(units)
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+        return char::decode_utf16(units)
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// PdfCraft patch (40): how deep visibility expressions may nest; deeper ones are malformed.

@@ -234,7 +234,7 @@ pub fn review_workspace(rail_side: DockSide) -> Workspace<PanelId> {
     };
     let page = Node::split(Axis::X, SplitSize::Ratio(PAGE_SHARE), Node::tabs(vec![PanelId::Document], 0), Node::dock(DockEdge::End, end));
     let root = Node::split(Axis::X, SplitSize::Ratio(START_SHARE), Node::dock(DockEdge::Start, start), page);
-    let rect = egui::Rect::from_min_size(egui::pos2(TOOLS_WIDTH + TOOLBAR_INSET, 14.0), egui::vec2(48.0, 400.0));
+    let rect = egui::Rect::from_min_size(egui::pos2(TOOLS_WIDTH + TOOLBAR_INSET, 14.0), egui::vec2(48.0, 520.0));
     let floating = Floating::new(1, toolbar, rect);
     let mut workspace = Workspace::new(Layout::new(Some(root), vec![floating]));
     let _ = workspace.set_visible(PanelId::Tools, false, None, false, |p| permissions_for(p, true));

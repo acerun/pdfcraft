@@ -406,6 +406,7 @@ impl PdfCraftApp {
             updates_enabled: true,
             show_brand_welcome: true,
             review_layout_default: false,
+            hide_watermarks_default: false,
             update_check_at_start: true,
             last_update_prompt_day: None,
             at_exit: None,

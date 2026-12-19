@@ -512,6 +512,9 @@ pub struct PdfCraftApp {
     /// Use the reading & review default dock layout: Bookmarks docked on the left without an
     /// iconic rail strip, Tools initially closed, and Comments open on the right.
     pub review_layout_default: bool,
+    /// Hide PDF watermarks by default on newly opened documents so reading and text copy-paste
+    /// are unobstructed until toggled on via `view.watermarks`.
+    pub hide_watermarks_default: bool,
     /// Preferences: ask for a newer release when the desktop app starts (#5737). Off, the app
     /// asks only from Help ▸ Check for updates.
     pub update_check_at_start: bool,
