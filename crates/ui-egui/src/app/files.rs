@@ -47,7 +47,10 @@ impl PdfCraftApp {
     /// the view opened with, and the view goes to the opening page's top.
     fn apply_initial_view(&mut self, index: usize, v: &pdfcraft_engine::InitialView) {
         use pdfcraft_engine::{InitialLayout as L, Magnification as M, Navigation as N};
-        let pages = self.session.get(self.views[index].id).map_or(0, |d| d.info.pages.len());
+        let (pages, is_shared_review, is_portfolio) = self
+            .session
+            .get(self.views[index].id)
+            .map_or((0, false, false), |d| (d.info.pages.len(), d.shared_review().is_some(), d.info.portfolio.is_some()));
         // A right panel the user closed stays closed, whatever the document asks for (#2884).
         // A document that asks for full screen gets the panel it names for outside it
         // (`/NonFullScreenPageMode`, Table 147), there when the prompt is declined or full
@@ -58,6 +61,9 @@ impl PdfCraftApp {
                 N::PageOnly => None,
                 N::Bookmarks => Some(RightPanel::Bookmarks),
                 N::Pages => Some(RightPanel::Pages),
+                // Shared-review wrapper PDFs commonly specify `/PageMode /UseAttachments`; keep
+                // Comments in front rather than jumping to Attachments unless it is a portfolio.
+                N::Attachments if is_shared_review && !is_portfolio => None,
                 N::Attachments => Some(RightPanel::Attachments),
                 N::Layers => Some(RightPanel::Layers),
             };
@@ -425,7 +431,7 @@ impl PdfCraftApp {
                 pdfcraft_render::AttachmentSource::Annotation { .. } => None,
             });
         let opens_with = if activate && self.right().is_none() && !self.right_panel_closed && opening_mode != Mode::Read {
-            if !doc.info.annotations.is_empty() {
+            if !doc.info.annotations.is_empty() || doc.shared_review().is_some() || self.review_layout_default {
                 Some(RightPanel::Comments)
             // A full-screen document names its panel for outside full screen, and with
             // `/NonFullScreenPageMode /UseNone` (the default) no outline is visible (Table 147).

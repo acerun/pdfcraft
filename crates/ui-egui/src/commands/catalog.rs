@@ -394,6 +394,7 @@ fn enabled(app: &PdfCraftApp, ctx: &egui::Context, command: &CommandRef) -> bool
     text || match command.id.as_str() {
         QUIT => true,
         NO_RECENT => false,
+        "help.check_updates" => app.updates_enabled,
         "file.open_recent" => index.is_none_or(|i| i < app.recent.len()),
         "file.clear_recent" => !app.recent.is_empty(),
         DOCUMENT => index.is_some_and(|i| i < app.views.len()),
@@ -447,7 +448,9 @@ fn checked(app: &PdfCraftApp, command: &CommandRef) -> Option<bool> {
         "view.theme.system" => app.theme_preference == ModeChoice::System,
         "view.theme.light" => app.theme_preference == ModeChoice::Light,
         "view.theme.dark" => app.theme_preference == ModeChoice::Dark,
-        id if menus::is_panel_command(id) => menus::panel(command).is_some_and(|p| app.right() == Some(p)),
+        id if menus::is_panel_command(id) => {
+            menus::panel(command).is_some_and(|p| crate::side_panels::panel_is_front(&app.dock, crate::side_panels::PanelId::from(p)))
+        }
         _ => return None,
     })
 }

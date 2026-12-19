@@ -19,12 +19,15 @@ impl PdfCraftApp {
     /// Whether the app asks for a newer release on its first frame (off until the desktop app turns it on).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_startup_update_check(&mut self, on: bool) {
-        self.startup_check = on;
+        self.startup_check = on && self.updates_enabled;
     }
 
     /// Help ▸ Check for updates: ask for the latest release. The result dialog opens while the
     /// updater's status is not idle ([`Self::update_logic`]).
     pub fn check_for_updates(&mut self) {
+        if !self.updates_enabled {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.updater.check_now();
         #[cfg(target_arch = "wasm32")]
@@ -35,6 +38,9 @@ impl PdfCraftApp {
     /// startup prompt, shows the result of a check and carries out what they ask for.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn update_logic(&mut self, ctx: &egui::Context) {
+        if !self.updates_enabled {
+            return;
+        }
         self.updater.tick(ctx);
         // Settled on the first frame: a preference turned on later waits for the next start.
         if std::mem::take(&mut self.startup_check) && self.update_check_at_start {

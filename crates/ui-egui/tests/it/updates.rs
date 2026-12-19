@@ -282,3 +282,23 @@ fn saving_at_the_restart_question_writes_the_file_and_quits() {
     assert_eq!(name.as_deref(), Some("Changed"), "the change is in the file");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn disabled_updates_never_check_or_prompt() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let source = counting_source(&calls);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = app_asking(source);
+        app.updates_enabled = false;
+        app.set_startup_update_check(true);
+        app
+    });
+    run_until_asked(&mut h, &calls, std::time::Duration::from_millis(200));
+    assert_eq!(calls.load(SeqCst), 0, "startup update check stays off when updates are disabled");
+    assert!(!update_dialog_open(&h));
+    assert!(h.execute("help.check_updates"));
+    h.run_steps(4);
+    assert_eq!(calls.load(SeqCst), 0, "manual update check stays off when updates are disabled");
+    assert!(!update_dialog_open(&h));
+}

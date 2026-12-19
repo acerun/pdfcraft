@@ -897,25 +897,6 @@ fn apply_notice(app: &mut PdfCraftApp, ctx: &egui::Context, index: usize, notice
                 view.pending_action = Some(ViewAction::LockSignatures);
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Notice::ReviewCheck) => {
-            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
-                app.start_shared_review_check(ctx, doc_id);
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Notice::ReviewPublish { force_delete }) => {
-            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
-                app.start_shared_review_publish(ctx, doc_id, force_delete);
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Notice::ReviewChooseFolder) => {
-            if let Some(doc_id) = app.views.get(index).map(|view| view.id) {
-                app.choose_shared_review_folder(doc_id);
-            }
-        }
-        Some(Notice::ReviewSetEmail) => app.open_preferences_at("comment"),
         None => {}
     }
 }
@@ -1896,13 +1877,6 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     // Offer to lock a just-placed signature (#2149) on the same terms the save-time question
     // asks: one is still there, saving doesn't lock it anyway, and the document isn't signed.
     let lock_offer = !app.flatten_fill_sign_on_save && app.placed_signatures.contains(&doc_id) && has_fill_sign && !doc.is_signed();
-    let review_has_email = app.comment_prefs.review_identity().is_some();
-    #[cfg(not(target_arch = "wasm32"))]
-    let review_pending = if doc.shared_review().is_some() {
-        app.comment_prefs.review_identity().map(|id| doc.shared_review_pending(&id)).unwrap_or_default()
-    } else {
-        pdfcraft_engine::shared_review::PendingChanges::default()
-    };
     let view = &mut app.views[index];
     // Opened without the owner password and something is restricted. The notice says so unless
     // the user turned it off (#4035): the restrictions themselves, and Document Properties ▸
@@ -1915,15 +1889,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     let notice = notices(
         view,
         doc,
-        bars::NoticeFlags {
-            show_form_field_reminder: app.show_form_field_reminder,
-            secured,
-            repaired,
-            lock_offer,
-            review_has_email,
-            #[cfg(not(target_arch = "wasm32"))]
-            review_pending,
-        },
+        bars::NoticeFlags { show_form_field_reminder: app.show_form_field_reminder, secured, repaired, lock_offer },
         crate::sign_ui::banner(&doc.signatures),
         ui,
     );

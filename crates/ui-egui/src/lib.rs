@@ -503,6 +503,15 @@ pub struct PdfCraftApp {
     session_keeper: craft::platform::session::SessionKeeper,
     /// Preferences: reload a document when its file changes on disk (#431).
     pub reload_changed_files: bool,
+    /// Master switch for automatic/manual update checks and prompts. Disabled on custom self-built
+    /// binaries that cannot update from official releases.
+    pub updates_enabled: bool,
+    /// Show the top-bar Discord link and the Home screen Welcome / community card. Disabled on
+    /// custom desktop builds for a cleaner workspace.
+    pub show_brand_welcome: bool,
+    /// Use the reading & review default dock layout: Bookmarks docked on the left without an
+    /// iconic rail strip, Tools initially closed, and Comments open on the right.
+    pub review_layout_default: bool,
     /// Preferences: ask for a newer release when the desktop app starts (#5737). Off, the app
     /// asks only from Help ▸ Check for updates.
     pub update_check_at_start: bool,

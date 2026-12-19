@@ -80,6 +80,21 @@ const SIDE: [PanelId; 11] = [
     PanelId::Compare,
 ];
 
+/// Side panels kept in the right-hand rail under the reading & review layout (Bookmarks lives in
+/// its own rail-free column on the left edge).
+const SIDE_RIGHT: [PanelId; 10] = [
+    PanelId::Comments,
+    PanelId::Pages,
+    PanelId::Fields,
+    PanelId::Layers,
+    PanelId::Attachments,
+    PanelId::Signatures,
+    PanelId::Accessibility,
+    PanelId::Tags,
+    PanelId::Search,
+    PanelId::Compare,
+];
+
 impl PanelId {
     /// The name `ui.panel` and the panel's toggle command use.
     pub fn name(self) -> &'static str {
@@ -152,13 +167,20 @@ impl From<LeftPanel> for PanelId {
 }
 
 /// What may happen to `panel`. Tools and the toolbar never collapse to icons and never share their column; the page
-/// area is protected; every other panel may close.
-fn permissions(panel: &PanelId) -> Permissions {
+/// area is protected; every other panel may close. When `bookmarks_no_rail` is set (the reading & review desktop
+/// layout), Bookmarks also never collapses to an iconic rail strip so it sits flush on the left edge without wasted
+/// horizontal space.
+fn permissions_for(panel: &PanelId, bookmarks_no_rail: bool) -> Permissions {
     match panel {
         PanelId::Document => Permissions::PROTECTED,
         PanelId::Tools | PanelId::Toolbar => Permissions::ALL.collapses(false).shares_column(false),
+        PanelId::Bookmarks if bookmarks_no_rail => Permissions::ALL.collapses(false).shares_column(false),
         _ => Permissions::ALL,
     }
+}
+
+fn permissions(panel: &PanelId) -> Permissions {
+    permissions_for(panel, false)
 }
 
 /// The edge of the rail's dock; the rail is on the start or the end side, never above or below.
@@ -194,6 +216,29 @@ pub fn default_workspace(rail_side: DockSide) -> Workspace<PanelId> {
     let rect = egui::Rect::from_min_size(egui::pos2(TOOLS_WIDTH + TOOLBAR_INSET, 14.0), egui::vec2(48.0, 400.0));
     let floating = Floating::new(1, toolbar, rect);
     Workspace::new(Layout::new(Some(root), vec![floating]))
+}
+
+/// Reading & review desktop layout: Bookmarks open on the left edge (without an iconic rail strip),
+/// Tools initially closed (re-openable on the left from the mode bar or View ▸ Tools pane), and
+/// Comments open by default in the right-hand rail.
+pub fn review_workspace(rail_side: DockSide) -> Workspace<PanelId> {
+    let single = |panel| Column::new(vec![Group::new(vec![panel], 0)]);
+    let bookmarks = single(PanelId::Bookmarks).with_width(TOOLS_WIDTH);
+    let tools = single(PanelId::Tools).with_width(TOOLS_WIDTH);
+    let toolbar = single(PanelId::Toolbar).with_steps(1);
+    let right_side = Column::new(vec![Group::new(SIDE_RIGHT.to_vec(), 0)]);
+    let (start, end) = if rail_edge(rail_side) == DockEdge::Start {
+        (vec![right_side, bookmarks, tools], Vec::new())
+    } else {
+        (vec![bookmarks, tools], vec![right_side])
+    };
+    let page = Node::split(Axis::X, SplitSize::Ratio(PAGE_SHARE), Node::tabs(vec![PanelId::Document], 0), Node::dock(DockEdge::End, end));
+    let root = Node::split(Axis::X, SplitSize::Ratio(START_SHARE), Node::dock(DockEdge::Start, start), page);
+    let rect = egui::Rect::from_min_size(egui::pos2(TOOLS_WIDTH + TOOLBAR_INSET, 14.0), egui::vec2(48.0, 400.0));
+    let floating = Floating::new(1, toolbar, rect);
+    let mut workspace = Workspace::new(Layout::new(Some(root), vec![floating]));
+    let _ = workspace.set_visible(PanelId::Tools, false, None, false, |p| permissions_for(p, true));
+    workspace
 }
 
 /// The floating quick toolbar sits in the left margin of the page area, as production's does. The page area starts where
@@ -323,7 +368,8 @@ fn toolbar_rect(workspace: &Workspace<PanelId>) -> Option<egui::Rect> {
 
 /// Moves the floating toolbar's window to `rect`. A refused move (a locked layout) leaves it where it is.
 fn move_toolbar(app: &mut PdfCraftApp, rect: egui::Rect) {
-    drop(Arc::make_mut(&mut app.dock).apply(Action::move_floating(PanelId::Toolbar, rect), false, permissions));
+    let no_rail = app.review_layout_default;
+    drop(Arc::make_mut(&mut app.dock).apply(Action::move_floating(PanelId::Toolbar, rect), false, |p| permissions_for(p, no_rail)));
 }
 
 /// Older workspaces stored a width in points. Fit it to whole toolbar cells, including the one-cell minimum.
@@ -337,7 +383,8 @@ fn restore_toolbar_steps(app: &mut PdfCraftApp, ui: &Ui) {
     };
     let grid = DockGrid::rail(crate::hotbar::rail_cells(app)).resolved(&DockSizes::of_scope(ui));
     let steps = grid.steps_within(width.unwrap_or_default());
-    drop(Arc::make_mut(&mut app.dock).apply(Action::set_column_steps(PanelId::Toolbar, steps), false, permissions));
+    let no_rail = app.review_layout_default;
+    drop(Arc::make_mut(&mut app.dock).apply(Action::set_column_steps(PanelId::Toolbar, steps), false, |p| permissions_for(p, no_rail)));
 }
 
 /// Home fits the localized tool list. An open document also needs room for the editing controls
@@ -358,7 +405,8 @@ fn fit_tools_to_window(app: &mut PdfCraftApp, ui: &Ui) {
     if column_width.is_some_and(|current| (current - previous).abs() >= 1.0) {
         return;
     }
-    if Arc::make_mut(&mut app.dock).apply(Action::resize_column(PanelId::Tools, width), false, permissions).is_ok() {
+    let no_rail = app.review_layout_default;
+    if Arc::make_mut(&mut app.dock).apply(Action::resize_column(PanelId::Tools, width), false, |p| permissions_for(p, no_rail)).is_ok() {
         app.default_tools_width = width;
         if app.toolbar_tools_open
             && let Some(rect) = toolbar_rect(&app.dock)
@@ -426,10 +474,21 @@ fn edge_name(edge: Option<DockEdge>) -> &'static str {
     if edge == Some(DockEdge::End) { "right" } else { "left" }
 }
 
-/// The side panel that is open, if any: the front tab of the side panels' expanded column. Collapsed to its icons,
-/// the column shows none.
+/// The side panel that is open in the rail, if any: the front tab of the side panels' expanded
+/// column. Collapsed to its icons, the column shows none.
+fn open_side_for(workspace: &Workspace<PanelId>, bookmarks_no_rail: bool) -> Option<PanelId> {
+    let list: &[PanelId] = if bookmarks_no_rail { &SIDE_RIGHT } else { &SIDE };
+    list.iter().copied().find(|panel| workspace.layout().panel_state(panel) == PanelState::Front)
+}
+
+#[cfg(test)]
 fn open_side(workspace: &Workspace<PanelId>) -> Option<PanelId> {
-    SIDE.into_iter().find(|panel| workspace.layout().panel_state(panel) == PanelState::Front)
+    open_side_for(workspace, false)
+}
+
+/// Whether `panel` is currently open and in front of its dock group.
+pub(crate) fn panel_is_front(workspace: &Workspace<PanelId>, panel: PanelId) -> bool {
+    workspace.layout().panel_state(&panel) == PanelState::Front
 }
 
 /// The label of a side panel, which its icon in the collapsed column and its tab share: production's rail button name.
@@ -493,6 +552,8 @@ pub(crate) struct DockSpecs {
     toolbar_body_height: Option<f32>,
     /// The page area's title.
     document_title: String,
+    /// Whether Bookmarks stays rail-free (never collapsing to an iconic rail strip).
+    bookmarks_no_rail: bool,
 }
 
 impl DockSpecs {
@@ -533,6 +594,7 @@ impl DockSpecs {
             toolbar_cells: crate::hotbar::rail_cells(app),
             toolbar_body_height: None,
             document_title: crate::i18n::t("Document").to_owned(),
+            bookmarks_no_rail: app.review_layout_default,
         }
     }
 }
@@ -574,7 +636,7 @@ impl PanelSpecs<PanelId> for DockSpecs {
     }
 
     fn permissions(&self, panel: &PanelId) -> Permissions {
-        permissions(panel)
+        permissions_for(panel, self.bookmarks_no_rail)
     }
 }
 
@@ -743,10 +805,11 @@ pub(crate) fn rail_anchor(app: &PdfCraftApp) -> Option<PanelId> {
     if app.active.is_none() || app.full_screen_document() || app.hidden_interface().window_ui || (app.mode == Mode::AllTools && app.all_tools_full) {
         return None;
     }
-    let open = open_side(&app.dock);
+    let open = open_side_for(&app.dock, app.review_layout_default);
     let checked = app.active_ids().is_some_and(|(_, id)| app.a11y.report.as_ref().is_some_and(|(d, _)| *d == id));
     dock_columns(&app.dock, rail_edge(app.rail_side)).iter().flat_map(|column| column.panels()).copied().find(|panel| {
         SIDE.contains(panel)
+            && !(app.review_layout_default && *panel == PanelId::Bookmarks)
             && match panel {
                 PanelId::Accessibility => checked || open == Some(*panel),
                 PanelId::Search | PanelId::Compare => open == Some(*panel),
@@ -778,9 +841,10 @@ pub fn dock(app: &mut PdfCraftApp, ui: &mut Ui) {
     }
     refresh_specs(app, ui);
     let workspace = Arc::clone(&app.dock);
+    let no_rail = app.review_layout_default;
     // The rail lists the Accessibility Checker once the document has a report, and Search and Compare only while
     // they show; their commands open them.
-    let open = open_side(&workspace);
+    let open = open_side_for(&workspace, no_rail);
     let checked = app.active_ids().is_some_and(|(_, id)| app.a11y.report.as_ref().is_some_and(|(d, _)| *d == id));
     let listed = |panel: &PanelId| match panel {
         PanelId::Accessibility => checked || open == Some(*panel),
@@ -843,39 +907,41 @@ pub fn dock(app: &mut PdfCraftApp, ui: &mut Ui) {
     if moved {
         ui.ctx().request_repaint();
     }
-    let before = right_of(&app.dock);
+    let before = right_of_app(app);
     let toolbar_before = toolbar_rect(&app.dock);
-    let actions: Vec<_> = output.actions.into_iter().chain(output.requested).filter_map(keep_rail_icons).collect();
+    let actions: Vec<_> = output.actions.into_iter().chain(output.requested).filter_map(|a| keep_rail_icons(a, no_rail)).collect();
     if !actions.is_empty() {
         let dock = Arc::make_mut(&mut app.dock);
         for action in actions {
             // The area drops what the workspace refuses; one refused here is stale, not the user's mistake.
-            drop(dock.apply(action, false, permissions));
+            drop(dock.apply(action, false, |p| permissions_for(p, no_rail)));
         }
     }
     keep_a_placed_toolbar(app, toolbar_before);
-    let after = right_of(&app.dock);
+    let after = right_of_app(app);
     if after != before {
         app.right_panel_chosen(before, after);
     }
-    if let Some(panel) = open_side(&app.dock).and_then(PanelId::side) {
+    if let Some(panel) = open_side_for(&app.dock, no_rail).and_then(PanelId::side) {
         app.last_right = panel;
     }
 }
 
 /// A side panel's close collapses the rail to its icons instead of taking panels out of the layout, which would drop
-/// their rail icons and leave no way back to them; Close Others in the rail's group closes nothing.
-fn keep_rail_icons(action: Action<PanelId>) -> Option<Action<PanelId>> {
+/// their rail icons and leave no way back to them; Close Others in the rail's group closes nothing. When
+/// `bookmarks_no_rail` is set, Bookmarks closes cleanly like Tools rather than collapsing to an iconic rail strip.
+fn keep_rail_icons(action: Action<PanelId>, bookmarks_no_rail: bool) -> Option<Action<PanelId>> {
+    let is_rail_panel = |panel: &PanelId| SIDE.contains(panel) && !(bookmarks_no_rail && *panel == PanelId::Bookmarks);
     match action {
-        Action::Close { panel, .. } | Action::CloseGroup { panel, .. } if SIDE.contains(&panel) => Some(Action::set_iconic(panel, true)),
-        Action::CloseOthers { panel, .. } if SIDE.contains(&panel) => None,
+        Action::Close { panel, .. } | Action::CloseGroup { panel, .. } if is_rail_panel(&panel) => Some(Action::set_iconic(panel, true)),
+        Action::CloseOthers { panel, .. } if is_rail_panel(&panel) => None,
         action => Some(action),
     }
 }
 
 /// What `ui.panel` and `ui.state` report.
 pub fn state(app: &PdfCraftApp) -> Value {
-    let side = open_side(&app.dock);
+    let side = open_side_for(&app.dock, app.review_layout_default);
     json!({
         "tools_side": edge_name(tools_edge(&app.dock)),
         "tools_open": app.dock.layout().contains(&PanelId::Tools),
@@ -893,30 +959,37 @@ fn refused() -> String {
 
 /// Opens or closes `panel` in the workspace, the one write path for panel visibility.
 fn show_panel(app: &mut PdfCraftApp, panel: PanelId, visible: bool) -> Result<(), String> {
-    set_shown(Arc::make_mut(&mut app.dock), panel, visible).map_err(|_| refused())
+    let no_rail = app.review_layout_default;
+    set_shown_for(Arc::make_mut(&mut app.dock), panel, visible, no_rail).map_err(|_| refused())
 }
 
-/// Shows or hides `panel` in `workspace`. A side panel stays in the layout as an icon of its column: showing it
-/// expands the column with it in front, hiding it collapses the column to its icons. One closed from its tab comes
-/// back to its recorded place first.
-fn set_shown(workspace: &mut Workspace<PanelId>, panel: PanelId, visible: bool) -> Result<(), DockError> {
+/// Shows or hides `panel` in `workspace`. A rail side panel stays in the layout as an icon of its
+/// column: showing it expands the column with it in front, hiding it collapses the column to its
+/// icons. Non-collapsing panels (Tools, Toolbar, and Bookmarks under `bookmarks_no_rail`) open and
+/// close cleanly without an iconic rail strip.
+fn set_shown_for(workspace: &mut Workspace<PanelId>, panel: PanelId, visible: bool, bookmarks_no_rail: bool) -> Result<(), DockError> {
+    let perms = |p: &PanelId| permissions_for(p, bookmarks_no_rail);
     let fallback = (panel != PanelId::Toolbar && workspace.layout().contains(&PanelId::Toolbar)).then_some(PanelId::Toolbar);
-    if panel.side().is_none() {
-        return workspace.set_visible(panel, visible, fallback, false, permissions);
+    if panel.side().is_none() || (bookmarks_no_rail && panel == PanelId::Bookmarks) {
+        return workspace.set_visible(panel, visible, fallback, false, perms);
     }
     if visible {
-        workspace.set_visible(panel, true, fallback, false, permissions)?;
-        return workspace.apply(Action::set_iconic(panel, false), false, permissions).map(drop);
+        workspace.set_visible(panel, true, fallback, false, perms)?;
+        return workspace.apply(Action::set_iconic(panel, false), false, perms).map(drop);
     }
     if workspace.layout().panel_state(&panel) != PanelState::Front {
         return Ok(());
     }
-    workspace.apply(Action::set_iconic(panel, true), false, permissions).map(drop)
+    workspace.apply(Action::set_iconic(panel, true), false, perms).map(drop)
 }
 
-/// The side panel `workspace` has open, `None` when every side panel is closed.
-pub(crate) fn right_of(workspace: &Workspace<PanelId>) -> Option<RightPanel> {
-    open_side(workspace).and_then(PanelId::side)
+fn set_shown(workspace: &mut Workspace<PanelId>, panel: PanelId, visible: bool) -> Result<(), DockError> {
+    set_shown_for(workspace, panel, visible, false)
+}
+
+/// The side panel open in the app's rail, `None` when the rail is collapsed.
+pub(crate) fn right_of_app(app: &PdfCraftApp) -> Option<RightPanel> {
+    open_side_for(&app.dock, app.review_layout_default).and_then(PanelId::side)
 }
 
 /// Opens or closes `panel`, telling the user when the dock refuses.
@@ -944,7 +1017,8 @@ fn move_to_edge(app: &mut PdfCraftApp, panel: PanelId, edge: DockEdge) -> Result
     } else {
         edge_target(&app.dock, edge)
     };
-    Arc::make_mut(&mut app.dock).apply(Action::move_column(panel, to), false, permissions).map(drop).map_err(|_| refused())
+    let no_rail = app.review_layout_default;
+    Arc::make_mut(&mut app.dock).apply(Action::move_column(panel, to), false, |p| permissions_for(p, no_rail)).map(drop).map_err(|_| refused())
 }
 
 /// Puts the rail, and the side panels that share its edge, on `side`. The toolbar goes along only while it is docked at
@@ -952,7 +1026,8 @@ fn move_to_edge(app: &mut PdfCraftApp, panel: PanelId, edge: DockEdge) -> Result
 pub(crate) fn set_rail_side(app: &mut PdfCraftApp, side: DockSide) -> Result<(), String> {
     let edge = rail_edge(side);
     let toolbar = (edge_of(&app.dock, PanelId::Toolbar) == Some(rail_edge(app.rail_side))).then_some(PanelId::Toolbar);
-    for panel in toolbar.into_iter().chain(SIDE) {
+    let panels: &[PanelId] = if app.review_layout_default { &SIDE_RIGHT } else { &SIDE };
+    for panel in toolbar.into_iter().chain(panels.iter().copied()) {
         if app.dock.layout().contains(&panel) {
             move_to_edge(app, panel, edge)?;
         }
@@ -987,11 +1062,12 @@ pub(crate) fn set_tools_on_right(app: &mut PdfCraftApp, on_right: bool) -> Resul
     if tools_on_right(app) == on_right {
         return Ok(());
     }
+    let no_rail = app.review_layout_default;
     let move_closed = |workspace: &mut Workspace<PanelId>| -> Result<(), DockError> {
-        set_shown(workspace, PanelId::Tools, true)?;
+        set_shown_for(workspace, PanelId::Tools, true, no_rail)?;
         let to = edge_target(workspace, edge);
-        workspace.apply(Action::move_column(PanelId::Tools, to), false, permissions)?;
-        set_shown(workspace, PanelId::Tools, false)
+        workspace.apply(Action::move_column(PanelId::Tools, to), false, |p| permissions_for(p, no_rail))?;
+        set_shown_for(workspace, PanelId::Tools, false, no_rail)
     };
     // Tried on a copy first, so a refused step leaves the dock as it was.
     move_closed(&mut (*app.dock).clone()).map_err(|_| refused())?;
@@ -1013,7 +1089,9 @@ fn edge_param(value: &str, key: &str) -> Result<DockEdge, String> {
 /// dragging a divider or by `ui.dock.apply`.
 pub fn command(app: &mut PdfCraftApp, reset: bool, params: &Value) -> Result<Value, String> {
     if reset {
-        Arc::make_mut(&mut app.dock).replace(default_workspace(app.rail_side));
+        let next = if app.review_layout_default { review_workspace(app.rail_side) } else { default_workspace(app.rail_side) };
+        Arc::make_mut(&mut app.dock).replace(next);
+        app.toolbar_tools_open = app.dock.layout().contains(&PanelId::Tools);
         app.place_toolbar = true;
         return Ok(json!({ "side_panels": state(app) }));
     }
@@ -1561,10 +1639,29 @@ mod tests {
         for close in [Action::close(PanelId::Bookmarks), Action::close_group(PanelId::Bookmarks), Action::close_others(PanelId::Bookmarks)] {
             let mut workspace = default_workspace(DockSide::End);
             set_shown(&mut workspace, PanelId::Bookmarks, true).unwrap();
-            if let Some(action) = keep_rail_icons(close.clone()) {
+            if let Some(action) = keep_rail_icons(close.clone(), false) {
                 workspace.apply(action, false, permissions).unwrap();
             }
             assert!(SIDE.iter().all(|panel| workspace.layout().contains(panel)), "{close:?} dropped a rail icon");
         }
+    }
+
+    #[test]
+    fn review_workspace_docks_bookmarks_left_without_rail_and_comments_right() {
+        let mut ws = review_workspace(DockSide::End);
+        assert!(ws.layout().validate().is_ok());
+        assert_eq!(edge_of(&ws, PanelId::Bookmarks), Some(DockEdge::Start));
+        assert!(panel_is_front(&ws, PanelId::Bookmarks), "Bookmarks opens on the left by default");
+        assert!(!permissions_for(&PanelId::Bookmarks, true).collapses, "Bookmarks does not collapse to a left icon rail");
+        assert_eq!(edge_of(&ws, PanelId::Comments), Some(DockEdge::End));
+        assert!(panel_is_front(&ws, PanelId::Comments), "Comments opens on the right by default");
+        assert!(!ws.layout().contains(&PanelId::Tools), "Tools starts closed so Bookmarks owns the left edge");
+        // Closing Bookmarks under review layout closes it cleanly instead of converting to an iconic rail.
+        let close = keep_rail_icons(Action::close(PanelId::Bookmarks), true).expect("close passes through");
+        assert!(matches!(close, Action::Close { panel: PanelId::Bookmarks, .. }));
+        ws.apply(close, false, |p| permissions_for(p, true)).unwrap();
+        assert!(!ws.layout().contains(&PanelId::Bookmarks));
+        // Comments remains open on the right unaffected.
+        assert!(panel_is_front(&ws, PanelId::Comments));
     }
 }

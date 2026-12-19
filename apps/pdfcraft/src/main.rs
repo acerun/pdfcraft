@@ -789,6 +789,13 @@ fn app_creator<'a>(
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
         startup_stage(startup_time, "applying preferences");
+        // Custom local desktop build defaults:
+        // - Disable official update checks/prompts and hide welcome/community chrome.
+        // - Use the reading & review dock layout (Bookmarks on the left without a rail strip,
+        //   Comments on the right).
+        app.updates_enabled = false;
+        app.show_brand_welcome = false;
+        app.review_layout_default = true;
         let settings = initial_settings.try_borrow_mut().ok().and_then(|mut slot| slot.take()).unwrap_or_else(pdfcraft_ui_egui::settings::open);
         app.apply_settings(settings.get());
         app.attach_settings(settings);
@@ -808,7 +815,8 @@ fn app_creator<'a>(
             }
             set_taskbar_icon(window);
         }
-        app.set_startup_update_check(!is_nightly());
+        // Custom local build: disable automatic and manual update checks/prompts.
+        app.set_startup_update_check(false);
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
         app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
@@ -890,7 +898,9 @@ fn app_creator<'a>(
         // helper records one, and only Windows builds take craft-update. After the files open, so
         // a file error shows with it instead of replacing it.
         #[cfg(windows)]
-        if let Ok(paths) = craft_update::Paths::for_app(&pdfcraft_ui_egui::UPDATE_APP) {
+        if app.updates_enabled
+            && let Ok(paths) = craft_update::Paths::for_app(&pdfcraft_ui_egui::UPDATE_APP)
+        {
             notify_failed_update(&mut app, &paths);
         }
         for (k, v) in options {

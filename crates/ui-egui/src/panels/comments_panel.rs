@@ -9,16 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use craft::behavior::IconId;
-use craft::review::ui::comments::{
-    CommentEdit, CommentsHeader, CommentsPanel, CommentsPanelOutput, CommentsPanelState, comments_filter_menu, comments_more_menu,
-};
+use craft::review::ui::comments::{CommentEdit, CommentsHeader, CommentsPanel, CommentsPanelOutput, CommentsPanelState, comments_more_menu};
 use craft::review::{CommentAnchor, CommentThread, PageOrder, ReviewStatus, ReviewerStatus, ThreadId};
-use craft::theme::{ControlSize, TypeRole};
-use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Entry, Props as _, SelectMode, Show as _};
-use craft::ui::display::{Shade, Text};
+use craft::theme::{ControlSize, TypeRole, Variant};
+use craft::ui::buttons::{Button, IconButton};
+use craft::ui::contract::{Entry, Pad, Props as _, RowAlign, SelectMode, Show as _, ShowContainer as _, clicked};
+use craft::ui::display::{Icon, Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::{IconSpec, SubmitKey};
 use craft::ui::runtime::env::Env;
+use craft::ui::style::SurfaceKind;
 use pdfcraft_engine::{Document, Edit, NoteIcon, ReviewState, Shape};
 use pdfcraft_render::{Annotation, AttachmentSource, DocInfo, ReviewStates};
 
@@ -567,8 +567,160 @@ pub(crate) fn show(
     apply_panel_output(&cx, comments, output, edited_before, nav)
 }
 
-/// The Comments panel header's search toggle and its filter and options menus. Returns the command of
-/// the "…" menu row picked, for the caller to run.
+/// Action triggered from the compact Shared Review card shown at the top of the Comments panel.
+pub(crate) enum SharedReviewAction {
+    #[cfg(not(target_arch = "wasm32"))]
+    Check,
+    #[cfg(not(target_arch = "wasm32"))]
+    Publish {
+        force_delete: bool,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    ChooseFolder,
+    SetEmail,
+}
+
+/// Compact Shared Review sync card displayed at the top of the Comments panel instead of over the
+/// PDF canvas, keeping the reading area unobstructed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shared_review_card(view: &mut crate::DocView, doc: &Document, prefs: &CommentPrefs, ui: &mut egui::Ui) -> Option<SharedReviewAction> {
+    let meta = doc.shared_review()?;
+    if view.shared_review.bar_dismissed {
+        return None;
+    }
+    let has_email = prefs.review_identity().is_some();
+    let pending = prefs.review_identity().map(|id| doc.shared_review_pending(&id)).unwrap_or_default();
+    let needs_folder = crate::shared_review::effective_folder(meta, &view.shared_review).is_none();
+    let text = shared_review_card_text(&view.shared_review, doc.shared_review_sync(), pending, has_email, needs_folder);
+    let mut action = None;
+    let mut dismissed = false;
+    let blocked = view.shared_review.blocked_deletes > 0;
+    let has_error = view.shared_review.last_error.is_some();
+
+    Stack::new().label(tl!("Shared review")).fill_width().surface(SurfaceKind::Raised).pad(Pad::Control).show(ui, |ui, _| {
+        Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                Icon::new(IconSpec::svg(IconId::new("messages-square"))).show(ui);
+                Text::new(tl!("Shared review").to_string()).role(TypeRole::Label).show(ui);
+            });
+            if clicked(&IconButton::new(IconId::new("close")).size(ControlSize::Sm).label(tl!("Dismiss")).show(ui)) {
+                dismissed = true;
+            }
+        });
+        Text::new(text.clone()).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if (needs_folder || has_error)
+                && clicked(&Button::new(tl!("Choose folder…").to_string()).size(ControlSize::Sm).variant(Variant::SECONDARY).show(ui))
+            {
+                action = Some(SharedReviewAction::ChooseFolder);
+            }
+            if !has_email && clicked(&Button::new(tl!("Set email…").to_string()).size(ControlSize::Sm).variant(Variant::SECONDARY).show(ui)) {
+                action = Some(SharedReviewAction::SetEmail);
+            }
+            if blocked && clicked(&Button::new(tl!("Publish anyway").to_string()).size(ControlSize::Sm).variant(Variant::PRIMARY).show(ui)) {
+                action = Some(SharedReviewAction::Publish { force_delete: true });
+            }
+            let publish_primary = pending.total() > 0 && !blocked && has_email;
+            let check_variant = if publish_primary { Variant::SECONDARY } else { Variant::PRIMARY };
+            if clicked(&Button::new(tl!("Check for new comments").to_string()).size(ControlSize::Sm).variant(check_variant).show(ui)) {
+                action = Some(SharedReviewAction::Check);
+            }
+            let publish_variant = if publish_primary { Variant::PRIMARY } else { Variant::SECONDARY };
+            if clicked(&Button::new(tl!("Publish comments").to_string()).size(ControlSize::Sm).variant(publish_variant).show(ui)) {
+                action = Some(SharedReviewAction::Publish { force_delete: false });
+            }
+        });
+    });
+    ui.add_space(4.0);
+    if dismissed {
+        view.shared_review.bar_dismissed = true;
+    }
+    action
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_review_card_text(
+    state: &crate::SharedReviewViewState,
+    tracker: &pdfcraft_engine::shared_review::SyncTracker,
+    pending: pdfcraft_engine::shared_review::PendingChanges,
+    has_email: bool,
+    needs_folder: bool,
+) -> String {
+    let lang = crate::i18n::current();
+    match state.busy {
+        Some(crate::ReviewBusy::Checking) => return tl!("Checking for new comments…").to_string(),
+        Some(crate::ReviewBusy::Publishing) => return tl!("Publishing comments…").to_string(),
+        None => {}
+    }
+    if state.blocked_deletes > 0 {
+        return crate::i18n::trn(
+            lang,
+            state.blocked_deletes as u64,
+            "{n} deleted comment has replies from other reviewers and was kept on the server.",
+            "{n} deleted comments have replies from other reviewers and were kept on the server.",
+        );
+    }
+    if let Some(error) = state.last_error.as_deref() {
+        return error.to_owned();
+    }
+    if needs_folder {
+        return tl!("Choose the shared review folder to check for and publish comments.").to_string();
+    }
+    if !has_email {
+        return match state.last_status.as_deref() {
+            Some(status) => crate::i18n::fmt(tl!("{status} Set your email to publish comments."), &[("status", status)]),
+            None => tl!("Set your email to publish your comments.").to_string(),
+        };
+    }
+    if pending.total() > 0 {
+        let count = crate::i18n::trn(lang, pending.total() as u64, "{n} unpublished change", "{n} unpublished changes");
+        return match state.last_status.as_deref() {
+            Some(status) => crate::i18n::fmt(tl!("{count} ({status})."), &[("count", &count), ("status", status)]),
+            None => crate::i18n::fmt(tl!("{count} ready to publish."), &[("count", &count)]),
+        };
+    }
+    if let Some(status) = state.last_status.as_deref() {
+        return status.to_owned();
+    }
+    if tracker.synced_once { tl!("Comments are up to date.").to_string() } else { tl!("Check for new comments or publish yours.").to_string() }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn shared_review_card(view: &mut crate::DocView, doc: &Document, prefs: &CommentPrefs, ui: &mut egui::Ui) -> Option<SharedReviewAction> {
+    doc.shared_review()?;
+    if view.shared_review.bar_dismissed {
+        return None;
+    }
+    let has_email = prefs.review_identity().is_some();
+    let mut action = None;
+    let mut dismissed = false;
+    Stack::new().label(tl!("Shared review")).fill_width().surface(SurfaceKind::Raised).pad(Pad::Control).show(ui, |ui, _| {
+        Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                Icon::new(IconSpec::svg(IconId::new("messages-square"))).show(ui);
+                Text::new(tl!("Shared review").to_string()).role(TypeRole::Label).show(ui);
+            });
+            if clicked(&IconButton::new(IconId::new("close")).size(ControlSize::Sm).label(tl!("Dismiss")).show(ui)) {
+                dismissed = true;
+            }
+        });
+        Text::new(tl!("Syncing with a shared review folder is available in the desktop app.").to_string())
+            .role(TypeRole::Caption)
+            .shade(Shade::Muted)
+            .show(ui);
+        if !has_email && clicked(&Button::new(tl!("Set email…").to_string()).size(ControlSize::Sm).variant(Variant::SECONDARY).show(ui)) {
+            action = Some(SharedReviewAction::SetEmail);
+        }
+    });
+    ui.add_space(4.0);
+    if dismissed {
+        view.shared_review.bar_dismissed = true;
+    }
+    action
+}
+
+/// The Comments panel header's search toggle and its filter popover and options menus. Returns the
+/// command of the action picked (from the filter popover or "…" menu), for the caller to run.
 pub(crate) fn header(
     ui: &mut egui::Ui,
     doc: &Document,
@@ -580,8 +732,9 @@ pub(crate) fn header(
     let cached = ensure_cached(cache, doc, prefs);
     let list = &cached.threads;
     let env = Env::of(ui);
-    // The dock supplies the small Close button immediately after these three actions.
-    let action_width = 4.0 * env.tokens.size.control.sm + 3.0 * env.tokens.space.gap.item;
+    // The dock supplies the small Close button immediately after these three actions; reserve one
+    // extra gap so More options never touches Close.
+    let action_width = 4.0 * env.tokens.size.control.sm + 4.0 * env.tokens.space.gap.item;
     let room = ui.available_width();
     if room.is_finite() && !ui.is_sizing_pass() && room > action_width {
         ui.add_space(room - action_width);
@@ -597,12 +750,16 @@ pub(crate) fn header(
             state.search.clear();
         }
     }
+    let filter_active = state.filter.is_active() || doc.comments_hidden();
     let filter = IconButton::new(IconSpec::svg(IconId::new("funnel")))
         .size(ControlSize::Sm)
         .label(tl!("Filter comments").to_string())
-        .selected(state.filter.is_active())
+        .selected(filter_active)
         .show(ui);
-    comments_filter_menu(ui, &filter, list, state);
+    if filter_active {
+        super::comments_filter::paint_active_dot(ui, &filter);
+    }
+    let filter_cmd = super::comments_filter::show(ui, &filter, list, state, doc.comments_hidden(), enabled("comment.hide_all"));
     let more = IconButton::new(IconSpec::svg(IconId::new("more"))).size(ControlSize::Sm).label(tl!("More options").to_string()).show(ui);
     let hide_all = if doc.comments_hidden() { tl!("Show all comments") } else { tl!("Hide all comments") };
     let mut rows = vec![
@@ -619,7 +776,8 @@ pub(crate) fn header(
     // Into the pages, for good once saved: apart from the list's other commands.
     rows.push(Entry::separator());
     rows.push(Entry::new("comment.flatten", tl!("Flatten comments").to_string()).enabled(enabled("comment.flatten")));
-    comments_more_menu(ui, &more, list, state, &rows)
+    let more_cmd = comments_more_menu(ui, &more, list, state, &rows);
+    filter_cmd.or(more_cmd)
 }
 
 #[cfg(test)]

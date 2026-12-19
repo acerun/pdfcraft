@@ -119,7 +119,12 @@ impl PdfCraftApp {
             return;
         }
         if let Some(panel) = crate::menus::panel(&fired.command) {
-            self.choose_right_panel(Some(panel));
+            if self.review_layout_default && panel == crate::RightPanel::Bookmarks {
+                let open = crate::side_panels::panel_is_front(&self.dock, crate::side_panels::PanelId::Bookmarks);
+                crate::side_panels::set_panel_visible(self, crate::side_panels::PanelId::Bookmarks, !open);
+            } else {
+                self.choose_right_panel(Some(panel));
+            }
             return;
         }
         if self.run_catalog_command(ctx, fired) {

@@ -403,6 +403,9 @@ impl PdfCraftApp {
             last_session: Default::default(),
             session_keeper: Default::default(),
             reload_changed_files: true,
+            updates_enabled: true,
+            show_brand_welcome: true,
+            review_layout_default: false,
             update_check_at_start: true,
             last_update_prompt_day: None,
             at_exit: None,
@@ -611,7 +614,7 @@ impl PdfCraftApp {
 
     /// The right panel showing, as the dock has it.
     pub(crate) fn right(&self) -> Option<RightPanel> {
-        side_panels::right_of(&self.dock)
+        side_panels::right_of_app(self)
     }
 
     /// Whether the dock has the Tools panel open; Read mode and the expanded All tools view hide it without closing it.
@@ -829,7 +832,7 @@ impl eframe::App for PdfCraftApp {
         {
             let _ = self.save_jobs.shutdown(std::time::Duration::from_secs(5));
             let _ = self.autosave_jobs.shutdown(std::time::Duration::from_secs(2));
-            if !crate::settings::is_nightly() {
+            if self.updates_enabled && !crate::settings::is_nightly() {
                 self.updater.start_pending_update();
             }
         }

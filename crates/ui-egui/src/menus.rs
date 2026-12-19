@@ -398,6 +398,9 @@ impl PdfCraftApp {
         sign.extend(list(SIGN, &mut used));
         let window = list(WINDOW, &mut used);
         let mut help = list(HELP, &mut used);
+        if !self.updates_enabled {
+            help.retain(|node| !matches!(node, Node::Item(it) if it.command.id == "help.check_updates"));
+        }
         let mut view = vec![
             Node::submenu(tl!("Zoom"), list(ZOOM, &mut used)),
             Node::submenu(tl!("Rotate view"), list(&[ROTATE_CW, ROTATE_CCW], &mut used)),
@@ -782,5 +785,14 @@ mod tests {
         ctx.set_os(egui::os::OperatingSystem::Mac);
         let mac = craft::menu::mac_layout(&app.menu_bar(&ctx), &layout_options()).bar;
         assert_eq!(item(&mac, &quit).shortcut, expected, "Quit keeps the registry's shortcut on macOS");
+    }
+
+    #[test]
+    fn updates_disabled_hides_check_for_updates_menu_item() {
+        let (mut app, ctx) = app(&["a.pdf"]);
+        app.updates_enabled = false;
+        let bar = linux(&app, &ctx);
+        assert!(bar.find(&CommandRef::new("help.check_updates")).is_none(), "Check for updates is hidden when updates are disabled");
+        assert!(bar.find(&CommandRef::new("help.about")).is_some(), "About remains in the Help menu");
     }
 }

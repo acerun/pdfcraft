@@ -261,3 +261,114 @@ fn manual_jobs_check_publish_and_cross_user_reply_protection() {
     assert_eq!(h.state().views[0].shared_review.blocked_deletes, 0);
     assert!(!std::fs::read_to_string(&bob_file).unwrap().contains("Bob note"));
 }
+
+#[test]
+fn desktop_review_layout_hides_welcome_docks_bookmarks_left_and_filters_comments() {
+    let dir = TempDir::new("desktop_review");
+    let uri = path_to_file_uri(dir.path());
+    let mut cos = pdfcraft_cos::Document::open(std::sync::Arc::new(shared_review_pdf(&uri))).unwrap();
+    let root = cos.root().unwrap();
+    // Add a nested outline so Expand/Collapse all bookmark buttons appear.
+    let child_ref = cos.add(pdfcraft_cos::Dict::new());
+    let parent_ref = cos.add(pdfcraft_cos::Dict::new());
+    let outlines_ref = cos.add(pdfcraft_cos::Dict::new());
+    cos.update_dict(child_ref, |d| {
+        d.set(b"Title".to_vec(), pdfcraft_cos::PdfString::text("Section 1.1"));
+        d.set(b"Parent".to_vec(), pdfcraft_cos::Object::Ref(parent_ref));
+    })
+    .unwrap();
+    cos.update_dict(parent_ref, |d| {
+        d.set(b"Title".to_vec(), pdfcraft_cos::PdfString::text("Chapter 1"));
+        d.set(b"Parent".to_vec(), pdfcraft_cos::Object::Ref(outlines_ref));
+        d.set(b"First".to_vec(), pdfcraft_cos::Object::Ref(child_ref));
+        d.set(b"Last".to_vec(), pdfcraft_cos::Object::Ref(child_ref));
+        d.set(b"Count".to_vec(), pdfcraft_cos::Object::Int(-1));
+    })
+    .unwrap();
+    cos.update_dict(outlines_ref, |d| {
+        d.set(b"Type".to_vec(), pdfcraft_cos::Object::name("Outlines"));
+        d.set(b"First".to_vec(), pdfcraft_cos::Object::Ref(parent_ref));
+        d.set(b"Last".to_vec(), pdfcraft_cos::Object::Ref(parent_ref));
+        d.set(b"Count".to_vec(), pdfcraft_cos::Object::Int(1));
+    })
+    .unwrap();
+    cos.update_dict(root, |d| d.set(b"Outlines".to_vec(), pdfcraft_cos::Object::Ref(outlines_ref))).unwrap();
+    let bytes = pdfcraft_cos::write_full(&cos, &pdfcraft_cos::SaveOptions::default()).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.comment_prefs.auto_check_shared_review = false;
+        app.updates_enabled = false;
+        app.show_brand_welcome = false;
+        app.review_layout_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+
+    // Home hides Discord, Welcome header, and community card.
+    assert!(h.query_by_label("Discord").is_none());
+    assert!(h.query_by_label_contains("Welcome to PdfCraft").is_none());
+    assert!(h.query_by_label("Join the ArtCraft community").is_none());
+
+    // Open shared-review PDF with nested bookmarks -> Bookmarks on left, Comments on right.
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "manual_review.pdf", None, bytes).unwrap();
+    h.run_steps(5);
+
+    // Chapter 1 starts collapsed (/Count -1); clicking Expand all reveals Section 1.1.
+    let expand_btn = h.get_by_label("Expand all bookmarks");
+    assert!(expand_btn.rect().center().x < 450.0, "Bookmarks panel sits on the left");
+    assert!(h.query_by_label_contains("Section 1.1").is_none());
+    expand_btn.click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Section 1.1").is_some(), "Expand all opens nested bookmarks");
+    h.get_by_label("Collapse all bookmarks").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Section 1.1").is_none(), "Collapse all folds nested bookmarks");
+
+    // Shared Review sync card sits inside the right-hand Comments panel, not over the left canvas.
+    let check_btn = h.get_by_label("Check for new comments");
+    assert!(check_btn.rect().center().x > 900.0, "Shared Review card is inside the right-hand Comments panel");
+
+    // Add two comments (one Accepted, one None) and verify the chip-based filter popover.
+    let hl1 = Shape::TextMarkup { kind: Markup::Highlight, quads: vec![[40.0, 650.0, 120.0, 650.0, 40.0, 640.0, 120.0, 640.0]] };
+    assert!(h.state_mut().apply_edit(
+        &ctx,
+        Edit::AddAnnotation(NewAnnotation {
+            page: 0,
+            style: Style::default_for(&hl1),
+            shape: hl1,
+            contents: "Unreviewed highlight".into(),
+            author: "Alice".into(),
+        })
+    ));
+    let hl2 = Shape::TextMarkup { kind: Markup::Highlight, quads: vec![[40.0, 620.0, 120.0, 620.0, 40.0, 610.0, 120.0, 610.0]] };
+    assert!(h.state_mut().apply_edit(
+        &ctx,
+        Edit::AddAnnotation(NewAnnotation {
+            page: 0,
+            style: Style::default_for(&hl2),
+            shape: hl2,
+            contents: "Accepted highlight".into(),
+            author: "Bob".into(),
+        })
+    ));
+    assert!(
+        h.state_mut()
+            .apply_edit(&ctx, Edit::SetAnnotationStatus { page: 0, index: 1, state: pdfcraft_engine::ReviewState::Accepted, author: "Bob".into() })
+    );
+    h.run_steps(4);
+
+    h.get_by_label("Filter comments").click();
+    h.run_steps(3);
+    h.get_by_label("Accepted").click();
+    h.run_steps(2);
+    h.get_by_label("Apply").click();
+    h.run_steps(4);
+
+    assert!(h.query_by_label_contains("Accepted highlight").is_some(), "Accepted comment stays visible");
+    assert!(h.query_by_label_contains("Unreviewed highlight").is_none(), "None-status comment is filtered out");
+}

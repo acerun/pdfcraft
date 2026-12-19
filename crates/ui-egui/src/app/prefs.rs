@@ -261,8 +261,12 @@ impl PdfCraftApp {
             javascript: Some(self.session.javascript()),
         };
         // PLAN: assumed app fields `dock`, `rail_side`, `recent_view`, `recent_sort` (chrome-w13, chrome-w16)
-        let dock =
-            settings::Dock { dock: json_text(&*self.dock), rail_side: name_of(&self.rail_side), rail_controls_top: Some(self.rail_controls_top) };
+        let dock = settings::Dock {
+            dock: json_text(&*self.dock),
+            rail_side: name_of(&self.rail_side),
+            rail_controls_top: Some(self.rail_controls_top),
+            layout_version: self.review_layout_default.then_some(settings::REVIEW_DOCK_VERSION),
+        };
         let recent = settings::Recent {
             recent: json_text(&self.recent.iter().take(self.recent_limit).collect::<Vec<_>>()),
             recent_limit: u32::try_from(self.recent_limit).ok(),
@@ -302,15 +306,25 @@ impl PdfCraftApp {
     }
 
     fn apply_dock(&mut self, s: &settings::Dock) {
-        if let Some(workspace) = parsed(&s.dock).and_then(|v| serde_json::from_value(v).ok()) {
-            std::sync::Arc::make_mut(&mut self.dock).replace(workspace);
-            self.toolbar_restored = true;
-        }
         if let Some(side) = s.rail_side.as_deref().and_then(from_name) {
             self.rail_side = side;
         }
         if let Some(top) = s.rail_controls_top {
             self.rail_controls_top = top;
+        }
+        if self.review_layout_default && s.layout_version.unwrap_or(0) < settings::REVIEW_DOCK_VERSION {
+            std::sync::Arc::make_mut(&mut self.dock).replace(crate::side_panels::review_workspace(self.rail_side));
+            self.toolbar_tools_open = self.dock.layout().contains(&crate::side_panels::PanelId::Tools);
+            self.toolbar_restored = true;
+            return;
+        }
+        if let Some(workspace) = parsed(&s.dock).and_then(|v| serde_json::from_value(v).ok()) {
+            std::sync::Arc::make_mut(&mut self.dock).replace(workspace);
+            self.toolbar_tools_open = self.dock.layout().contains(&crate::side_panels::PanelId::Tools);
+            self.toolbar_restored = true;
+        } else if self.review_layout_default {
+            std::sync::Arc::make_mut(&mut self.dock).replace(crate::side_panels::review_workspace(self.rail_side));
+            self.toolbar_tools_open = self.dock.layout().contains(&crate::side_panels::PanelId::Tools);
         }
     }
 

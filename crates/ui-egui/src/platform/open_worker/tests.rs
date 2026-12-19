@@ -281,7 +281,7 @@ fn chosen_tool_runs_after_preparation(extension: &str, bytes: Vec<u8>) {
     if extension == "pdf" {
         assert_eq!(chosen.path.as_deref(), Some(file.path().as_str()));
         assert_eq!(chosen.info.pages.len(), 2);
-        assert_eq!(chosen.bytes.as_slice(), bytes.as_slice(), "the selected PDF's contents are retained");
+        assert_eq!(chosen.working_bytes().as_slice(), bytes.as_slice(), "the selected PDF's contents are retained");
     } else {
         assert!(chosen.dirty && chosen.path.is_none(), "conversion produces a new unsaved PDF");
         assert_eq!(chosen.info.pages.len(), 1);

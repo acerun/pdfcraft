@@ -41,6 +41,7 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
     let mut sig_action: Option<crate::sign_ui::PanelAction> = None;
     let mut a11y_action: Option<crate::a11y_ui::PanelAction> = None;
     let mut compare_action: Option<crate::compare_ui::PanelAction> = None;
+    let mut review_action: Option<crate::comments_panel::SharedReviewAction> = None;
     {
         let Some(doc) = app.session.get(id) else { return };
         let Some(view) = app.views.get_mut(index) else { return };
@@ -51,6 +52,7 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
         let compare = &app.compare;
         match panel {
             RightPanel::Comments => {
+                review_action = crate::comments_panel::shared_review_card(view, doc, prefs, ui);
                 let current_page = view.current();
                 if let Some(e) =
                     crate::comments_panel::show(ui, doc, &mut view.session.comments, current_page, &mut view.comments_cache, prefs, &mut result.nav)
@@ -88,6 +90,16 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
     }
     if let Some(a) = compare_action {
         app.compare_action(ui.ctx(), index, a);
+    }
+    match review_action {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(crate::comments_panel::SharedReviewAction::Check) => app.start_shared_review_check(&ctx, id),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(crate::comments_panel::SharedReviewAction::Publish { force_delete }) => app.start_shared_review_publish(&ctx, id, force_delete),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(crate::comments_panel::SharedReviewAction::ChooseFolder) => app.choose_shared_review_folder(id),
+        Some(crate::comments_panel::SharedReviewAction::SetEmail) => app.open_preferences_at("comment"),
+        None => {}
     }
     match sig_action {
         Some(crate::sign_ui::PanelAction::Validate) => app.run_command(&ctx, "sign.validate"),

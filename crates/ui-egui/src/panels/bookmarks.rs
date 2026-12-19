@@ -8,6 +8,7 @@ use craft::behavior::IconId;
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Mixed, Selection};
 use craft::i18n::matcher::Matcher;
 use craft::keymap::CommandRef;
+use craft::theme::ControlSize;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
@@ -112,11 +113,17 @@ pub(super) fn options_menu(_app: &PdfCraftApp) -> Vec<PanelRow> {
     .collect()
 }
 
-/// The header's New bookmark button, shown while the document may be edited.
+/// The header's Expand all, Collapse all, and New bookmark buttons.
 pub(super) fn header(app: &PdfCraftApp, ui: &mut egui::Ui) {
-    let editable = app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
+    let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
+    let has_nested = doc.is_some_and(|d| d.info.outline.iter().any(|item| !item.children.is_empty()));
+    let editable = doc.is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
+    if has_nested {
+        IconButton::command(IconSpec::svg(IconId::new("chevrons-down")), CommandRef::new("bookmark.expand_all")).size(ControlSize::Sm).show(ui);
+        IconButton::command(IconSpec::svg(IconId::new("chevrons-up")), CommandRef::new("bookmark.collapse_all")).size(ControlSize::Sm).show(ui);
+    }
     if editable {
-        IconButton::command(IconSpec::svg(IconId::new("bookmark-plus")), CommandRef::new("bookmark.add")).show(ui);
+        IconButton::command(IconSpec::svg(IconId::new("bookmark-plus")), CommandRef::new("bookmark.add")).size(ControlSize::Sm).show(ui);
     }
 }
 

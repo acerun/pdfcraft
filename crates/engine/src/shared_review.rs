@@ -306,6 +306,7 @@ mod tests {
         let mut session = Session::new().with_clock(|| 1_797_589_800);
         let bytes = Arc::new(shared_review_pdf("smb://fileserver.local/reviews/.adobe/spec__rev-engine-1/"));
         let id = session.open("spec_review.pdf", None, bytes, None).unwrap();
+        assert!(session.take_js_errors(id).is_empty(), "Collab.registerReview document script must run without JS errors");
 
         let doc = session.get(id).unwrap();
         let meta = doc.shared_review().expect("must discover shared review on open");

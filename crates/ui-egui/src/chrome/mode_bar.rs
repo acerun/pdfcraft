@@ -60,6 +60,8 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         // A tab shows its tools panel. With the panel closed, no tab is selected, so the
         // framework can select the same workspace again by pointer, keyboard, or accessibility.
         let shown = MODES.iter().position(|(mode, _)| app.left_open() && *mode == app.mode);
+        let show_bookmarks_btn = app.review_layout_default && app.active.is_some();
+        let bookmarks_open = show_bookmarks_btn && crate::side_panels::panel_is_front(&app.dock, crate::side_panels::PanelId::Bookmarks);
         Bar::new(tl!("Modes"), BarKind::Tool)
             .trailing(|ui, _| {
                 if hidden.toolbar {
@@ -72,6 +74,12 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 }
                 // Production puts the search first and the document buttons at the right edge.
                 if document_buttons {
+                    if show_bookmarks_btn {
+                        IconButton::command(IconId::new("bookmark"), crate::menus::panel_command("bookmarks"))
+                            .label(tl!("Bookmarks"))
+                            .selected(bookmarks_open)
+                            .show(ui);
+                    }
                     IconButton::command(IconId::new("info"), "file.properties").show(ui);
                     IconButton::command(IconId::new("save"), "file.save").show(ui);
                     IconButton::command(IconId::new("printer"), "print.dialog").show(ui);

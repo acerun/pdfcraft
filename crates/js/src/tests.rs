@@ -407,6 +407,24 @@ fn reset_form_and_field_setters_still_read_short_arrays() {
 }
 
 #[test]
+fn collab_shared_review_script_runs_without_error() {
+    let script = r#"
+        Collab.showAnnotToolsWhenNoCollab = true;
+        Collab.registerReview({
+            id: (new String("a1b2c3d4")),
+            initiator: (new String("lead@example.com")),
+            source: (new String("smb://fileserver.local/reviews/.adobe/spec__a1b2c3d4/")),
+            driver: (new String("urn://ns.adobe.com/Collaboration/SharedReview/SMB")),
+            versionInfo: (new Number(26))
+        });
+        Collab.addStateModel({ cName: "Review", cUIName: "Review", oStates: {} });
+        Collab.removeStateModel("Review");
+    "#;
+    let o = go(script, &Event::doc("Open"));
+    assert_eq!(o.error, None);
+}
+
+#[test]
 fn document_requests_and_console() {
     let o = go(
         "console.println('hello ' + this.documentFileName + ' ' + numPages + ' ' + info.title); this.pageNum = 2; \

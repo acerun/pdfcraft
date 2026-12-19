@@ -626,6 +626,20 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_property(js_string!("display"), display, rw)?;
     let color = color_object(ctx);
     ctx.register_global_property(js_string!("color"), color, rw)?;
+    // Shared-review PDFs embed a document-level `Collab.registerReview({...})` script whose
+    // metadata `pdfcraft_xfdf::shared_review` discovers directly from the COS tree; expose
+    // `Collab` as a no-op host object so opening those PDFs runs cleanly without a
+    // `ReferenceError`.
+    let collab = ObjectInitializer::new(ctx)
+        .function(NativeFunction::from_fn_ptr(noop), js_string!("registerReview"), 1)
+        .function(NativeFunction::from_fn_ptr(noop), js_string!("addStateModel"), 1)
+        .function(NativeFunction::from_fn_ptr(noop), js_string!("removeStateModel"), 1)
+        .function(NativeFunction::from_fn_ptr(noop), js_string!("documentToStore"), 1)
+        .property(js_string!("showAnnotToolsWhenNoCollab"), true, rw)
+        .property(js_string!("defaultStore"), s(""), rw)
+        .property(js_string!("user"), s(""), rw)
+        .build();
+    ctx.register_global_property(js_string!("Collab"), collab, rw)?;
     crate::source::install(ctx)?;
     Ok(())
 }

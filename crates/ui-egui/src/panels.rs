@@ -8,6 +8,7 @@ use crate::{LeftPanel, PdfCraftApp, RightPanel};
 pub(super) mod all_tools_ui;
 mod attachments;
 pub(crate) mod bookmarks;
+mod comments_filter;
 pub(super) mod comments_panel;
 mod edit;
 mod fields;
