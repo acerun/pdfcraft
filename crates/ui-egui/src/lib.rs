@@ -916,6 +916,8 @@ pub struct PdfCraftApp {
     /// The version the running app gives for itself (a nightly's own version string), for the same button;
     /// the host sets it, and a host that gives none reads as the release version.
     pub build_version: Option<String>,
+    /// Optional short fork note shown in Help ▸ About on modified desktop builds.
+    pub about_fork_note: Option<String>,
     /// A document asked to open this address; the user hasn't answered yet (#90, #91).
     pub pending_link: Option<PendingLink>,
     /// A document just opened asks for its window to fit its first page or to be centred

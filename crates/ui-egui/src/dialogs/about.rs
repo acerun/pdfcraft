@@ -19,7 +19,27 @@ const COPY_LINK: &str = "pdfcraft:copy-version-info";
 /// What the About tab shows: PdfCraft's name, blurb and version, the ArtCraft brand, and the community links
 /// with the Copy version info action after them. `version` is the one the running app gives for itself, so
 /// the tab shows the version that Copy version info copies.
+#[cfg(test)]
 fn info(version: Option<&str>) -> AboutInfo {
+    info_with_fork_note(version, None)
+}
+
+/// Builds [`AboutInfo`] for either upstream (`fork_note == None`) or a modified fork build.
+///
+/// Per `docs/brand/LICENSE-brand.txt`, modified distributions omit the ArtCraft trademark SVGs and
+/// credit upstream PdfCraft in plain text alongside the short fork note.
+fn info_with_fork_note(version: Option<&str>, fork_note: Option<&str>) -> AboutInfo {
+    let built_with = "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)";
+    let copy = AboutLink::new(tl!("Copy version info").to_string(), COPY_LINK).icon(IconId::new("copy"));
+    if let Some(note) = fork_note {
+        let base = tl!("Based on PdfCraft by the ArtCraft team (storytold/pdfcraft). MIT OR Apache-2.0.");
+        let note = note.trim();
+        let blurb = if note.is_empty() { base.to_string() } else { format!("{base}\n{}", tl!(note)) };
+        let upstream = AboutLink::new(tl!("PdfCraft on GitHub").to_string(), pdfcraft_engine::links::GITHUB).icon(IconId::new("code-xml"));
+        return AboutInfo::new("PdfCraft", blurb, pdfcraft_engine::build_info::version_reported(version))
+            .built_with(built_with)
+            .links([upstream, copy]);
+    }
     let info = AboutInfo::new(
         "PdfCraft",
         tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),
@@ -27,8 +47,7 @@ fn info(version: Option<&str>) -> AboutInfo {
     )
     .mark(AboutImage::svg("ArtCraft", MARK))
     .part_of(AboutImage::svg("ArtCraft", LOGO).dark(LOGO_WHITE))
-    .built_with("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)");
-    let copy = AboutLink::new(tl!("Copy version info").to_string(), COPY_LINK).icon(IconId::new("copy"));
+    .built_with(built_with);
     info.links(
         pdfcraft_engine::links::LINKS
             .iter()
@@ -44,7 +63,11 @@ fn info(version: Option<&str>) -> AboutInfo {
 impl PdfCraftApp {
     /// Opens the About window on `tab` (Help ▸ About, `help.about`).
     pub(crate) fn open_about(&mut self, tab: AboutTab) {
-        crate::dialogs::host::open(self, HostedAbout::new(info(self.build_version.as_deref()), crate::credits_data::credits()).tab(tab));
+        crate::dialogs::host::open(
+            self,
+            HostedAbout::new(info_with_fork_note(self.build_version.as_deref(), self.about_fork_note.as_deref()), crate::credits_data::credits())
+                .tab(tab),
+        );
     }
 
     /// Opens the link the user activated in the About window, the way the `help.*` link commands do.
@@ -92,6 +115,19 @@ mod tests {
             assert_eq!(shown.url, expected.url);
             assert_eq!(shown.icon, Some(craft::behavior::IconId::new(expected.icon)));
         }
+    }
+
+    #[test]
+    fn about_fork_replaces_brand_marks_with_plain_text_attribution_and_note() {
+        let note = "Review fork enhanced for reading and SMB shared review.";
+        let info = super::info_with_fork_note(None, Some(note));
+        assert!(info.mark.is_none(), "modified builds omit ArtCraft trademark mark");
+        assert!(info.part_of.is_none(), "modified builds omit ArtCraft wordmark");
+        assert!(info.blurb.as_str().contains("storytold/pdfcraft"));
+        assert!(info.blurb.as_str().contains(note));
+        assert_eq!(info.version.as_str(), pdfcraft_engine::build_info::version());
+        let urls: Vec<&str> = info.links.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, vec![pdfcraft_engine::links::GITHUB, super::COPY_LINK]);
     }
 
     #[test]

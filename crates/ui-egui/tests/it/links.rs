@@ -142,3 +142,16 @@ fn about_copy_button_puts_the_version_info_on_the_clipboard() {
 
 /// A nightly's version string, which differs from the release version in `Cargo.toml`.
 const NIGHTLY: &str = "0.22.0-nightly.20261129.17.1.gabcdef012345";
+
+#[test]
+fn about_fork_shows_fork_note_and_upstream_attribution() {
+    let mut h = harness(|app| {
+        app.show_brand_welcome = false;
+        app.about_fork_note = Some("Review fork enhanced for reading and SMB shared review.".to_owned());
+        app.set_option(&egui::Context::default(), "dialog", "about").unwrap();
+    });
+    settled(&mut h, "PdfCraft on GitHub");
+    assert!(h.query_by_label("Copy version info").is_some());
+    assert!(h.query_by_label("Join our Discord").is_none(), "fork About omits ArtCraft community chrome");
+    assert!(h.query_by_label("ArtCraft website").is_none(), "fork About omits ArtCraft website link");
+}

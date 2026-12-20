@@ -590,6 +590,7 @@ impl PdfCraftApp {
             build_commit: None,
             build_date: None,
             build_version: None,
+            about_fork_note: None,
             pending_link: None,
             pending_window: None,
             pending_remote_link: None,
