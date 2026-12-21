@@ -825,7 +825,7 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         app.views[index].session.comments.select_only((page, annotation));
         app.views[index].session.measure.reading = Some(reading);
         app.views[index].session.measure.scale = Some(scale);
-        app.quick_tool = QuickTool::Select;
+        app.quick_tool = app.default_pointer_tool();
     }
     if let Some(tool) = tool {
         app.views[index].session.measure.cancel();

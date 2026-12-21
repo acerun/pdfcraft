@@ -21,6 +21,7 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
             }
             self.lead.key = Some(key);
             self.lead.at = at;
+            self.reveal_centered = comp.reveal_centered();
             self.reveal_with(layout, at);
         }
     }
@@ -54,11 +55,12 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
         view: Rect,
     ) -> Vec<usize> {
         let mut measured = Vec::new();
+        let centered = std::mem::take(&mut self.reveal_centered);
         let Some(at) = self.revealing.take().filter(|&at| layout.shown(at)) else { return measured };
         let ctx = ui.ctx().clone();
         let (striped, tree) = (comp.items().striped, matches!(layout.nav(), craft_behavior::NavShape::Tree));
         loop {
-            self.aim_reveal(layout, at, view.height());
+            self.aim_reveal(layout, at, view.height(), centered);
             let mut in_view = Vec::new();
             layout.visible(ScrollPos { x: self.offset_x, y: self.offset }, view.size(), &mut in_view);
             let source = &*self.source;
@@ -66,7 +68,7 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
                 in_view
                     .into_iter()
                     .chain([at])
-                    .filter(|&row| row <= at && layout.is_auto(row) && !source.section_stop(row) && !measured.contains(&row))
+                    .filter(|&row| (centered || row <= at) && layout.is_auto(row) && !source.section_stop(row) && !measured.contains(&row))
                     .map(|row| (row, hash(&source.key(row))))
                     .collect()
             });
@@ -115,11 +117,15 @@ impl<C: Collection> ItemsHooks<'_, '_, C> {
         }
     }
 
-    /// Moves the offset so that row `at` shows wholly in a view `view` high, from the nearer edge, by the layout's
-    /// extents.
-    fn aim_reveal(&mut self, layout: &C::ItemLayout, at: usize, view: f32) {
+    /// Moves the offset so that row `at` shows wholly in a view `view` high, centred vertically when
+    /// `centered` is set and otherwise from the nearer edge, by the layout's extents.
+    fn aim_reveal(&mut self, layout: &C::ItemLayout, at: usize, view: f32, centered: bool) {
         let rect = layout.rect(at, ScrollPos { x: 0.0, y: self.offset });
-        if rect.min.y < 0.0 {
+        if centered {
+            let target_top = ((view - rect.height()) * 0.5).max(0.0);
+            self.offset += f64::from(rect.min.y - target_top);
+            self.follows_end = false;
+        } else if rect.min.y < 0.0 {
             self.offset += f64::from(rect.min.y);
             self.follows_end = false;
         } else if rect.max.y > view {

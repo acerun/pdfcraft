@@ -390,8 +390,9 @@ impl PdfCraftApp {
                 };
             }
             ("quick", _) => {
-                // `--quick select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
-                self.quick_tool = match value {
+                // `--quick auto|select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
+                let tool = match value {
+                    "auto" => QuickTool::Auto,
                     "select" => QuickTool::Select,
                     measure if measure.starts_with("measure-") => QuickTool::Measure(
                         measure_ui::Tool::from_name(measure.trim_start_matches("measure-")).ok_or_else(|| format!("unknown tool {measure}"))?,
@@ -436,6 +437,7 @@ impl PdfCraftApp {
                         QuickTool::Comment(t)
                     }
                 };
+                self.set_pointer_tool(tool);
             }
             ("author", _) => self.comment_prefs.author = value.to_string(),
             ("email", _) => self.comment_prefs.email = value.trim().chars().take(crate::MAX_AUTHOR_CHARS).collect(),

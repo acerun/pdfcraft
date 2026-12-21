@@ -20,6 +20,7 @@ use crate::{Mode, PdfCraftApp, QuickTool, comments};
 
 /// The tool ids of the tools that are not registry commands; the rail's current tool and its slots are keyed by
 /// command id.
+const TOOL_AUTO: &str = "view.auto_tool";
 const TOOL_SELECT: &str = "view.select_tool";
 const TOOL_HAND: &str = "view.hand_tool";
 const TOOL_CROP: &str = "page.crop";
@@ -28,6 +29,7 @@ const TOOL_EDIT_TEXT: &str = "edit.edit_text";
 const SLOT_SELECT: SlotId = 0;
 const SLOT_HAND: SlotId = 1;
 const SLOT_CROP: SlotId = 2;
+const SLOT_AUTO: SlotId = 3;
 /// The first comment group's slot; group `g` is `SLOT_COMMENT + g`.
 const SLOT_COMMENT: SlotId = 10;
 const SLOT_EDIT_TEXT: SlotId = 20;
@@ -107,6 +109,7 @@ fn rail_tool(id: &str) -> RailTool<String> {
 /// The id of the rail tool the app's current tool stands for; empty when the rail has none for it.
 fn current_tool(app: &PdfCraftApp) -> String {
     match app.quick_tool {
+        QuickTool::Auto => TOOL_AUTO.to_owned(),
         QuickTool::Select => TOOL_SELECT.to_owned(),
         QuickTool::Hand => TOOL_HAND.to_owned(),
         QuickTool::Crop => TOOL_CROP.to_owned(),
@@ -164,6 +167,7 @@ fn last_used(app: &PdfCraftApp) -> LastUsed<String> {
 /// The built-in slots, then one slot for each of `user` commands.
 fn slots_with(app: &PdfCraftApp, user: &[String]) -> Vec<ToolSlot<String>> {
     let mut slots = vec![
+        ToolSlot::new(SLOT_AUTO, vec![rail_tool(TOOL_AUTO)]),
         ToolSlot::new(SLOT_SELECT, vec![rail_tool(TOOL_SELECT)]),
         ToolSlot::new(SLOT_HAND, vec![rail_tool(TOOL_HAND)]),
         ToolSlot::ending_group(SLOT_CROP, vec![rail_tool(TOOL_CROP)]),

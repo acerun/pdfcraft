@@ -459,6 +459,8 @@ pub struct PageSession {
     /// The Hand tool and Marquee Zoom's Zoom tool: each keeps its gesture (the press, the last
     /// point, a flick's glide) from pass to pass, so the page tool lends them rather than building them.
     pub(crate) hand: craft::ui::canvas::HandTool,
+    /// Active gesture when [`QuickTool::Auto`] switches between text selection and Hand panning.
+    pub(crate) auto_pointer: page_select::AutoPointerGesture,
     pub(crate) marquee_zoom: craft::ui::canvas::ZoomTool,
     /// What an area-mark press (Redact or Highlight off text) is doing, from the press to its release.
     pub(crate) mark_gesture: crate::tools::redact_ui::tool::AreaMarkGesture,
@@ -532,6 +534,7 @@ impl PageSession {
             signature_drag: Default::default(),
             box_drag: PageBoxDrag::default(),
             hand: craft::ui::canvas::HandTool::new(Default::default()),
+            auto_pointer: page_select::AutoPointerGesture::default(),
             marquee_zoom: craft::ui::canvas::ZoomTool::new(Default::default()),
             mark_gesture: Default::default(),
             stamp_press: None,
@@ -979,7 +982,7 @@ fn finish_sign_requests(
     // A signature rectangle was drawn, or an empty signature field clicked.
     let drawn = app.views[index].session.sign.drawn.take();
     if let (Some((page, rect)), QuickTool::SignArea { certify }) = (drawn, tool) {
-        tool = QuickTool::Select;
+        tool = app.default_pointer_tool();
         app.quick_tool = tool;
         app.start_signing(ctx, page, Some(rect), None, certify.then_some(2));
     }
@@ -1142,7 +1145,7 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
             parts.extend(crate::content_ui::page_parts(session, cx.doc, placed.page, placed));
         }
     }
-    if matches!(cx.tool, QuickTool::Select | QuickTool::Link) {
+    if matches!(cx.tool, QuickTool::Select | QuickTool::Auto | QuickTool::Link) {
         links_of(session, cx, body).parts(&mut parts);
     }
     if !cx.comments_hidden {
@@ -1155,13 +1158,11 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
         let on_link = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| parts.iter().any(|part| matches!(part.owner, Owner::Link { .. } | Owner::TextLink { .. }) && part.shape.hit(p)));
-        if cx.tool == QuickTool::Select
-            || cx.unobstructed && session.comments.tool.in_flight().is_none() && session.comments.tool.drawing().is_empty()
-        {
+        if cx.tool.is_select_like() || cx.unobstructed && session.comments.tool.in_flight().is_none() && session.comments.tool.drawing().is_empty() {
             parts.extend(comments::parts(cx.info, &map, cx.prefs, cx.tool, pointer, &session.comments.tool, tolerance, icon_side, on_link));
         }
     }
-    // Fields take the page's presses under Select only: another tool's press over a field is the tool's (a new
+    // Fields take the page's presses under Select/Auto only: another tool's press over a field is the tool's (a new
     // text box, a mark, a stamp).
     let badge_tips = cx.signature_badges
         && cx.unobstructed
@@ -1172,7 +1173,7 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
         )
         && session.comments.tool.in_flight().is_none()
         && session.comments.tool.drawing().is_empty();
-    if cx.tool == QuickTool::Select && !cx.preparing {
+    if cx.tool.is_select_like() && !cx.preparing {
         let can_fill = cx.doc.allows_form_filling();
         for placed in body.pages {
             parts.extend(crate::forms_ui::field_parts_indexed(session, cx.doc, cx.ui_index, placed.page, can_fill, badge_tips, geo));
@@ -1180,7 +1181,7 @@ fn page_parts_of(ui: &mut egui::Ui, body: &PageBody<'_>, session: &mut PageSessi
     }
     // The sign tabs of each page, after the fields: a tab is painted over its field.
     // PLAN: `can_fill` is `can_modify` (pdf-canvas-w15 does not say which right a click that signs needs).
-    let shown = cx.tool == QuickTool::Select && !cx.preparing;
+    let shown = cx.tool.is_select_like() && !cx.preparing;
     for placed in body.pages {
         let size = cx.sizes.get(placed.page).copied().unwrap_or_default();
         let xf = PageXform::of(placed, cx.rotation, size);
@@ -1300,6 +1301,7 @@ fn route_press(
             && !session.comments.is_selected((press.page, index))
         {
             session.comments.select(Some((press.page, index)));
+            session.comments.reveal = true;
         }
         // Add text's menu is the page's.
         session.menu_for = menu_for.filter(|_| !(cx.tool == QuickTool::AddText && cx.can_modify));
@@ -1524,6 +1526,9 @@ fn page_before(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallb
     let mut tool = page_tool(cx.chosen, tool_cx, session, &mut bench, &mut fill, &mut area_mark, &pass.press);
     let reply = ToolHost::new().momentary(momentary).run(ui, pass, &mut tool);
     let mut finish = tool.finish();
+    if session.comments.reveal {
+        ui.ctx().request_repaint();
+    }
     // The comment gestures the run finished: each committed one is an engine edit, one undo step per drag.
     let map = comments::PageMap::new(cx.info, body.pages, cx.rotation, body.view).with_ui_index(cx.ui_index);
     let now = ui.input(|i| i.time);
@@ -1573,7 +1578,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
     session.placed.extend_from_slice(body.pages);
     out.shown = Some(body.view);
     let Some(parts_out) = parts.as_ref() else { return };
-    let shown = cx.tool == QuickTool::Select && !cx.preparing;
+    let shown = cx.tool.is_select_like() && !cx.preparing;
     let tabs: Vec<_> = body
         .pages
         .iter()
@@ -1657,7 +1662,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
     // was. A page whose picture is of this revision has the released move: its layer settles.
     {
         let ctx = ui.ctx().clone();
-        let movable = matches!(cx.tool, QuickTool::Select | QuickTool::Fill(_)) && !cx.comments_hidden;
+        let movable = (cx.tool.is_select_like() || matches!(cx.tool, QuickTool::Fill(_))) && !cx.comments_hidden;
         let target = movable.then(|| session.comments.primary()).flatten();
         let loading = |page: usize| body.pages.iter().any(|p| p.page == page && matches!(p.picture, TextureState::Loading { .. }));
         let drag = &mut session.signature_drag;
@@ -1789,7 +1794,7 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         out.area_choice =
             crate::zoom_snap::area_bar(ui, body, body.pages, session.area_pick, cx.rotation, |page| sizes.get(page).copied().unwrap_or_default());
     }
-    if cx.unobstructed && matches!(cx.tool, QuickTool::Select | QuickTool::ColumnSelect) {
+    if cx.unobstructed && matches!(cx.tool, QuickTool::Select | QuickTool::Auto | QuickTool::ColumnSelect) {
         out.copy_selected =
             selection::selection_bar(ui, body, session, cx.info, cx.rotation, cx.prefs, cx.allowed && !cx.comments_hidden, cx.can_copy);
     }
@@ -2232,6 +2237,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     view.sync_search(&app.session, ui.ctx(), runs_inline);
     // The clipboard is read when Paste is invoked, so its menu stays enabled while the document is open.
     let can_paste_image = true;
+    let default_pointer_tool = app.default_pointer_tool();
     let doc = app.session.get(doc_id)?;
     let info = &doc.info;
     let view = &mut app.views[index];
@@ -2265,7 +2271,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     // A stamp placed, a crop committed, Add text done or a field placed: one, then back to selecting (Acrobat's
     // default without "Keep tools pinned").
     if body_out.back_to_select {
-        tool = QuickTool::Select;
+        tool = default_pointer_tool;
     }
     let prepare = body_out.prepare.take().unwrap_or_default();
     let field_props = prepare.properties.then(|| view.session.prepare.selected.clone()).flatten();
@@ -2554,8 +2560,11 @@ fn apply_frame_requests(app: &mut PdfCraftApp, ctx: &egui::Context, index: usize
         Some(PageMenuAction::Print) => {
             app.open_print();
         }
+        Some(PageMenuAction::AutoTool) => {
+            app.set_pointer_tool(QuickTool::Auto);
+        }
         Some(PageMenuAction::SelectTool) => {
-            app.quick_tool = QuickTool::Select;
+            app.set_pointer_tool(QuickTool::Select);
         }
         Some(PageMenuAction::HandTool) => {
             app.quick_tool = QuickTool::Hand;

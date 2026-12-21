@@ -1,9 +1,10 @@
 //! The Select tool on the page view: the framework's text selection, and the pick of a picture under a click.
 
-use craft::behavior::{CancelReason, Cursor};
+use craft::behavior::{CancelReason, Cursor, CursorIcon};
 use craft::pages::ui::{PageTexts, PlacedPage, TextSelectState, TextSelectTool, TextSelection};
-use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolKey, ToolPath, ToolPointer};
+use craft::ui::canvas::{CanvasTool, HandTool, ToolAction, ToolClaims, ToolContext, ToolKey, ToolPath, ToolPointer};
 use craft::ui::primitives::Draw;
+use egui::Pos2;
 use pdfcraft_render::DocInfo;
 
 use crate::canvas::PageXform;
@@ -158,5 +159,136 @@ impl CanvasTool for PageSelectTool<'_> {
 
     fn command_form(&self) -> ToolPath {
         self.text.command_form()
+    }
+}
+
+/// Active gesture of [`AutoPointerTool`], stored on the page session across passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AutoPointerGesture {
+    #[default]
+    Idle,
+    /// Selecting text over text (or Alt-dragging a column selection).
+    Select,
+    /// Panning the document over blank space.
+    Hand { dragged: bool },
+}
+
+/// Automatic Hand / Select tool: behaves like [`PageSelectTool`] over text (and when Alt is held
+/// for column selection), and like [`HandTool`] over blank space.
+pub(crate) struct AutoPointerTool<'a> {
+    select: PageSelectTool<'a>,
+    hand: &'a mut HandTool,
+    gesture: &'a mut AutoPointerGesture,
+    over_text: Box<dyn Fn(Pos2) -> bool + 'a>,
+}
+
+impl<'a> AutoPointerTool<'a> {
+    pub(crate) fn new(
+        select: PageSelectTool<'a>,
+        hand: &'a mut HandTool,
+        gesture: &'a mut AutoPointerGesture,
+        over_text: impl Fn(Pos2) -> bool + 'a,
+    ) -> Self {
+        Self { select, hand, gesture, over_text: Box::new(over_text) }
+    }
+}
+
+impl CanvasTool for AutoPointerTool<'_> {
+    fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
+        self.hand.each_pass(cx);
+        self.select.each_pass(cx);
+    }
+
+    fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
+        match *self.gesture {
+            AutoPointerGesture::Hand { .. } => self.hand.cursor(cx),
+            AutoPointerGesture::Select => self.select.cursor(cx),
+            AutoPointerGesture::Idle => {
+                if cx.mods.alt {
+                    self.select.cursor(cx)
+                } else if cx.pointer.is_some_and(|p| (self.over_text)(p.pos)) {
+                    Cursor::System(CursorIcon::Text)
+                } else {
+                    self.hand.cursor(cx)
+                }
+            }
+        }
+    }
+
+    fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
+        if pointer.mods.alt || (self.over_text)(pointer.pos) {
+            *self.gesture = AutoPointerGesture::Select;
+            let action = self.select.press(pointer, cx);
+            if action != ToolAction::Claimed {
+                *self.gesture = AutoPointerGesture::Idle;
+            }
+            action
+        } else {
+            *self.gesture = AutoPointerGesture::Hand { dragged: false };
+            self.hand.press(pointer, cx)
+        }
+    }
+
+    fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        match *self.gesture {
+            AutoPointerGesture::Select => self.select.drag(pointer, cx),
+            AutoPointerGesture::Hand { ref mut dragged } => {
+                *dragged = true;
+                self.hand.drag(pointer, cx);
+            }
+            AutoPointerGesture::Idle => {}
+        }
+    }
+
+    fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        match std::mem::take(self.gesture) {
+            AutoPointerGesture::Select => self.select.release(pointer, cx),
+            AutoPointerGesture::Hand { dragged } => {
+                self.hand.release(pointer, cx);
+                if !dragged {
+                    // A plain click on blank space clears any active text selection or picked image.
+                    let _ = self.select.key(&ToolKey::Cancel, cx);
+                }
+            }
+            AutoPointerGesture::Idle => {}
+        }
+    }
+
+    fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
+        self.select.hover(pointer, cx);
+        self.hand.hover(pointer, cx);
+    }
+
+    fn cancel(&mut self, reason: CancelReason, cx: &mut ToolContext<'_>) {
+        match std::mem::take(self.gesture) {
+            AutoPointerGesture::Select => self.select.cancel(reason, cx),
+            AutoPointerGesture::Hand { .. } => self.hand.cancel(reason, cx),
+            AutoPointerGesture::Idle => {}
+        }
+    }
+
+    fn claims(&self) -> ToolClaims {
+        match *self.gesture {
+            AutoPointerGesture::Hand { .. } => self.hand.claims(),
+            _ => self.select.claims(),
+        }
+    }
+
+    fn key(&mut self, key: &ToolKey, cx: &mut ToolContext<'_>) -> bool {
+        let _ = self.hand.key(key, cx);
+        self.select.key(key, cx)
+    }
+
+    fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
+        self.select.paint(draw, cx);
+        self.hand.paint(draw, cx);
+    }
+
+    fn autoscrolls(&self) -> bool {
+        !matches!(*self.gesture, AutoPointerGesture::Hand { .. })
+    }
+
+    fn command_form(&self) -> ToolPath {
+        self.select.command_form()
     }
 }

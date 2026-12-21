@@ -913,7 +913,7 @@ fn search_sidebar_scrolls_with_wheel_steps_and_initializes_cleanly() {
         h.run_steps(2);
     }
     assert!(
-        h.query_by_label_contains("Register section 00").map_or(true, |n| n.rect().top() < first_before.top() - 20.0),
+        h.query_by_label_contains("Register section 00").is_none_or(|n| n.rect().top() < first_before.top() - 20.0),
         "wheel scroll moved first result upward/out of view"
     );
     assert!(
@@ -940,4 +940,252 @@ fn search_sidebar_scrolls_with_wheel_steps_and_initializes_cleanly() {
     h.get_by_label_contains("Register section 00").click();
     h.run_steps(3);
     assert_eq!(h.state().views[0].current(), 0, "clicking already-selected match returns to page 1");
+}
+
+#[test]
+fn clicking_pdf_comment_auto_follows_and_reveals_in_comments_panel() {
+    use egui::accesskit::Role;
+    use pdfcraft_ui_egui::QuickTool;
+
+    // Build a 2-page PDF: 1 square comment on page 1, and 23 square comments on page 2 so the
+    // Comments panel list overflows vertically in a 620px-tall window.
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R] >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{}] >>",
+            (0..23).map(|i| format!("{} 0 R", 6 + i)).collect::<Vec<_>>().join(" ")
+        ),
+        "<< /Type /Annot /Subtype /Square /Rect [80 640 220 700] /C [1 0 0] /Border [0 0 2] /F 4 /T (Alice) /Contents (First page anchor note) >>"
+            .to_string(),
+    ];
+    for i in 0..23 {
+        let (x0, y0, x1, y1, text) = if i == 22 {
+            (80, 540, 220, 600, "Deep target note 22".to_string())
+        } else {
+            let y = 740 - i * 26;
+            (320, y, 420, y + 18, format!("Page two filler note {i:02}"))
+        };
+        objs.push(format!(
+            "<< /Type /Annot /Subtype /Square /Rect [{x0} {y0} {x1} {y1}] /C [0 0.4 0.8] /Border [0 0 2] /F 4 /T (Bob) /Contents ({text}) >>"
+        ));
+    }
+    let pdf = build_pdf(&objs);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 620.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.auto_tool_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "comment_follow.pdf", None, pdf).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().quick_tool, QuickTool::Auto);
+
+    let click_canvas = |h: &mut Harness<'static, PdfCraftApp>, p: egui::Pos2| {
+        h.hover_at(p);
+        h.run_steps(1);
+        h.drag_at(p);
+        h.run_steps(1);
+        h.drop_at(p);
+        h.run_steps(6);
+    };
+
+    let annot_center = |h: &Harness<'static, PdfCraftApp>, contents: &str| -> ((usize, usize), egui::Pos2) {
+        let view = &h.state().views[0];
+        let info = &h.state().session.get(view.id).unwrap().info;
+        let a = info.annotations.iter().find(|a| a.contents.as_deref() == Some(contents)).expect("target annotation");
+        let xf = view.page_xform(a.page).expect("target page on screen");
+        ((a.page, a.index), xf.user_rect(info, a.page, a.rect).center())
+    };
+
+    // Part A: In Auto mode, clicking a comment whose page group is collapsed unfolds it and reveals the card.
+    h.state_mut().views[0].session.comments.panel.collapsed_pages = vec![0, 1];
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("First page anchor note").is_none(), "collapsed page hides card");
+
+    let (first_key, first_pos) = annot_center(&h, "First page anchor note");
+    click_canvas(&mut h, first_pos);
+    assert_eq!(h.state().views[0].session.comments.selection(), vec![first_key]);
+    assert!(!h.state().views[0].session.comments.panel.collapsed_pages.contains(&0), "clicking comment unfolded its collapsed page group");
+    let list_rect = h.get_by_role_and_label(Role::Tree, "Comments").rect();
+    let first_card = h.get_by_label_contains("First page anchor note").rect();
+    assert!(
+        first_card.height() > 10.0 && first_card.top() >= list_rect.top() - 2.0 && first_card.bottom() <= list_rect.bottom() + 2.0,
+        "first card {first_card:?} visible inside Comments list {list_rect:?}"
+    );
+
+    // Part B: In Select mode, clicking a comment scrolled off-screen at the bottom reveals and scrolls its card in.
+    h.state_mut().views[0].session.comments.panel.collapsed_pages.clear();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Deep target note 22").is_none(), "deep card starts scrolled below the Comments panel viewport");
+
+    h.get_by_label("Select").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Select);
+
+    h.state_mut().views[0].go_to_page(1);
+    h.run_steps(4);
+    // Part B: Clicking a middle comment centres its card vertically inside the Comments panel viewport.
+    let (mid_key, mid_pos) = annot_center(&h, "Page two filler note 11");
+    click_canvas(&mut h, mid_pos);
+    h.run_steps(4);
+    assert_eq!(h.state().views[0].session.comments.selection(), vec![mid_key]);
+    let list_rect = h.get_by_role_and_label(Role::Tree, "Comments").rect();
+    let mid_card = h.get_by_label_contains("Page two filler note 11").rect();
+    assert!(
+        (mid_card.center().y - list_rect.center().y).abs() < 24.0
+            && mid_card.top() > list_rect.top() + 40.0
+            && mid_card.bottom() < list_rect.bottom() - 40.0,
+        "middle card {mid_card:?} centered vertically inside Comments list {list_rect:?}"
+    );
+
+    // Part C: Clicking the last comment clamps cleanly inside the bottom of the Comments panel viewport.
+    let (deep_key, deep_pos) = annot_center(&h, "Deep target note 22");
+    click_canvas(&mut h, deep_pos);
+    h.run_steps(4);
+    assert_eq!(h.state().views[0].session.comments.selection(), vec![deep_key]);
+    let list_rect = h.get_by_role_and_label(Role::Tree, "Comments").rect();
+    let deep_card = h.get_by_label_contains("Deep target note 22").rect();
+    assert!(
+        deep_card.height() > 10.0 && deep_card.top() >= list_rect.top() - 2.0 && deep_card.bottom() <= list_rect.bottom() + 2.0,
+        "deep card {deep_card:?} scrolled into Comments list {list_rect:?}"
+    );
+}
+
+#[test]
+fn auto_tool_defaults_active_pans_on_blank_and_selects_over_text() {
+    use pdfcraft_ui_egui::QuickTool;
+
+    // Upstream-compatible default without `auto_tool_default` remains Select.
+    let plain_app = new_app();
+    assert_eq!(plain_app.quick_tool, QuickTool::Select);
+
+    let page_stream = "BT /F1 18 Tf 72 680 Td (Hello auto pointer world) Tj ET\n";
+    let pdf = build_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{page_stream}endstream", page_stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ]);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app.review_layout_default = true;
+        app.auto_tool_default = true;
+        app.apply_settings(&pdfcraft_ui_egui::settings::PdfCraftSettings::default());
+        app
+    });
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "auto_tool.pdf", None, pdf).unwrap();
+    h.state_mut().set_option(&ctx, "zoom", "200").unwrap();
+    h.run_steps(4);
+
+    assert_eq!(h.state().quick_tool, QuickTool::Auto);
+    assert_eq!(h.state().default_pointer_tool(), QuickTool::Auto);
+    h.get_by_label("Auto (Select / Hand)");
+    h.get_by_label("Select");
+    h.get_by_label("Hand");
+
+    // Wait for the async text layer so glyph hit-testing is live.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        h.run_steps(2);
+        if h.state().views[0].glyph_screen_pos(0, 0).is_some() && h.state().views[0].glyph_screen_pos(0, 10).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let first_glyph = h.state().views[0].glyph_screen_pos(0, 0).expect("first glyph position");
+    let viewport = h.state().views[0].viewport_rect();
+    let blank_start = egui::pos2(viewport.center().x, (first_glyph.y + 120.0).min(viewport.bottom() - 40.0));
+    assert!(blank_start.y > first_glyph.y + 40.0, "blank point sits well below text line: {blank_start:?} vs {first_glyph:?}");
+
+    let drag_canvas = |h: &mut Harness<'static, PdfCraftApp>, from: egui::Pos2, to: egui::Pos2| {
+        h.hover_at(from);
+        h.run_steps(1);
+        h.drag_at(from);
+        h.run_steps(1);
+        for k in 1..=4 {
+            h.hover_at(from + (to - from) * (k as f32 / 4.0));
+            h.run_steps(1);
+        }
+        h.drop_at(to);
+        h.run_steps(4);
+    };
+
+    // Dragging on blank space pans like Hand and does not select text.
+    let page_before_pan = h.state().views[0].page_screen_rect(0).expect("page rect before pan");
+    drag_canvas(&mut h, blank_start, blank_start + egui::vec2(0.0, -80.0));
+    let page_after_pan = h.state().views[0].page_screen_rect(0).expect("page rect after pan");
+    assert!(
+        (page_after_pan.top() - page_before_pan.top()).abs() > 20.0,
+        "dragging blank space in Auto mode panned page: before={page_before_pan:?}, after={page_after_pan:?}"
+    );
+    assert!(h.state().views[0].selected_text().is_none_or(|t| t.is_empty()), "blank drag selects no text");
+
+    // Dragging across text in Auto mode selects text without panning.
+    h.state_mut().views[0].go_to_page(0);
+    h.run_steps(4);
+    let page_before_sel = h.state().views[0].page_screen_rect(0).expect("page rect before select");
+    let g0 = h.state().views[0].glyph_screen_pos(0, 0).expect("glyph 0");
+    let g10 = h.state().views[0].glyph_screen_pos(0, 10).expect("glyph 10");
+    drag_canvas(&mut h, g0, g10);
+    let page_after_sel = h.state().views[0].page_screen_rect(0).expect("page rect after select");
+    let selected = h.state().views[0].selected_text().unwrap_or_default();
+    assert!(selected.contains("Hello"), "dragging text in Auto mode selected text: {selected:?}");
+    assert!(
+        (page_after_sel.top() - page_before_sel.top()).abs() < 2.0,
+        "dragging text in Auto mode did not pan: before={page_before_sel:?}, after={page_after_sel:?}"
+    );
+
+    // Plain single-click on blank space clears the text selection.
+    let blank_click = egui::pos2(viewport.center().x, (g0.y + 120.0).min(viewport.bottom() - 40.0));
+    h.hover_at(blank_click);
+    h.run_steps(1);
+    h.drag_at(blank_click);
+    h.run_steps(1);
+    h.drop_at(blank_click);
+    h.run_steps(3);
+    assert!(h.state().views[0].selected_text().is_none_or(|t| t.is_empty()), "plain click on blank space clears selection");
+
+    // Clicking Hand switches to Hand, where dragging over text pans instead of selecting.
+    h.get_by_label("Hand").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Hand);
+    let page_before_hand = h.state().views[0].page_screen_rect(0).expect("page rect before hand drag");
+    let g0 = h.state().views[0].glyph_screen_pos(0, 0).expect("glyph 0 for hand drag");
+    drag_canvas(&mut h, g0, g0 + egui::vec2(0.0, -70.0));
+    let page_after_hand = h.state().views[0].page_screen_rect(0).expect("page rect after hand drag");
+    assert!((page_after_hand.top() - page_before_hand.top()).abs() > 20.0, "Hand tool pans even when drag starts over text");
+    assert!(h.state().views[0].selected_text().is_none_or(|t| t.is_empty()), "Hand tool selects no text");
+
+    // Switching to Select and back to Auto updates quick_tool and default_pointer_tool.
+    h.get_by_label("Select").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Select);
+    assert_eq!(h.state().default_pointer_tool(), QuickTool::Select);
+
+    h.get_by_label("Auto (Select / Hand)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Auto);
+    assert_eq!(h.state().default_pointer_tool(), QuickTool::Auto);
+
+    // Putting down EditText returns to Auto when Auto is the preferred pointer tool.
+    h.state_mut().execute(&ctx, "edit.replace");
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::EditText);
+    h.state_mut().execute(&ctx, "view.read_mode");
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Auto, "leaving EditText via Read mode restores Auto");
 }

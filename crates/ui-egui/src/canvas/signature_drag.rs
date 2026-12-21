@@ -268,7 +268,7 @@ impl SignatureDrag {
     /// Fill & Sign tools move comments.
     pub fn paint(&self, draw: &Draw<'_>, cx: &PageCx<'_>, map: &PageMap<'_>, tool: QuickTool, cv: &CommentView, pending: Option<&Edit>) {
         let (Some((_, page, index)), Some(layers)) = (self.key, &self.layers) else { return };
-        if page != cx.page || !matches!(tool, QuickTool::Select | QuickTool::Fill(_)) || cx.hidden {
+        if page != cx.page || !(tool.is_select_like() || matches!(tool, QuickTool::Fill(_))) || cx.hidden {
             return;
         }
         let in_flight = cv.tool.in_flight();

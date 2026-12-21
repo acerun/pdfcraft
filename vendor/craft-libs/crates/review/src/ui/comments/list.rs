@@ -230,6 +230,10 @@ impl Collection for CommentList<'_> {
         self.reveal.as_ref()
     }
 
+    fn reveal_centered(&self) -> bool {
+        true
+    }
+
     fn item_layout(&self, source: &dyn ItemSource<CardKey>, width: f32, cx: &StyleCx<'_>) -> SpanLayout {
         let layout = SpanLayout::sized(source, width, cx.control().height);
         if self.grouped { layout.tree() } else { layout }

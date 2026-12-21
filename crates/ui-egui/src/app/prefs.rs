@@ -290,6 +290,9 @@ impl PdfCraftApp {
     /// Applies settings the store or an import produced. A value that is absent keeps what the app
     /// has; a value out of range is clamped or refused as the dialogs would.
     pub fn apply_settings(&mut self, s: &PdfCraftSettings) {
+        if self.auto_tool_default && self.quick_tool == crate::QuickTool::Select && self.preferred_pointer_tool == crate::QuickTool::Select {
+            self.set_pointer_tool(crate::QuickTool::Auto);
+        }
         self.apply_hotbar(&s.hotbar);
         self.apply_dock(&s.dock);
         self.apply_recent(&s.recent);

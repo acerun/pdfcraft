@@ -59,6 +59,8 @@ pub enum RightPanel {
 /// Quick-action bar tools (the vertical floating strip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickTool {
+    /// Automatically selects text over text and pans like Hand over blank space.
+    Auto,
     Select,
     Hand,
     /// A commenting tool (Add comments).
@@ -95,6 +97,13 @@ pub enum QuickTool {
     /// Edit ▸ Column Select: drag a rectangle to select only the text inside it (#740). The
     /// Select tool does the same while Alt/Option is held at the start of a drag.
     ColumnSelect,
+}
+
+impl QuickTool {
+    /// Whether this tool behaves as a pointer/select tool for links, comments, form fields, and text selection.
+    pub fn is_select_like(self) -> bool {
+        matches!(self, Self::Select | Self::Auto)
+    }
 }
 
 /// Delete pages: the document and pages (0-based) the confirmation would delete, and the

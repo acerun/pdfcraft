@@ -815,6 +815,52 @@ impl PageText {
         self.with_line_index(|idx| self.glyph_at_indexed(idx, x, y, bottom))
     }
 
+    /// Whether `(x, y)` lies over text above `bottom`: either inside a glyph box or inside a
+    /// normal inter-word space between consecutive glyphs on the same line (excluding wide column
+    /// gutters, margins, and empty areas).
+    pub fn has_text_at_above(&self, x: f32, y: f32, bottom: f32) -> bool {
+        if x.is_nan() || y.is_nan() || self.glyphs.is_empty() {
+            return false;
+        }
+        self.with_line_index(|idx| {
+            if self.glyph_at_indexed(idx, x, y, bottom).is_some() {
+                return true;
+            }
+            let (lo, hi) = idx.y_range(y, y);
+            for line in idx.by_y0.get(lo..hi).unwrap_or_default() {
+                if line.bbox[3] < y || x < line.bbox[0] || x > line.bbox[2] {
+                    continue;
+                }
+                let Some(slice) = self.glyphs.get(line.glyph_start as usize..line.glyph_end as usize) else {
+                    continue;
+                };
+                for pair in slice.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    if !a.above(bottom) || !b.above(bottom) {
+                        continue;
+                    }
+                    let y0 = a.rect[1].min(b.rect[1]);
+                    let y1 = a.rect[3].max(b.rect[3]);
+                    if y < y0 || y > y1 {
+                        continue;
+                    }
+                    let gap = if a.rect[2] <= x && x <= b.rect[0] {
+                        b.rect[0] - a.rect[2]
+                    } else if b.rect[2] <= x && x <= a.rect[0] {
+                        a.rect[0] - b.rect[2]
+                    } else {
+                        continue;
+                    };
+                    let line_h = (a.rect[3] - a.rect[1]).max(b.rect[3] - b.rect[1]).max(4.0);
+                    if gap <= 1.25 * line_h {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+    }
+
     fn glyph_at_indexed(&self, idx: &LineIndex, x: f32, y: f32, bottom: f32) -> Option<usize> {
         let mut best: Option<usize> = None;
         let mut scan = |start: usize, end: usize| {
@@ -1709,5 +1755,21 @@ mod compact_index_tests {
         assert_eq!(mutable.find("a b"), vec![0..2]);
         assert!(mutable.find("ab").is_empty());
         assert!(mutable.barcode_lines().is_empty());
+    }
+
+    #[test]
+    fn has_text_at_above_hits_glyphs_and_word_spaces_but_not_gutters_or_margins() {
+        let glyphs =
+            vec![rect_glyph("a", 20.0, 20.0, 26.0, 30.0), rect_glyph("b", 30.0, 20.0, 36.0, 30.0), rect_glyph("c", 120.0, 20.0, 126.0, 30.0)];
+        let page = PageText::new(glyphs, vec![0, 0, 0], vec![false, true, true], false);
+
+        assert!(page.has_text_at_above(23.0, 25.0, f32::INFINITY), "inside glyph box");
+        assert!(page.has_text_at_above(28.0, 25.0, f32::INFINITY), "inside normal inter-word space");
+        assert!(!page.has_text_at_above(75.0, 25.0, f32::INFINITY), "wide column gutter is blank");
+        assert!(!page.has_text_at_above(5.0, 25.0, f32::INFINITY), "left page margin is blank");
+        assert!(!page.has_text_at_above(23.0, 5.0, f32::INFINITY), "above text line is blank");
+        assert!(!page.has_text_at_above(23.0, 40.0, f32::INFINITY), "below text line is blank");
+        assert!(!page.has_text_at_above(23.0, 25.0, 15.0), "below footer cutoff is blank");
+        assert!(!page.has_text_at_above(28.0, 25.0, 15.0), "word space below footer cutoff is blank");
     }
 }

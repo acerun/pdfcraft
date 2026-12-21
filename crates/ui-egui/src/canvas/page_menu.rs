@@ -18,6 +18,7 @@ pub(crate) enum PageMenuAction {
     RotateCCW,
     RotateCW,
     Print,
+    AutoTool,
     SelectTool,
     HandTool,
     MarqueeZoom,
@@ -134,6 +135,7 @@ pub(crate) fn default_rows(perms: &PageMenuPerms, page: usize, at: [f64; 2], pic
     rows.push(PageMenuRow::Icons(vec![
         (IconId::new("rotate_ccw"), tl!("Rotate view counterclockwise").to_string(), true, A::RotateCCW),
         (IconId::new("printer"), tl!("Print").to_string(), perms.can_print, A::Print),
+        (IconId::new("wand_sparkles"), tl!("Auto (Select / Hand)").to_string(), true, A::AutoTool),
         (IconId::new("pointer"), tl!("Select Tool").to_string(), true, A::SelectTool),
         (IconId::new("hand"), tl!("Hand Tool").to_string(), true, A::HandTool),
         (IconId::new("zoom_in"), tl!("Marquee Zoom").to_string(), true, A::MarqueeZoom),

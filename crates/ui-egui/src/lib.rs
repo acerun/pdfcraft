@@ -373,6 +373,8 @@ pub struct PdfCraftApp {
     /// closed), given back when its tab is left.
     portfolio_panel: Option<Option<RightPanel>>,
     pub quick_tool: QuickTool,
+    /// Pointer tool (`Auto` or `Select`) that one-shot tools return to when finished.
+    preferred_pointer_tool: QuickTool,
     /// Add text or Edit text as last seen up, for [`Self::apply_text_of_put_down_tool`].
     text_tool_up: Option<QuickTool>,
     /// The tool before full screen, given back on leaving it (see [`Self::apply_full_screen`]).
@@ -515,6 +517,8 @@ pub struct PdfCraftApp {
     /// Hide PDF watermarks by default on newly opened documents so reading and text copy-paste
     /// are unobstructed until toggled on via `view.watermarks`.
     pub hide_watermarks_default: bool,
+    /// Start in [`QuickTool::Auto`] (Hand over blank space, Select over text) by default.
+    pub auto_tool_default: bool,
     /// Sync the Bookmarks panel selection, scroll position, and ancestor fold expansion to the
     /// active document's current page (`bookmark.follow_page`).
     pub bookmarks_follow: bool,

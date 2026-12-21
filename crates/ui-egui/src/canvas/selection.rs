@@ -177,6 +177,12 @@ impl<'a> AppText<'a> {
     fn rows_between_has_text(&self, anchor: usize, head: usize, end_x: f64) -> Option<bool> {
         self.with_rows_between(anchor, head, end_x, |rows| has_glyph_list_text(self.text, rows))
     }
+
+    /// Whether page-space point `p` lies over a glyph or a normal inter-word space on a text line.
+    pub(crate) fn has_text_at(&self, p: Point) -> bool {
+        let (x, y) = self.to_view(p);
+        self.text.has_text_at_above(x, y, self.bottom)
+    }
 }
 
 impl PageTextSource for AppText<'_> {

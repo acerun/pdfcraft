@@ -798,6 +798,8 @@ fn app_creator<'a>(
         app.show_brand_welcome = false;
         app.review_layout_default = true;
         app.hide_watermarks_default = true;
+        app.auto_tool_default = true;
+        app.set_pointer_tool(pdfcraft_ui_egui::QuickTool::Auto);
         app.about_fork_note = Some("Review fork enhanced for reading and SMB shared review.".to_owned());
         let settings = initial_settings.try_borrow_mut().ok().and_then(|mut slot| slot.take()).unwrap_or_else(pdfcraft_ui_egui::settings::open);
         app.apply_settings(settings.get());

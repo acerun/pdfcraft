@@ -95,7 +95,7 @@ pub(crate) fn show(
         let shape = under
             .filter(|a| {
                 !selected.contains(&a.id)
-                    && matches!(tool, QuickTool::Select | QuickTool::Fill(_))
+                    && (tool.is_select_like() || matches!(tool, QuickTool::Fill(_)))
                     && !settling_ids.contains(&a.id)
                     && bridge::reaches(&map, tool, a.id)
             })

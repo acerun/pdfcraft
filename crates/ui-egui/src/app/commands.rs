@@ -93,6 +93,19 @@ impl PdfCraftApp {
         };
     }
 
+    /// The pointer tool (`Auto` or `Select`) that one-shot tools return to when finished.
+    pub fn default_pointer_tool(&self) -> QuickTool {
+        self.preferred_pointer_tool
+    }
+
+    /// Activates `tool` and remembers it as the default pointer tool when it is `Auto` or `Select`.
+    pub fn set_pointer_tool(&mut self, tool: QuickTool) {
+        self.quick_tool = tool;
+        if tool.is_select_like() {
+            self.preferred_pointer_tool = tool;
+        }
+    }
+
     /// Changes the workspace and the tool that goes with it. The mode bar (through
     /// [`Self::select_mode`]), the Read mode command and the tool panels' back arrows all come
     /// here, so they leave Edit alike. Edit turns on Edit text & images at once, as Acrobat does:
@@ -112,7 +125,7 @@ impl PdfCraftApp {
         // Read mode hides the quick toolbar, so no other tool may stay active there. Opening a
         // document with Read as the default mode comes here without `switch_mode`.
         if mode == Mode::Read {
-            self.quick_tool = QuickTool::Select;
+            self.quick_tool = self.default_pointer_tool();
         }
     }
 
@@ -135,7 +148,7 @@ impl PdfCraftApp {
     /// applied, as clicking away from it does; left open, its page would keep showing the
     /// paragraph's text removed with no editor over it.
     pub(crate) fn put_down_edit_text(&mut self, ctx: &egui::Context) {
-        self.quick_tool = QuickTool::Select;
+        self.quick_tool = self.default_pointer_tool();
         if let Some(ed) = self.active.and_then(|i| self.views.get_mut(i)).and_then(|v| v.session.line_editor.take())
             && let Some(edit) = edit_text_ui::finished_edit(ed)
         {
@@ -180,7 +193,7 @@ impl PdfCraftApp {
             if matches!(self.quick_tool, QuickTool::EditText | QuickTool::AddText) {
                 self.put_down_edit_text(ctx);
             } else {
-                self.quick_tool = QuickTool::Select;
+                self.quick_tool = self.default_pointer_tool();
             }
         } else if mode != Mode::Read && was_read {
             let before = self.right_before_read.take();

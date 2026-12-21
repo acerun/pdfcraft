@@ -363,7 +363,7 @@ pub(super) fn marked(info: &DocInfo, map: &PageMap<'_>, a: &Annotation, members:
 /// (a press on one draws unless it is a handle of the selected one). None with a tool that places or marks text.
 fn reach(tool: QuickTool) -> Option<fn(&Annotation) -> bool> {
     match tool {
-        QuickTool::Select => Some(|_| true),
+        QuickTool::Select | QuickTool::Auto => Some(|_| true),
         QuickTool::Fill(_) => Some(|a| a.fill_sign),
         QuickTool::Comment(t) if t.draws() || t.clicks_points() => Some(|_| true),
         _ => None,
@@ -373,7 +373,7 @@ fn reach(tool: QuickTool) -> Option<fn(&Annotation) -> bool> {
 /// Whether `tool` reaches the comment `id` (already known to be a comment on a shown page).
 pub(super) fn reaches(map: &PageMap<'_>, tool: QuickTool, id: AnnotationId) -> bool {
     match tool {
-        QuickTool::Select => true,
+        QuickTool::Select | QuickTool::Auto => true,
         QuickTool::Fill(_) => {
             let (page, index) = key_of(id);
             map.annotation(page, index).is_some_and(|a| a.fill_sign)
@@ -604,13 +604,13 @@ pub(crate) fn parts(
         return Vec::new();
     };
     let annot = annot_at(info, map.ui_index(), page, index);
-    if on_link && tool == QuickTool::Select && annot.is_some_and(|a| a.subtype == "Highlight") {
+    if on_link && tool.is_select_like() && annot.is_some_and(|a| a.subtype == "Highlight") {
         // The link's hand and tip show there.
         return vec![PagePart::new(owner, page, shape, PageLayer::Comment).context_only()];
     }
     let tip = tip_for(info, map.ui_index(), prefs, tool, id);
     let layer = if found.kind.is_markup() && !annot.is_some_and(|a| a.fill_sign) { PageLayer::Comment } else { PageLayer::MovableComment };
-    if tool != QuickTool::Select {
+    if !tool.is_select_like() {
         return tip.map(|tip| vec![PagePart::new(owner, page, shape, layer).hover_only().tip_now(tip)]).unwrap_or_default();
     }
     let part = PagePart::new(owner, page, shape, layer).passes_drag().cursor(icon);

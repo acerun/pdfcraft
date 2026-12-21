@@ -340,7 +340,7 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(i) = remove.filter(|i| *i < app.custom_stamps.len()) {
         app.custom_stamps.remove(i);
-        app.quick_tool = QuickTool::Select;
+        app.quick_tool = app.default_pointer_tool();
     }
     if craft::ui::buttons::Button::new(tl!("Create custom stamp…")).tooltip(tl!("From a PDF page or an image")).show(ui).clicked() {
         app.pick_stamp_file();

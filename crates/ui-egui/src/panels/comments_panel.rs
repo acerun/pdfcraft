@@ -363,7 +363,7 @@ fn now_seconds() -> i64 {
 }
 
 /// Keeps the panel's selection and reveal state in step with the page's annotation selection.
-fn sync_selection_and_reveal(comments: &mut CommentView, map: &ThreadMap) {
+fn sync_selection_and_reveal(comments: &mut CommentView, map: &ThreadMap, take_reveal: bool) {
     // Keep the panel's selection in step with the page's (clicks on the page, or newly added comments),
     // without disturbing an open inline editor.
     let mut selected_threads = Vec::new();
@@ -376,18 +376,23 @@ fn sync_selection_and_reveal(comments: &mut CommentView, map: &ThreadMap) {
     }
     let lead = selected_threads.first().copied();
     let synced = craft::behavior::Selection::new(selected_threads, lead, lead);
+    let multi = synced.items.len() > 1;
     if comments.panel.selected.items != synced.items || comments.panel.selected.lead != synced.lead {
-        comments.panel.selected = synced;
+        comments.panel.selected = synced.clone();
     }
     // A comment selected elsewhere (on the page, or just added) is revealed in this same pass: the
     // panel unfolds its page and scrolls its card in. A reply or group member reveals its comment.
     // `reveal` drops an inline edit when the lead changes, so preserve a newly opened editor on the
     // revealed comment or an unsaved note being typed in another card.
-    if std::mem::take(&mut comments.reveal)
+    if take_reveal
+        && std::mem::take(&mut comments.reveal)
         && let Some(id) = comments.selection().first().and_then(|key| map.owner.get(key).copied())
     {
         let saved_edit = comments.panel.editing.clone();
         comments.panel.reveal(id);
+        if multi {
+            comments.panel.selected = synced;
+        }
         match saved_edit {
             Some((thread, index, text)) if thread == id => comments.panel.edit(thread, index, text),
             Some((thread, index, text)) if !text.is_empty() => {
@@ -536,7 +541,8 @@ pub(crate) fn show(
     let info = &doc.info;
     let allowed = doc.allows_annotation();
     let cached = ensure_cached_mut(cache, doc, prefs);
-    sync_selection_and_reveal(comments, &cached.map);
+    let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    sync_selection_and_reveal(comments, &cached.map, real_pass);
     cached.sync_deletable_for_lead(doc, comments.panel.selected.lead);
     let cached: &CachedComments = cached;
     // The dock title has one line. Lay out its subtitle before the composer so both get their own space.

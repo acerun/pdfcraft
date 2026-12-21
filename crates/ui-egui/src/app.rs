@@ -344,6 +344,7 @@ impl PdfCraftApp {
             portfolio_seen: None,
             portfolio_panel: None,
             quick_tool: QuickTool::Select,
+            preferred_pointer_tool: QuickTool::Select,
             text_tool_up: None,
             full_screen_tool: None,
             comment_prefs: Default::default(),
@@ -407,6 +408,7 @@ impl PdfCraftApp {
             show_brand_welcome: true,
             review_layout_default: false,
             hide_watermarks_default: false,
+            auto_tool_default: false,
             bookmarks_follow: false,
             update_check_at_start: true,
             last_update_prompt_day: None,
@@ -1001,7 +1003,7 @@ impl PdfCraftApp {
             self.ui_font_language = Some(lang.code());
         }
         // Another tool lets go of a click whose picture is still being found.
-        if self.quick_tool != QuickTool::Select {
+        if !self.quick_tool.is_select_like() {
             for view in &mut self.views {
                 view.session.pending_pick = None;
             }

@@ -19,7 +19,7 @@ use pdfcraft_render::DocInfo;
 
 use super::crop::{CropResult, CropTool};
 use super::page_parts::{Owner, PagePress};
-use super::page_select::{PageSelectTool, PickSlots};
+use super::page_select::{AutoPointerTool, PageSelectTool, PickSlots};
 use super::selection::DocTexts;
 use super::zoom_snap::SnapshotTool;
 use super::{PageGeometry, PageSession, PageXform, presenter};
@@ -228,7 +228,7 @@ pub(crate) fn seen_tool(session: &PageSession, chosen: QuickTool) -> QuickTool {
 pub(crate) fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
     match tool {
         QuickTool::Comment(t) => t.markup().is_some() || t == comments::CommentTool::ReplaceText,
-        QuickTool::Select => !preparing,
+        QuickTool::Select | QuickTool::Auto => !preparing,
         QuickTool::Redact | QuickTool::ColumnSelect => true,
         QuickTool::Hand
         | QuickTool::Measure(_)
@@ -305,17 +305,17 @@ pub(crate) fn page_tool<'a>(
     let xforms: &'a [(usize, PageXform)] = xforms;
     let map: &'a comments::PageMap<'a> = map_slot.insert(comments::PageMap::new(cx.info, cx.pages, cx.rotation, cx.view).with_ui_index(cx.ui_index));
     let selects_text = tool_selects_text(tool, cx.preparing);
-    let content_delete = tool == QuickTool::Select && session.content.selected.is_some() && session.content.draft.is_none();
+    let content_delete = tool.is_select_like() && session.content.selected.is_some() && session.content.draft.is_none();
     let arm = match tool {
-        // Prepare a form under the Select tool: the selection rectangle and the moves of fields are Prepare's.
-        QuickTool::Select if cx.preparing => {
+        // Prepare a form under the Select or Auto tool: the selection rectangle and the moves of fields are Prepare's.
+        QuickTool::Select | QuickTool::Auto if cx.preparing => {
             Arm::Area(Box::new(PrepareTool::new(None, cx.can_modify, cx.form, &mut session.prepare, &session.placed, cx.info, xforms)))
         }
-        QuickTool::Select | QuickTool::ColumnSelect | QuickTool::Comment(_) | QuickTool::Redact => {
+        QuickTool::Auto | QuickTool::Select | QuickTool::ColumnSelect | QuickTool::Comment(_) | QuickTool::Redact => {
             let texts: &'a DocTexts<'a> =
                 texts_slot.insert(DocTexts::new(&session.texts, &session.text_failed, cx.rotation, cx.sizes, session.selection_footer_percent));
             let picks = PickSlots::new(&mut session.pending_pick, &mut session.picked_image, &mut session.actions_dismissed);
-            let select = select_tool(&cx, &mut session.text, texts, picks, xforms, &mut session.select_dragged).cap_clicks(tool != QuickTool::Select);
+            let select = select_tool(&cx, &mut session.text, texts, picks, xforms, &mut session.select_dragged).cap_clicks(!tool.is_select_like());
             let over_text = {
                 let pages = cx.pages;
                 move |at: Pos2| {
@@ -331,8 +331,9 @@ pub(crate) fn page_tool<'a>(
                     let (drag, gesture) = (&mut session.box_drag, &mut session.mark_gesture);
                     Arm::Area(Box::new(AreaMarkTool::new(tool, select, drag, gesture, cx.pages, cx.rotation, cx.info, over_text, area_mark)))
                 }
-                // Select runs the comments tool too: a hanging paste is placed by its press, and a press no comment
-                // part took goes on to the text. Highlight shares Redact's area-box mechanism off text (L-262).
+                // Select/Auto runs the comments tool too: a hanging paste is placed by its press, and a press no
+                // comment part took goes on to text selection (or Hand panning over blank space in Auto mode).
+                // Highlight shares Redact's area-box mechanism off text (L-262).
                 _ => {
                     let snap = caret_snap(tool, &cx, &session.texts, session.comments.tool.page);
                     let aspect = session
@@ -344,12 +345,23 @@ pub(crate) fn page_tool<'a>(
                     let annotate = CommentsTool::new(&mut view.tool, &mut view.paste, map, &mut view.tool_done, &mut view.tool_pressed)
                         .image_aspect(aspect)
                         .settings(tool, cx.comment_prefs, cx.allowed, cx.doc.comments_hidden())
-                        .outcome(&mut session.pending_edit, &mut view.notice);
+                        .outcome(&mut session.pending_edit, &mut view.notice)
+                        .reveal(&mut view.reveal);
                     let annotate = match snap {
                         Some(snap) => annotate.caret_snap(snap),
                         None => annotate,
                     };
-                    let annotate = if tool == QuickTool::Comment(comments::CommentTool::Highlight) && cx.allowed {
+                    let annotate = if tool == QuickTool::Auto {
+                        let pages = cx.pages;
+                        let over_text_auto = move |at: Pos2| {
+                            pages
+                                .iter()
+                                .find(|placed| placed.rect.contains(at))
+                                .is_some_and(|placed| texts.app(placed.page).is_some_and(|layer| layer.has_text_at(placed.to_page(at))))
+                        };
+                        session.hand.options = cx.navigation;
+                        annotate.over(AutoPointerTool::new(select, &mut session.hand, &mut session.auto_pointer, over_text_auto))
+                    } else if tool == QuickTool::Comment(comments::CommentTool::Highlight) && cx.allowed {
                         let (drag, gesture) = (&mut session.box_drag, &mut session.mark_gesture);
                         annotate.over(AreaMarkTool::new(tool, select, drag, gesture, cx.pages, cx.rotation, cx.info, over_text, area_mark))
                     } else if selects_text {
@@ -401,6 +413,7 @@ pub(crate) fn page_tool<'a>(
                 .image_aspect(aspect)
                 .settings(tool, cx.comment_prefs, cx.allowed, cx.doc.comments_hidden())
                 .outcome(&mut session.pending_edit, &mut view.notice)
+                .reveal(&mut view.reveal)
                 .over(place);
             Arm::Area(Box::new(annotate))
         }

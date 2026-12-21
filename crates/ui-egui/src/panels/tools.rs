@@ -225,7 +225,7 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, g: &'static ToolGroup) 
         if let Some(preview) = landed {
             app.form_preview = preview;
             if preview {
-                app.quick_tool = crate::QuickTool::Select;
+                app.quick_tool = app.default_pointer_tool();
             }
         }
     }

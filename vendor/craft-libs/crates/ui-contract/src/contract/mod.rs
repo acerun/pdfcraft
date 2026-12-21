@@ -708,6 +708,12 @@ pub trait Collection: Component + HasProps + Meta<Shape = shape::Items> {
         None
     }
 
+    /// Whether a one-shot [`reveal`](Self::reveal) centres the revealed item vertically in the
+    /// viewport instead of stopping at the nearer edge.
+    fn reveal_centered(&self) -> bool {
+        false
+    }
+
     /// A one-shot request to move the lead to an item, taken before the pass's keys act on the lead. It does not scroll
     /// and reports no lead move. A disabled item or a section header is not taken. The bound keyboard lead, when the
     /// collection has one, takes precedence.

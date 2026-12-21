@@ -1062,7 +1062,8 @@ impl<H: Value> CommentsPanel<'_, H> {
         let kinds = env.words::<AnnotateWords>();
         // A reveal is a request for one pass: this one unfolds the thread's page and scrolls its card in, so later
         // passes leave the list where the user puts it.
-        let revealing = state.revealing.take();
+        let real_pass = !ui.is_sizing_pass() && !craft_ui::runtime::measure::active(ui.ctx());
+        let revealing = if real_pass { state.revealing.take() } else { state.revealing };
         if let Some(page) = revealing.and_then(|id| threads.iter().find(|thread| thread.id == id)).and_then(|thread| thread.anchor.page()) {
             state.collapsed_pages.retain(|&folded| folded != page);
         }

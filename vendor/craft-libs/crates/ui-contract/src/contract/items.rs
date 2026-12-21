@@ -304,6 +304,8 @@ pub(super) struct ItemsHooks<'s, 'r, C: Collection> {
     page_reveal: Option<usize>,
     /// The row this pass scrolls into view, placed before the rows are built (`place_reveal`).
     revealing: Option<usize>,
+    /// Whether the pending [`requested_reveal`](Self::requested_reveal) centres the row vertically.
+    reveal_centered: bool,
     /// The row an AccessKit Scroll Into View brings into the collection's own view this pass: once placed, its visible
     /// piece goes to the scroll owner around the collection (`content`), as a scroll body passes a reveal on.
     reveal_around: Option<usize>,
@@ -384,6 +386,7 @@ impl<'s, 'r, C: Collection> ItemsHooks<'s, 'r, C> {
             drags: Drags::default(),
             page_reveal: None,
             revealing: None,
+            reveal_centered: false,
             reveal_around: None,
             lead_at_read: None,
             renaming_at_read: None,

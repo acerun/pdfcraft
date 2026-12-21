@@ -43,6 +43,7 @@ pub(crate) struct CommentsTool<'a> {
     paste: &'a mut Option<PastePlacement>,
     placed: Option<&'a mut Option<Edit>>,
     notice: Option<&'a mut Option<&'static str>>,
+    reveal: Option<&'a mut bool>,
     map: PageMap<'a>,
     done: &'a mut bool,
     pressed: &'a mut bool,
@@ -71,6 +72,7 @@ impl<'a> CommentsTool<'a> {
             paste,
             placed: None,
             notice: None,
+            reveal: None,
             map,
             done,
             pressed,
@@ -119,6 +121,12 @@ impl<'a> CommentsTool<'a> {
     pub(crate) fn outcome(mut self, placed: &'a mut Option<Edit>, notice: &'a mut Option<&'static str>) -> Self {
         self.placed = Some(placed);
         self.notice = Some(notice);
+        self
+    }
+
+    /// The flag that asks the Comments panel to reveal and scroll to the comment selected on the page.
+    pub(crate) fn reveal(mut self, reveal: &'a mut bool) -> Self {
+        self.reveal = Some(reveal);
         self
     }
 
@@ -270,6 +278,13 @@ impl CanvasTool for CommentsTool<'_> {
         }
         let action = self.annotate.press(pointer, cx);
         *self.pressed = action != ToolAction::Ignored;
+        if *self.pressed
+            && self.annotate.tool == AnnotationTool::Select
+            && !self.annotate.selected.is_empty()
+            && let Some(reveal) = self.reveal.as_deref_mut()
+        {
+            *reveal = true;
+        }
         // A press on no comment passes through to the tool beneath (`EmptyPress::PassThrough`): it leaves the comments
         // selected only while Shift or Cmd adds to the selection. A press that began off the pages is no page's and
         // leaves them selected.
@@ -324,7 +339,17 @@ impl CanvasTool for CommentsTool<'_> {
     }
 
     fn claims(&self) -> ToolClaims {
+        if !self.annotating()
+            && self.annotate.selected.is_empty()
+            && let Some(beneath) = self.beneath.as_ref()
+        {
+            return beneath.claims();
+        }
         self.annotate.claims()
+    }
+
+    fn autoscrolls(&self) -> bool {
+        if self.annotating() { self.annotate.autoscrolls() } else { self.beneath.as_ref().is_none_or(|beneath| beneath.autoscrolls()) }
     }
 
     fn key(&mut self, key: &ToolKey, cx: &mut ToolContext<'_>) -> bool {
@@ -343,10 +368,7 @@ impl CanvasTool for CommentsTool<'_> {
                 self.annotate.selected.clear();
                 return true;
             }
-            if matches!(self.quick, QuickTool::Fill(_) | QuickTool::Select) {
-                return self.beneath.as_mut().is_some_and(|beneath| beneath.key(key, cx));
-            }
-            if matches!(self.quick, QuickTool::Select) {
+            if matches!(self.quick, QuickTool::Fill(_) | QuickTool::Select | QuickTool::Auto) {
                 return self.beneath.as_mut().is_some_and(|beneath| beneath.key(key, cx));
             }
             if matches!(self.quick, QuickTool::Comment(_)) {
@@ -355,7 +377,10 @@ impl CanvasTool for CommentsTool<'_> {
             }
             return false;
         }
-        self.annotate.key(key, cx)
+        if self.annotate.key(key, cx) {
+            return true;
+        }
+        self.quick.is_select_like() && self.beneath.as_mut().is_some_and(|beneath| beneath.key(key, cx))
     }
 
     fn takes(&self, button: PointerButton, mods: Mods) -> bool {
@@ -421,6 +446,7 @@ pub(crate) fn context_target(cx: &PageCx<'_>, view: &mut CommentView, at: Pos2) 
     match target {
         Some(a) => {
             view.pick(cx, at, a);
+            view.reveal = true;
             Some(a.index)
         }
         None => {
@@ -460,6 +486,9 @@ pub(crate) fn part_pressed(view: &mut CommentView, press: &PagePress, cx: &PageC
     set_page(&mut view.tool, press.page, map, quick, cx.allowed, cx.hidden);
     view.tool.click(bridge::id_of(press.page, index), press.mods, start.clicks, words);
     view.member = cx.picked(start.origin, view.primary());
+    if view.is_selected((press.page, index)) {
+        view.reveal = true;
+    }
 }
 
 /// The engine edit the gestures of this pass made, taken from the annotation tool after the tool host ran: each

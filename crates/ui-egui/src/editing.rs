@@ -280,7 +280,7 @@ impl PdfCraftApp {
                     re_resolve_image_selection(view, *page, &target, ambiguous_before, &page_images);
                 }
                 if std::mem::take(&mut view.session.comments.tool_done) && !self.comment_prefs.pinned {
-                    self.quick_tool = crate::QuickTool::Select;
+                    self.quick_tool = self.default_pointer_tool();
                 }
                 // Text saved as typed but drawn with `?` (its font can't draw it), or pages whose
                 // own backdrop stays off, or places applied redactions left holding the removed text
@@ -733,7 +733,7 @@ impl PdfCraftApp {
             view.session.camera_done = None;
         }
         if self.quick_tool == crate::QuickTool::EnhanceCamera {
-            self.quick_tool = crate::QuickTool::Select;
+            self.quick_tool = self.default_pointer_tool();
         }
     }
 
@@ -1079,7 +1079,7 @@ impl PdfCraftApp {
                 self.session.get(view.id).and_then(|d| d.info.annotations.iter().filter(|a| a.page == page && !a.is_reply()).map(|a| a.index).max());
             view.session.comments.select(newest.map(|index| (page, index)));
             view.session.comments.reveal = true;
-            self.quick_tool = crate::QuickTool::Select;
+            self.quick_tool = self.default_pointer_tool();
         }
         true
     }
