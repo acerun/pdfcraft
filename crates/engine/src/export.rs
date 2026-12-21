@@ -182,8 +182,7 @@ impl Exporter {
     /// resolution they allow, as the interactive Export does; [`Exporter::dpi_used`] says at what.
     /// A source whose `config.reject_oversize` is set refuses such pages instead.
     pub fn from_source(src: ExportSource) -> Self {
-        let parsed =
-            src.parsed.as_ref().filter(|h| std::sync::Arc::ptr_eq(h.bytes(), &src.bytes)).and_then(|h| h.get_or_open(&RenderCancel::none()).ok());
+        let parsed = src.parsed.as_ref().filter(|h| h.shares_bytes(&src.bytes)).and_then(|h| h.get_or_open(&RenderCancel::none()).ok());
         let renderer = match parsed.as_ref() {
             Some(p) => PageRenderer::from_parsed(std::sync::Arc::clone(p), src.config.clone()),
             None => PageRenderer::new(src.bytes.clone(), src.config.clone()),

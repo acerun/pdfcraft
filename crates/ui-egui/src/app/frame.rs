@@ -43,6 +43,138 @@ impl PdfCraftApp {
             FrameInput::new(self.root_env(ctx)).commands(commands).host(self.host.clone())
         });
         self.last_frame_active = self.active_ids().map(|(_, id)| id);
+        self.maintain_tab_memory(ctx);
+    }
+
+    fn visible_tab_indices(&self) -> Vec<usize> {
+        let mut visible = Vec::with_capacity(2);
+        if let Some(i) = self.pane_front(crate::panes::Place::Main) {
+            visible.push(i);
+        }
+        if self.panes.split.is_some()
+            && let Some(i) = self.pane_front(crate::panes::Place::Second)
+            && !visible.contains(&i)
+        {
+            visible.push(i);
+        }
+        visible
+    }
+
+    /// Releases GPU/UI texture stores, cached layouts, and view memory for any closed tabs and
+    /// trims or purges shared thumbnail caches when no longer needed.
+    pub(crate) fn flush_closed_views(&mut self, ctx: &egui::Context) {
+        let had_closed = !self.pending_view_cleanup.is_empty();
+        let closed = std::mem::take(&mut self.pending_view_cleanup);
+        let mut any_doc_closed = false;
+        for item in closed {
+            any_doc_closed |= item.doc_closed;
+            if let Some(owner) = item.page_view_owner {
+                craft::pages::ui::PageView::remove_in_context(ctx, owner, item.page_view_canvas_id);
+            } else if let Some(cid) = item.page_view_canvas_id {
+                craft::pages::ui::PageView::remove_in_context(ctx, cid, Some(cid));
+            }
+        }
+        let visible = self.visible_tab_indices();
+        let pages_front = self.dock.layout().panel_state(&crate::side_panels::PanelId::Pages) == craft::behavior::dock::PanelState::Front;
+        let organize_visible = visible.iter().any(|&i| self.views.get(i).is_some_and(|v| v.organize));
+        let pages_active = !self.views.is_empty() && (pages_front || organize_visible);
+        if pages_active {
+            self.page_thumbs_live = true;
+            if any_doc_closed {
+                let max_pages = self.views.iter().filter_map(|v| self.session.get(v.id)).map(|d| d.info.pages.len()).max().unwrap_or(0);
+                craft::pages::ui::PageThumbnails::retain_pages(ctx, max_pages);
+            }
+        } else if self.page_thumbs_live || had_closed {
+            self.page_thumbs_live = false;
+            craft::pages::ui::PageThumbnails::remove_in_context(ctx);
+        }
+        if self.ocr_verify.open {
+            self.ocr_thumbs_live = true;
+        } else if self.ocr_thumbs_live || had_closed {
+            self.ocr_thumbs_live = false;
+            crate::workflows::ocr_verify::source::purge_textures(ctx);
+        }
+        if had_closed && self.views.is_empty() && !craft::ui::fonts::on_demand_registered(ctx).is_empty() {
+            crate::fonts::ui_fonts(crate::i18n::Lang::from_pref(&self.language)).install(ctx);
+        }
+        if had_closed {
+            // Ensure one follow-up frame submits `textures_delta.free` so the GPU backend retires
+            // closed-tab textures immediately even when the window is otherwise idle.
+            ctx.request_repaint();
+        }
+    }
+
+    fn trim_background_view(ctx: &egui::Context, view: &mut crate::canvas::DocView) {
+        if let Some(owner) = view.page_view_owner {
+            craft::pages::ui::PageView::trim_background(ctx, owner, view.page_view_canvas_id, Some(view.current()));
+        }
+        view.base_rasters.clear();
+        view.session.texts.clear();
+        view.session.text_links.clear();
+        view.search_coord.invalidate_all();
+        view.search_cache = None;
+        view.comments_cache = None;
+        view.bookmarks_cache = None;
+        view.bookmarks_follow_index = None;
+        view.ui_index.invalidate();
+        view.background_trimmed = true;
+    }
+
+    /// Keeps visible tab(s) awake while trimming textures/caches for non-visible tabs and
+    /// cold-hibernating clean local background documents.
+    pub(crate) fn maintain_tab_memory(&mut self, ctx: &egui::Context) {
+        self.flush_closed_views(ctx);
+        let visible_tabs = self.visible_tab_indices();
+        let mut visible_docs = Vec::with_capacity(visible_tabs.len());
+        for &idx in &visible_tabs {
+            if let Some(id) = self.views.get(idx).map(|v| v.id)
+                && !visible_docs.contains(&id)
+            {
+                visible_docs.push(id);
+            }
+        }
+        for &id in &visible_docs {
+            if let Err(err) = self.session.wake_document(id) {
+                log::warn!("failed to wake hibernated document: {err}");
+                self.notify_error(err);
+            }
+        }
+        let mut focused_docs = Vec::new();
+        let mut newly_bg_docs = Vec::new();
+        for (idx, view) in self.views.iter_mut().enumerate() {
+            if visible_tabs.contains(&idx) {
+                continue;
+            }
+            if view.session.forms.focus.is_some() && !focused_docs.contains(&view.id) {
+                focused_docs.push(view.id);
+            }
+            if !view.background_trimmed {
+                Self::trim_background_view(ctx, view);
+                ctx.request_repaint();
+                if !newly_bg_docs.contains(&view.id) {
+                    newly_bg_docs.push(view.id);
+                }
+            }
+        }
+        let bg_doc_ids: Vec<pdfcraft_engine::DocId> = self
+            .session
+            .docs()
+            .iter()
+            .filter(|d| !visible_docs.contains(&d.id) && !self.ocr_verify.holds_reading_of(d.id) && !d.is_hibernated())
+            .map(|d| d.id)
+            .collect();
+        for id in bg_doc_ids {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.doc_scans.contains(&id) {
+                continue;
+            }
+            if !focused_docs.contains(&id) && self.session.hibernate_document(id) {
+                continue;
+            }
+            if newly_bg_docs.contains(&id) {
+                self.session.trim_background_document(id);
+            }
+        }
     }
 
     fn sync_host_locale(&mut self) {

@@ -33,6 +33,7 @@ impl PdfCraftApp {
         } else {
             self.close_tab(index);
         }
+        self.flush_closed_views(ctx);
     }
 
     /// File ▸ Close all: clean documents close at once; each one with unsaved changes asks.
@@ -46,6 +47,7 @@ impl PdfCraftApp {
                 self.close_tab(i);
             }
         }
+        self.flush_closed_views(ctx);
         let dirty = self.dirty_documents();
         self.begin_close(ctx, CloseScope::Close, dirty);
     }

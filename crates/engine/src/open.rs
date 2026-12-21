@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use pdfcraft_cos::{SaveOptions, write_incremental};
 use pdfcraft_render::{DocInfo, InspectOptions, OpenError, ParsedPdf, ParsedPdfHandle, RenderConfig, inspect_structure_full, inspect_with_cos};
 
+use crate::document::base_display_without_comments;
 use crate::history::{AsOpened, Editor, Keys, PageRefCache, SharedAppearanceCache, SharedFieldAppearanceCache, TextBlocksCache};
 use crate::{
-    DocId, Document, EditImpact, Session, SignatureInfo, StatusCaptions, TrustStore, XFA_SCRIPTS_OFF, XfaLayout, display_bytes, editor_signatures,
+    DocId, Document, EditImpact, Session, SignatureInfo, StatusCaptions, TrustStore, XFA_SCRIPTS_OFF, XfaLayout, editor_signatures,
     fill_missing_info_fields, guard, js, note_warnings, print_preview_layers, recovered_render_password, same_pages, xfa, xfa_layout,
     xfa_values_from_datasets,
 };
@@ -240,6 +241,7 @@ pub fn execute_background_scan(input: BackgroundScanInput) -> BackgroundScanResu
 
     // Populate the deferred xref/header generation consistency audit on the shared OnceLock.
     let _ = guard(|| cos.audit_xref_generations());
+    cos.clear_caches();
 
     BackgroundScanResult {
         doc_id,
@@ -390,6 +392,9 @@ impl Session {
             doc.bump_review_sync_generation();
             doc.scan_complete = true;
             doc.generation += 1;
+            if let Some(editor) = doc.editor.as_ref() {
+                editor.cos.clear_caches();
+            }
             doc.record_impact(if display_changed { EditImpact::all() } else { EditImpact::none() });
             std::mem::take(&mut doc.open_scripts_pending)
         };
@@ -659,14 +664,17 @@ impl Session {
         }
         // The print preview draws the layers as they print.
         config.print_layers = print_preview_layers(editor.as_ref().map(|e| &e.cos), &info.layers);
-        let display = if progressive {
-            stage1_display_bytes(editor.as_mut(), &bytes, &mut signatures, &context.captions)
+        let (display, base_display_omits_comments) = if progressive {
+            let d = stage1_display_bytes(editor.as_mut(), &bytes, &mut signatures, &context.captions);
+            let omits = editor.is_some() && Arc::ptr_eq(&d, &bytes) && !signatures.iter().any(|s| s.verdict_shown);
+            (d, omits)
         } else {
-            display_bytes(editor.as_mut(), &bytes, &mut signatures, &context.captions)
+            base_display_without_comments(editor.as_mut(), &bytes, &mut signatures, &context.captions)
         };
-        let parsed = if Arc::ptr_eq(&display, &bytes) {
+        let parsed = if Arc::ptr_eq(&display, &bytes) && (progressive || info.pages.len() <= PROGRESSIVE_PAGE_THRESHOLD) {
             ParsedPdfHandle::from_parsed(raw_parsed)
         } else {
+            drop(raw_parsed);
             ParsedPdfHandle::deferred(display.clone(), render_password.as_deref().map(Arc::from))
         };
         let (form, adopted) = if progressive {
@@ -694,6 +702,9 @@ impl Session {
         } else {
             Default::default()
         };
+        if base_display_omits_comments && let Some(e) = &editor {
+            e.cos.clear_caches();
+        }
         let approx_file_size = bytes.len();
         let base_bytes = bytes.clone();
         let base_display_for_bytes = bytes.clone();
@@ -706,11 +717,12 @@ impl Session {
             base_bytes,
             base_display_for_bytes,
             base_display,
+            base_display_omits_comments,
             info,
             base_parsed,
             materialized_bytes: OnceLock::from(bytes),
-            materialized_display: OnceLock::from(display),
-            materialized_parsed: Mutex::new(Some(parsed)),
+            materialized_display: if base_display_omits_comments { OnceLock::new() } else { OnceLock::from(display) },
+            materialized_parsed: Mutex::new(if base_display_omits_comments { None } else { Some(parsed) }),
             approx_file_size,
             comment_layers: Mutex::new(HashMap::new()),
             last_impact: EditImpact::none(),
@@ -754,6 +766,7 @@ impl Session {
             transitions_loaded: !progressive,
             sig_timestamps_scanned,
             open_scripts_pending: progressive,
+            hibernated: Mutex::new(None),
         }
     }
 }
@@ -950,8 +963,17 @@ fn build_deferred_display_copy(
     appearances: &mut crate::AppearanceCache,
     field_appearances: &mut pdfcraft_forms::FieldAppearanceCache,
 ) -> DeferredDisplayOutcome {
+    let fields = pdfcraft_forms::with_field_appearances_cached(args.cos, field_appearances);
+    let has_sig_layers = !signatures.is_empty() && pdfcraft_sign::has_status_layers(args.cos, signatures);
+    if fields.is_none() && ((args.stage1_had_custom_display && !args.signatures_changed) || !has_sig_layers) {
+        return DeferredDisplayOutcome { display_copy: None, repair_note: None, signatures_updated: false };
+    }
     let comments = pdfcraft_annot::with_missing_appearances_cached(args.cos, appearances);
-    let fields = pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(args.cos), field_appearances);
+    let fields = if comments.is_some() {
+        pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(args.cos), field_appearances)
+    } else {
+        fields
+    };
     if let Some(mut display) = fields.or(comments) {
         for sig in signatures.iter_mut() {
             sig.verdict_shown = false;
@@ -959,10 +981,7 @@ fn build_deferred_display_copy(
         let _ = pdfcraft_sign::show_status_layers(&mut display, signatures, args.captions);
         return write_deferred_display(&display, signatures);
     }
-    if (args.stage1_had_custom_display && !args.signatures_changed)
-        || signatures.is_empty()
-        || !pdfcraft_sign::has_status_layers(args.cos, signatures)
-    {
+    if (args.stage1_had_custom_display && !args.signatures_changed) || !has_sig_layers {
         return DeferredDisplayOutcome { display_copy: None, repair_note: None, signatures_updated: false };
     }
     for sig in signatures.iter_mut() {
@@ -1117,6 +1136,31 @@ mod progressive_tests {
         session.save_full_bytes(id).unwrap()
     }
 
+    fn assert_stage1_progressive_invariants(
+        session: &Session,
+        prog_id: crate::DocId,
+        pages: usize,
+        late_page: usize,
+    ) -> (pdfcraft_render::PdfId, u64, u64, Arc<Vec<u8>>) {
+        let doc = session.get(prog_id).unwrap();
+        assert!(!doc.is_scan_complete());
+        assert!(doc.needs_background_scan());
+        assert!(!doc.fonts_loaded());
+        assert!(!doc.transitions_loaded());
+        assert_eq!(doc.info.pages.len(), pages);
+        assert!(doc.info.annotations.iter().any(|a| a.page == 0));
+        assert!(!doc.info.annotations.iter().any(|a| a.page == late_page));
+        assert!(doc.form.is_empty());
+        assert!(doc.info.fonts.is_empty());
+        assert!(doc.info.transitions.is_empty());
+        assert!(doc.cached_marks().is_none());
+        let snap = (doc.base_parsed().id(), doc.content_generation(), doc.edit_generation(), doc.working_bytes());
+        let remove_wm = commands::command("edit.watermark.remove").unwrap();
+        assert!(!commands::is_enabled(remove_wm, session, Some(prog_id)));
+        assert!(session.get(prog_id).unwrap().cached_marks().is_none(), "Marks check must not trigger scan_markers in Stage 1");
+        snap
+    }
+
     #[test]
     fn progressive_open_and_background_scan_match_complete_open() {
         fn assert_send_static<T: Send + 'static>() {}
@@ -1134,24 +1178,8 @@ mod progressive_tests {
 
         // Stage 1 invariants: incomplete scan, lazy fonts/transitions, window-only annotations,
         // empty upfront form, and Marks command check never triggers a full marker scan.
-        let (base_parsed_id, content_gen_before, edit_gen_before, base_bytes) = {
-            let doc = session.get(prog_id).unwrap();
-            assert!(!doc.is_scan_complete());
-            assert!(doc.needs_background_scan());
-            assert!(!doc.fonts_loaded());
-            assert!(!doc.transitions_loaded());
-            assert_eq!(doc.info.pages.len(), pages);
-            assert!(doc.info.annotations.iter().any(|a| a.page == 0));
-            assert!(!doc.info.annotations.iter().any(|a| a.page == late_page));
-            assert!(doc.form.is_empty());
-            assert!(doc.info.fonts.is_empty());
-            assert!(doc.info.transitions.is_empty());
-            assert!(doc.cached_marks().is_none());
-            (doc.base_parsed().id(), doc.content_generation(), doc.edit_generation(), doc.working_bytes())
-        };
-        let remove_wm = commands::command("edit.watermark.remove").unwrap();
-        assert!(!commands::is_enabled(remove_wm, &session, Some(prog_id)));
-        assert!(session.get(prog_id).unwrap().cached_marks().is_none(), "Marks check must not trigger scan_markers in Stage 1");
+        let (base_parsed_id, content_gen_before, edit_gen_before, base_bytes) =
+            assert_stage1_progressive_invariants(&session, prog_id, pages, late_page);
 
         // Stage 2 background scan hydrates off-screen pages without bumping content_generation.
         let input = session.prepare_background_scan(prog_id).expect("progressive doc needs Stage 2");

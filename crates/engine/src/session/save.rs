@@ -295,10 +295,16 @@ impl Session {
         doc.generation += 1;
         if preserves_objects && !typed_changed_xfa && doc.signatures.is_empty() && !newly_signed {
             apply_incremental_save_fast_path(runtime, doc, bytes, has_typed_passwords);
+            if let Some(editor) = doc.editor.as_ref() {
+                editor.cos.clear_caches();
+            }
             return Ok(false);
         }
         let refreshed = if renumbered { Self::refresh_renumbered(runtime, doc) } else { Self::refresh(runtime, doc) };
         refreshed.inspect_err(|_| Self::show_released(runtime, doc))?;
+        if let Some(editor) = doc.editor.as_ref() {
+            editor.cos.clear_caches();
+        }
         doc.record_impact(EditImpact::all());
         Ok(true)
     }

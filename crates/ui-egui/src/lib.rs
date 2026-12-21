@@ -251,6 +251,14 @@ struct OpeningNotice {
     label: String,
 }
 
+/// Pending teardown record for a closed [`DocView`]'s context-scoped picture stores and layout cache.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClosedViewCleanup {
+    pub(crate) page_view_owner: Option<egui::Id>,
+    pub(crate) page_view_canvas_id: Option<egui::Id>,
+    pub(crate) doc_closed: bool,
+}
+
 pub struct PdfCraftApp {
     /// The app's services: jobs, files, settings sections, commands. Every queue is built from it.
     pub(crate) host: std::sync::Arc<craft::host::Host>,
@@ -295,6 +303,10 @@ pub struct PdfCraftApp {
     pub(crate) status_captions_lang: Option<i18n::Lang>,
     pub views: Vec<DocView>,
     pub(crate) closed_tabs: Vec<String>,
+    /// Deferred GPU/UI texture teardown records for tabs closed with or without an `egui::Context`.
+    pub(crate) pending_view_cleanup: Vec<ClosedViewCleanup>,
+    pub(crate) page_thumbs_live: bool,
+    pub(crate) ocr_thumbs_live: bool,
     /// Browser-styled tab groups for document tabs.
     pub tab_groups: Vec<tab_group::TabGroup>,
     pub next_group_id: u64,

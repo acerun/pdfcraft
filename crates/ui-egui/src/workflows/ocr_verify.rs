@@ -26,7 +26,7 @@ use crate::PdfCraftApp;
 
 mod panes;
 mod screen;
-mod source;
+pub(crate) mod source;
 
 use screen::Intents;
 

@@ -1739,9 +1739,9 @@ pub fn set_cmyk_band_pixels(pixels: Option<u64>) {
     CMYK_BAND_PIXELS.with(|p| p.set(pixels.unwrap_or(MAX_CMYK_GROUP_PIXELS).max(1)));
 }
 
-/// Default byte budget for cached glyph coverage strips: 12 MiB on desktop, 4 MiB on WebAssembly.
+/// Default byte budget for cached glyph coverage strips: 8 MiB on desktop, 4 MiB on WebAssembly.
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_GLYPH_STRIP_CACHE_BYTES: usize = 12 << 20;
+const DEFAULT_GLYPH_STRIP_CACHE_BYTES: usize = 8 << 20;
 #[cfg(target_arch = "wasm32")]
 const DEFAULT_GLYPH_STRIP_CACHE_BYTES: usize = 4 << 20;
 
@@ -3914,9 +3914,11 @@ impl Renderer {
         let outline = glyph.outline();
         let bbox = control_point_bbox(&outline);
         let path = Rc::new(outline);
-        self.outline_cache
-            .borrow_mut()
-            .insert(key, (path.clone(), bbox));
+        let mut cache = self.outline_cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key, (path.clone(), bbox));
         (path, bbox)
     }
 

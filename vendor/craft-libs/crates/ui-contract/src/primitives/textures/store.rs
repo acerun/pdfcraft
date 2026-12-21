@@ -537,11 +537,22 @@ impl<K: TextureKey> TextureStore<K> {
     /// The store of `ctx` under `salt`, made with `options` the first time. Later calls with the same salt get the
     /// same store and ignore `options`.
     pub fn in_context(ctx: &Context, salt: impl Hash + Debug, options: TextureStoreOptions) -> Self {
-        let mut hasher = DefaultHasher::new();
-        salt.hash(&mut hasher);
-        let probe = Self { salt: hasher.finish(), name: format!("{salt:?}").into(), options, key: PhantomData };
+        let probe = Self { salt: salt_id(&salt), name: format!("{salt:?}").into(), options, key: PhantomData };
         let options = probe.with(ctx, |inner| inner.options);
         Self { options, ..probe }
+    }
+
+    /// Removes the store under `salt` from `ctx`, dropping every texture handle and packed page outside the lock.
+    pub fn remove_in_context(ctx: &Context, salt: impl Hash + Debug) {
+        let id = salt_id(&salt);
+        let removed = memory::with(ctx, |stores: &mut Stores<K>| stores.by_salt.remove(&id));
+        drop(removed);
+    }
+
+    /// Returns `(entries, bytes)` held under `salt` if the store exists in `ctx`, without creating an empty store.
+    pub fn peek_in_context(ctx: &Context, salt: impl Hash + Debug) -> Option<(usize, usize)> {
+        let id = salt_id(&salt);
+        memory::with(ctx, |stores: &mut Stores<K>| stores.by_salt.get(&id).map(|inner| (inner.entries.len(), inner.bytes)))
     }
 
     /// The hash of the salt: the key of this store's state in runtime memory, shared by the loader beside it.
@@ -841,6 +852,12 @@ impl<K: TextureKey> TextureStore<K> {
     pub fn options(&self) -> TextureStoreOptions {
         self.options
     }
+}
+
+pub(super) fn salt_id(salt: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    salt.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn byte_size(size: PixelSize) -> usize {

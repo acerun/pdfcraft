@@ -433,6 +433,7 @@ pub struct PageViewOutput {
     /// The spacing the pass laid the pages out with.
     pub spacing: PageSpacing,
     resident: usize,
+    store_owner: Option<egui::Id>,
 }
 
 impl PageViewOutput {
@@ -443,6 +444,12 @@ impl PageViewOutput {
     /// view scrolls through. 0 for a pass that drew nothing.
     pub fn resident_pictures(&self) -> usize {
         self.resident
+    }
+
+    /// The internal owner id of this view's picture stores and per-view memory slot, for background trimming or
+    /// immediate teardown when the tab closes.
+    pub fn store_owner(&self) -> Option<egui::Id> {
+        self.store_owner
     }
 }
 
@@ -679,6 +686,53 @@ impl<'a> PageView<'a> {
         self
     }
 
+    /// Drops sharp pages, tiles, cached layouts, and pending jobs for a backgrounded tab while keeping at most one
+    /// fast preview texture (`keep_preview_page`) for instant reactivation without flashing blank.
+    pub fn trim_background(ctx: &egui::Context, owner: egui::Id, canvas_id: Option<egui::Id>, keep_preview_page: Option<usize>) {
+        let stores = page_stores(ctx, owner);
+        stores.pages.cancel_pending(ctx);
+        stores.pages.cache().clear(ctx);
+        stores.tiles.cancel_pending(ctx);
+        stores.tiles.cache().clear(ctx);
+        stores.previews.cancel_pending(ctx);
+        stores.previews.cache().retain(ctx, |&page| Some(page) == keep_preview_page);
+        if let Some(cid) = canvas_id {
+            ctx.data_mut(|data| {
+                data.remove::<CachedLayout>(cid);
+            });
+        }
+    }
+
+    /// Immediately removes all three texture stores, loader queues, cached layout, and shown view memory for a
+    /// closed tab so GPU textures and `Arc<Placed>` allocations release without leaking in `egui::Context`.
+    pub fn remove_in_context(ctx: &egui::Context, owner: egui::Id, canvas_id: Option<egui::Id>) {
+        use craft_ui::primitives::textures::Thumbnails;
+        Thumbnails::<usize>::remove_in_context(ctx, owner.with("pictures"));
+        Thumbnails::<pictures::TileKey>::remove_in_context(ctx, owner.with("tiles"));
+        Thumbnails::<usize>::remove_in_context(ctx, owner.with("previews"));
+        if let Some(cid) = canvas_id {
+            ctx.data_mut(|data| {
+                data.remove::<CachedLayout>(cid);
+            });
+        }
+        let _ = craft_ui::runtime::memory::end_owner(ctx, owner);
+    }
+
+    /// Returns `Some((total_entries, total_bytes))` across the page, tile, and preview texture stores if any store
+    /// exists for `owner` in `ctx`, or `None` once all three stores have been removed.
+    pub fn peek_stored_textures(ctx: &egui::Context, owner: egui::Id) -> Option<(usize, usize)> {
+        use craft_ui::primitives::textures::TextureStore;
+        let a = TextureStore::<usize>::peek_in_context(ctx, owner.with("pictures"));
+        let b = TextureStore::<pictures::TileKey>::peek_in_context(ctx, owner.with("tiles"));
+        let c = TextureStore::<usize>::peek_in_context(ctx, owner.with("previews"));
+        if a.is_none() && b.is_none() && c.is_none() {
+            return None;
+        }
+        let entries = a.map_or(0, |v| v.0) + b.map_or(0, |v| v.0) + c.map_or(0, |v| v.0);
+        let bytes = a.map_or(0, |v| v.1) + b.map_or(0, |v| v.1) + c.map_or(0, |v| v.1);
+        Some((entries, bytes))
+    }
+
     /// Shows the view in the room left in `ui`, and runs `body` for the app's overlays.
     /// `body` runs on every run of the canvas body (the measuring run and the real one), so it builds what it shows
     /// each time and consumes nothing.
@@ -896,6 +950,7 @@ impl<'a> PageView<'a> {
             textures: seen.textures,
             spacing,
             resident: seen.resident,
+            store_owner: seen.store_owner,
         }
     }
 }
@@ -940,6 +995,7 @@ struct Seen {
     textures: TextureStatistics,
     /// The page pictures held.
     resident: usize,
+    store_owner: Option<egui::Id>,
     /// What the caller stores after the real run.
     next: Option<Next>,
 }
@@ -974,6 +1030,7 @@ impl Seen {
             pasteboard: None,
             textures: TextureStatistics::default(),
             resident: 0,
+            store_owner: None,
             next: None,
         }
     }
@@ -1407,6 +1464,7 @@ fn run_pass(
             pasteboard: Some(pasteboard),
             textures,
             resident: textures.entries,
+            store_owner: Some(cx.id),
             next: None,
         };
         let pending =
@@ -2575,15 +2633,16 @@ fn nearest_page(layout: &PagedLayout, p: Point) -> Option<usize> {
     best.map(|(page, _)| page)
 }
 
-/// The pages near what shows: in continuous mode, directional prefetch of 4 rows ahead in the scroll direction
-/// followed by 1 row behind; in non-continuous mode, the neighbouring rows of the single shown row.
+/// The pages near what shows: in continuous mode, directional prefetch of 1 row ahead in the scroll direction
+/// followed by 1 row behind (further pages ahead are covered by the lightweight 768 px preview tier);
+/// in non-continuous mode, the neighbouring rows of the single shown row.
 fn near_pages(placed: &Placed, visible: &Range<usize>, count: usize, options: &LayoutOptions, travel: f64, scroll_dir: i8) -> Vec<usize> {
     if options.continuous {
         if visible.is_empty() {
             return Vec::new();
         }
         let columns = placed.layout.columns.max(1);
-        let ahead = 4 * columns;
+        let ahead = columns;
         let behind = columns;
         let forward = if travel > 0.0 {
             true

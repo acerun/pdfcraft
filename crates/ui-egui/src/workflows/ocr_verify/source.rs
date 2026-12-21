@@ -47,6 +47,11 @@ fn thumbnails(ctx: &egui::Context) -> Thumbnails<usize> {
     Thumbnails::in_context(ctx, "ocr-verify-page", ThumbnailOptions::new().max_side(texture_side(ctx)).store(TextureStoreOptions::pages()))
 }
 
+/// Removes the `"ocr-verify-page"` texture store and loader pool when the OCR Verify screen closes.
+pub(crate) fn purge_textures(ctx: &egui::Context) {
+    Thumbnails::<usize>::remove_in_context(ctx, "ocr-verify-page");
+}
+
 /// The picture of `page` of `doc` as the store holds it, asked at `side` points on its longer
 /// side: ready, loading or failed.
 pub(super) fn page_state(app: &PdfCraftApp, ctx: &egui::Context, doc: DocId, page: usize, side: f32) -> TextureState {

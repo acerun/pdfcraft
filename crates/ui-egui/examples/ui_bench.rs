@@ -48,8 +48,9 @@ const REVIEWER_AUTHOR: &str = "Me Reviewer";
 const REVIEWER_EMAIL: &str = "me.reviewer@example.com";
 
 struct Args {
-    review_pdf: String,
+    review_pdf: Option<String>,
     rm_pdf: Option<String>,
+    cycle_tabs: Vec<String>,
     barriers: bool,
 }
 
@@ -143,13 +144,14 @@ struct FindOutcome {
 }
 
 fn usage() -> &'static str {
-    "usage: ui_bench --review-pdf <path> [--rm-pdf <path>] [--barriers]"
+    "usage: ui_bench (--review-pdf <path> [--rm-pdf <path>] | --cycle-tab <path> ...) [--barriers]"
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = std::env::args().skip(1);
     let mut review_pdf: Option<String> = None;
     let mut rm_pdf: Option<String> = None;
+    let mut cycle_tabs: Vec<String> = Vec::new();
     let mut barriers = false;
 
     while let Some(arg) = args.next() {
@@ -160,6 +162,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--rm-pdf" => {
                 rm_pdf = Some(args.next().ok_or_else(|| format!("missing value for --rm-pdf\n{}", usage()))?);
             }
+            "--cycle-tab" => {
+                cycle_tabs.push(args.next().ok_or_else(|| format!("missing value for --cycle-tab\n{}", usage()))?);
+            }
             "--barriers" => barriers = true,
             "-h" | "--help" => {
                 eprintln!("{}", usage());
@@ -169,8 +174,10 @@ fn parse_args() -> Result<Option<Args>, String> {
         }
     }
 
-    let review_pdf = review_pdf.ok_or_else(|| format!("--review-pdf is required\n{}", usage()))?;
-    Ok(Some(Args { review_pdf, rm_pdf, barriers }))
+    if review_pdf.is_none() && cycle_tabs.is_empty() {
+        return Err(format!("--review-pdf or --cycle-tab is required\n{}", usage()));
+    }
+    Ok(Some(Args { review_pdf, rm_pdf, cycle_tabs, barriers }))
 }
 
 fn barrier(enabled: bool, label: &str) -> Result<(), String> {
@@ -612,16 +619,98 @@ fn run_doc_suite(harness: &mut Harness<'static, PdfCraftApp>, meta: DocMeta, bar
     })
 }
 
+fn run_short_scroll(harness: &mut Harness<'static, PdfCraftApp>, frames: usize) {
+    let center = active_viewport(harness).center();
+    harness.input_mut().events.extend([egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(center)]);
+    harness.step();
+    for _ in 0..frames {
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -4.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        harness.step();
+    }
+}
+
+fn settle_and_idle(harness: &mut Harness<'static, PdfCraftApp>, idle_wait: Duration) {
+    let _ = run_warmup(harness, MAX_WARMUP);
+    std::thread::sleep(idle_wait);
+    for _ in 0..2 {
+        harness.step();
+    }
+}
+
+fn run_cycle_tabs(cycle_tabs: Vec<String>, barriers: bool) -> Result<(), String> {
+    let idle_wait = Duration::from_millis(600);
+    barrier(barriers, "startup")?;
+    let first = cycle_tabs.first().ok_or_else(|| "no --cycle-tab paths provided".to_owned())?;
+    let first_bytes = std::fs::read(first).map_err(|e| format!("failed to read `{first}`: {e}"))?;
+    let (mut harness, _) = build_harness(first, first_bytes)?;
+    let _ = run_warmup(&mut harness, MAX_WARMUP);
+    run_short_scroll(&mut harness, 15);
+    settle_and_idle(&mut harness, idle_wait);
+    barrier(barriers, "after_tab_0")?;
+
+    for (idx, path) in cycle_tabs.iter().enumerate().skip(1) {
+        let _ = open_additional_pdf(&mut harness, path)?;
+        let _ = run_warmup(&mut harness, MAX_WARMUP);
+        run_short_scroll(&mut harness, 15);
+        settle_and_idle(&mut harness, idle_wait);
+        barrier(barriers, &format!("after_tab_{idx}"))?;
+    }
+
+    for idx in 0..cycle_tabs.len() {
+        harness.state_mut().active = Some(idx);
+        for _ in 0..4 {
+            harness.step();
+        }
+    }
+    settle_and_idle(&mut harness, idle_wait);
+    barrier(barriers, "after_switch_all")?;
+
+    let ctx = harness.ctx.clone();
+    while harness.state().views.len() > 1 {
+        let last = harness.state().views.len() - 1;
+        harness.state_mut().request_close_tab(&ctx, last);
+    }
+    for _ in 0..8 {
+        harness.step();
+    }
+    settle_and_idle(&mut harness, idle_wait);
+    barrier(barriers, "after_close_all_but_one")?;
+
+    if !harness.state().views.is_empty() {
+        harness.state_mut().request_close_tab(&ctx, 0);
+    }
+    for _ in 0..8 {
+        harness.step();
+    }
+    settle_and_idle(&mut harness, idle_wait);
+    barrier(barriers, "after_close_all")?;
+
+    let remaining_views = harness.state().views.len();
+    let remaining_docs = harness.state().session.docs().len();
+    println!("BENCH_JSON:{{\"cycle_tabs\":{},\"remaining_views\":{remaining_views},\"remaining_docs\":{remaining_docs}}}", cycle_tabs.len());
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let Some(args) = parse_args()? else {
         return Ok(());
     };
+    if !args.cycle_tabs.is_empty() {
+        return run_cycle_tabs(args.cycle_tabs, args.barriers);
+    }
+    let review_pdf = args.review_pdf.ok_or_else(|| format!("--review-pdf is required\n{}", usage()))?;
     barrier(args.barriers, "startup")?;
 
-    let review_bytes = std::fs::read(&args.review_pdf).map_err(|e| format!("failed to read `{}`: {e}", args.review_pdf))?;
+    let review_bytes = std::fs::read(&review_pdf).map_err(|e| format!("failed to read `{review_pdf}`: {e}"))?;
     let review_file_bytes = review_bytes.len();
-    let (mut harness, review_open_ms) = build_harness(&args.review_pdf, review_bytes)?;
-    let review_meta = DocMeta { path: args.review_pdf, file_bytes: review_file_bytes, open_ms: review_open_ms };
+    let (mut harness, review_open_ms) = build_harness(&review_pdf, review_bytes)?;
+    let review_meta = DocMeta { path: review_pdf, file_bytes: review_file_bytes, open_ms: review_open_ms };
     let review_report = run_doc_suite(&mut harness, review_meta, args.barriers, "")?;
 
     let rm_report = match args.rm_pdf {

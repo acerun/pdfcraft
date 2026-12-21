@@ -35,7 +35,7 @@ use crate::text::{ExtractError, PageText, TextFilter};
 
 /// How long an idle worker keeps a bound [`ParsedPdf`] and its warm caches before releasing them.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_CACHE_TTL: Duration = Duration::from_secs(15);
+const IDLE_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// How long one render or text extraction may run before the watchdog reports [`crate::RenderStatus::TimedOut`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,7 +69,7 @@ fn default_worker_count() -> usize {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(2, 8) - 1
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).div_ceil(2).clamp(1, 2)
     }
 }
 

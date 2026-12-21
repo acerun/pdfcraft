@@ -823,7 +823,8 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pdfcraft-review-cache-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
+        let created = std::fs::create_dir_all(&path);
+        assert!(created.is_ok(), "create temp dir: {created:?}");
         path
     }
 

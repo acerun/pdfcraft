@@ -768,11 +768,8 @@ impl OcrJob {
     }
 
     fn make_renderer(&self, config: RenderConfig) -> PageRenderer {
-        if let Some(parsed) = self
-            .parsed
-            .as_ref()
-            .filter(|h| Arc::ptr_eq(h.bytes(), &self.bytes))
-            .and_then(|h| h.get_or_open(&pdfcraft_render::RenderCancel::none()).ok())
+        if let Some(parsed) =
+            self.parsed.as_ref().filter(|h| h.shares_bytes(&self.bytes)).and_then(|h| h.get_or_open(&pdfcraft_render::RenderCancel::none()).ok())
         {
             PageRenderer::from_parsed(parsed, config)
         } else {

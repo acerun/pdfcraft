@@ -89,7 +89,12 @@ pub struct Panes {
     pub(crate) drawing: Place,
 }
 
-impl Panes {}
+impl Panes {
+    /// Drops cached per-document generation tracking when the document's last tab closes.
+    pub(crate) fn forget_doc(&mut self, id: DocId) {
+        self.generations.remove(&id);
+    }
+}
 
 impl PdfCraftApp {
     /// The tabs shown in `place`, in their strip's order (indexes into `views`).

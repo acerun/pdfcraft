@@ -1,7 +1,7 @@
 use super::{
     Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderConfig, RenderErr,
-    RenderRequest, RenderStats, RenderStatus, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, VariantCaches,
-    WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
+    RenderRequest, RenderStats, RenderStatus, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, SharedDecodeCache, Stopwatch, SyncSender,
+    VariantCaches, WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, uses_screen_cache, warning_settings,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
@@ -625,6 +625,10 @@ pub(super) fn worker(
                             shared.stats.parser_builds.fetch_add(1, Ordering::Relaxed);
                             parse(&bytes, config.password.as_deref())
                         };
+                        let make_caches = || {
+                            let decode = SharedDecodeCache::default();
+                            (VariantCaches::with_shared(decode.clone()), VariantCaches::with_shared(decode))
+                        };
                         match shared.parser.acquire(load, || {
                             request_cancelled.load(Ordering::Acquire)
                                 || stop.load(Ordering::Acquire)
@@ -632,7 +636,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, VariantCaches::new(), shared_generation)
+                                (pdf, make_caches(), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -643,7 +647,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, VariantCaches::new(), false)
+                                (pdf, make_caches(), false)
                             }
                         }
                     };
@@ -658,7 +662,7 @@ pub(super) fn worker(
                     let _ = parsed.set(init);
                 }
                 // Set just above when it was empty.
-                let Some((pdf, cache, shared_generation)) = parsed.get() else {
+                let Some((pdf, (screen_cache, output_cache), shared_generation)) = parsed.get() else {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
@@ -726,7 +730,10 @@ pub(super) fn worker(
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, cache, &settings, &config, req),
+                        Some(pdf) => {
+                            let cache = if uses_screen_cache(&config, &req) { screen_cache } else { output_cache };
+                            render_page(pdf, cache, &settings, &config, req)
+                        }
                         None => Err(RenderErr::Failed { message: "the document could not be parsed".into(), panicked: false }),
                     }
                 }))

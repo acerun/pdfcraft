@@ -10,10 +10,10 @@
 //! (docs/development.md "Fonts and attribution"), Noto CJK and Source Han are left out on purpose (clean-room.md), and
 //! `PDFCRAFT_SYSTEM_FONTS=0` turns it off, as for the interface font.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use craft_pdf::interpret::font::{FallbackFontQuery, FontData};
 use craft_pdf::interpret::hayro_cmap::CidFamily;
@@ -129,6 +129,10 @@ where
 
 /// The installed face to draw a CID font of `query`'s collection with, as `(data, face index)`.
 /// `None` when it is turned off, the collection isn't one of the four, or nothing fits.
+///
+/// Discovered `(path, face_index)` metadata stays cached permanently (tiny), while file bytes live
+/// behind a [`Weak`] cache so large `.ttc` collections release back to the OS once no active
+/// document or render worker retains them.
 pub(crate) fn fallback(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
     if cfg!(target_arch = "wasm32") || std::env::var_os("PDFCRAFT_SYSTEM_FONTS").is_some_and(|v| v == "0") {
         return None;
@@ -136,21 +140,31 @@ pub(crate) fn fallback(query: &FallbackFontQuery) -> Option<(FontData, u32)> {
     let script = Script::of(&query.character_collection.as_ref()?.family)?;
     let bold = query.is_bold || query.font_weight >= 600;
     let family = ChineseFamily::of(query.post_script_name.as_deref().unwrap_or_default());
-    /// A face file and the index of the chosen face in it, or `None` when nothing fits.
-    type Face = Option<(Arc<Vec<u8>>, u32)>;
-    static CACHE: CellMap<(Script, bool, ChineseFamily), Face> = OnceLock::new();
+    type FaceMeta = Option<(PathBuf, u32)>;
+    static CACHE: CellMap<(Script, bool, ChineseFamily), FaceMeta> = OnceLock::new();
     let cell = cached_cell(&CACHE, &(script, bold, family));
-    let found = cell.get_or_init(|| {
-        candidates(script, family, bold).iter().find_map(|c| {
-            read(c, script.probe(), bold).inspect(|(_, index)| {
-                log::info!("CJK font fallback for {script:?}/{family:?}: {} (face {index})", c.path.display());
-            })
-        })
+    if let Some(meta) = cell.get() {
+        let (path, index) = meta.as_ref()?;
+        return file_bytes(path).map(|bytes| (bytes as FontData, *index));
+    }
+    let resolved = candidates(script, family, bold).into_iter().find_map(|c| {
+        let (bytes, index) = read(&c, script.probe(), bold)?;
+        log::info!("CJK font fallback for {script:?}/{family:?}: {} (face {index})", c.path.display());
+        Some((c.path, index, bytes))
     });
-    found.as_ref().map(|(bytes, index)| (Arc::clone(bytes) as FontData, *index))
+    match resolved {
+        Some((path, index, bytes)) => {
+            let _ = cell.set(Some((path, index)));
+            Some((bytes as FontData, index))
+        }
+        None => {
+            let _ = cell.set(None);
+            None
+        }
+    }
 }
 
-/// Read a candidate through the bounded file cache and select a face that maps `probe`,
+/// Read a candidate through the weak file cache and select a face that maps `probe`,
 /// preferring the requested region and weight. Unreadable files and unsuitable faces return
 /// `None`, allowing the caller to try the next candidate without changing the PDF.
 fn read(candidate: &Candidate, probe: char, bold: bool) -> Option<(Arc<Vec<u8>>, u32)> {
@@ -159,24 +173,53 @@ fn read(candidate: &Candidate, probe: char, bold: bool) -> Option<(Arc<Vec<u8>>,
     Some((bytes, index))
 }
 
-/// The bytes of an installed font file, read once for the whole process and shared: a collection
-/// such as `PingFang.ttc` is tens of megabytes and is the candidate of several scripts and both
-/// weights, so the per-script cache keeps only a handle and a face index. A file that cannot be
-/// used is remembered too, so it is not tried again for every script or family.
-fn file_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
-    /// The bytes of each file tried, or `None` for one that cannot be used.
-    type FileEntry = Option<Arc<Vec<u8>>>;
-    static FILES: CellMap<PathBuf, FileEntry> = OnceLock::new();
-    let map = FILES.get_or_init(|| RwLock::new(HashMap::new()));
-    let existing = map.read().unwrap_or_else(PoisonError::into_inner).get(path).cloned();
-    let cell = match existing {
-        Some(cell) => cell,
-        None => {
-            let mut guard = map.write().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(OnceLock::new())))
+#[derive(Default)]
+struct WeakFontFiles {
+    live: HashMap<PathBuf, Weak<Vec<u8>>>,
+    failed: HashSet<PathBuf>,
+}
+
+impl WeakFontFiles {
+    fn lookup(&self, path: &Path) -> Option<Option<Arc<Vec<u8>>>> {
+        if self.failed.contains(path) {
+            return Some(None);
         }
-    };
-    cell.get_or_init(|| read_file(path, MAX_BYTES).map(Arc::new)).clone()
+        self.live.get(path).and_then(Weak::upgrade).map(Some)
+    }
+
+    fn insert_or_reuse(&mut self, path: &Path, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        if let Some(existing) = self.live.get(path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let arc = Arc::new(bytes);
+        self.live.insert(path.to_path_buf(), Arc::downgrade(&arc));
+        arc
+    }
+
+    fn mark_failed(&mut self, path: &Path) {
+        self.live.remove(path);
+        self.failed.insert(path.to_path_buf());
+    }
+}
+
+/// The bytes of an installed font file, shared across workers via [`Weak`] references so
+/// multi-megabyte CJK collections (such as `msyh.ttc` / `PingFang.ttc`) are freed automatically
+/// once all documents using them close and idle workers unbind.
+fn file_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
+    static FILES: OnceLock<Mutex<WeakFontFiles>> = OnceLock::new();
+    let files = FILES.get_or_init(|| Mutex::new(WeakFontFiles::default()));
+    if let Some(hit) = files.lock().unwrap_or_else(PoisonError::into_inner).lookup(path) {
+        return hit;
+    }
+    let loaded = read_file(path, MAX_BYTES);
+    let mut guard = files.lock().unwrap_or_else(PoisonError::into_inner);
+    match loaded {
+        Some(bytes) => Some(guard.insert_or_reuse(path, bytes)),
+        None => {
+            guard.mark_failed(path);
+            None
+        }
+    }
 }
 
 /// A regular file of at most `max` bytes, or `None`: a font path is untrusted input.
@@ -331,6 +374,24 @@ mod tests {
 
     /// Standard, localized and subset-prefixed names retain their Chinese family hint;
     /// unrelated Latin names and generic YaHei requests use the default candidate list.
+    #[test]
+    fn weak_font_cache_shares_live_arc_and_releases_after_drop() {
+        let mut cache = WeakFontFiles::default();
+        let path = PathBuf::from("synthetic-cjk.ttc");
+        let first = cache.insert_or_reuse(&path, vec![1u8; 64]);
+        let weak = Arc::downgrade(&first);
+        let second = cache.lookup(&path).flatten().expect("reuses live arc");
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        drop(second);
+        assert!(weak.upgrade().is_none(), "weak entry drops bytes once all strong refs drop");
+        assert!(cache.lookup(&path).is_none(), "lookup misses after drop");
+        let reloaded = cache.insert_or_reuse(&path, vec![3u8; 64]);
+        assert_eq!(reloaded[0], 3);
+        cache.mark_failed(&path);
+        assert_eq!(cache.lookup(&path), Some(None));
+    }
+
     #[test]
     fn chinese_family_hints_include_subset_and_localized_names() {
         for name in ["SimSun", "ABCDEF+SimSun", "STSong-Light", "宋体"] {

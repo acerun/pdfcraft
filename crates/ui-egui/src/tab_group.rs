@@ -214,6 +214,7 @@ impl PdfCraftApp {
         if !dirty.is_empty() {
             self.begin_close(ctx, craft::quit::CloseScope::Close, dirty);
         }
+        self.flush_closed_views(ctx);
     }
 
     /// Close all tabs in a group.

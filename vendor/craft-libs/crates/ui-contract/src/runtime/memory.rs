@@ -474,6 +474,13 @@ pub(crate) fn end_shown(ctx: &Context, owner: Id) -> bool {
     moved.is_some()
 }
 
+/// Ends the shown life of `owner` at once, as eviction does once its grace ran out. Exposed so callers tearing down
+/// a keyed view (e.g. a closed document tab's `PageView`) can release its `Arc`-heavy view memory immediately.
+#[doc(hidden)]
+pub fn end_owner(ctx: &Context, owner: Id) -> bool {
+    end_shown(ctx, owner)
+}
+
 /// Takes the shown and press slots of the owners `ended` picks out of context data (a press entry whose press never
 /// ended goes with its owner).
 fn take_shown(ctx: &Context, reg: &mut Registry, ended: impl Fn(Id) -> bool) -> Vec<Removed> {

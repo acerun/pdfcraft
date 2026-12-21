@@ -534,6 +534,19 @@ impl<K: TextureKey> Thumbnails<K> {
         self.loader.cache().retain(ctx, keep);
     }
 
+    /// Cancels all queued/running thumbnail jobs and clears buffered results not yet uploaded.
+    pub fn cancel_pending(&self, ctx: &Context) {
+        self.loader.cancel_pending(ctx);
+    }
+
+    /// Removes the thumbnails, loader pool, and backing texture store under `salt` from `ctx`.
+    pub fn remove_in_context(ctx: &Context, salt: impl std::hash::Hash + std::fmt::Debug) {
+        let id = super::store::salt_id(&salt);
+        let removed = memory::with(ctx, |hubs: &mut Hubs<K>| hubs.by_salt.remove(&id));
+        drop(removed);
+        TextureLoader::<K>::remove_in_context(ctx, &salt);
+    }
+
     /// The store under the thumbnails, for `forget`, `clear` and `statistics`.
     pub fn cache(&self) -> &super::TextureStore<K> {
         self.loader.cache()

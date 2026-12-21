@@ -395,6 +395,17 @@ impl<'a> PageThumbnails<'a> {
         self
     }
 
+    /// Removes the shared `"page-thumbnails"` store and loader pool from `ctx`.
+    pub fn remove_in_context(ctx: &egui::Context) {
+        Thumbnails::<usize>::remove_in_context(ctx, "page-thumbnails");
+    }
+
+    /// Trims shared `"page-thumbnails"` entries whose page index is past `page_count`.
+    pub fn retain_pages(ctx: &egui::Context, page_count: usize) {
+        let thumbs = Thumbnails::<usize>::in_context(ctx, "page-thumbnails", ThumbnailOptions::new().max_side(texture_side(ctx)));
+        thumbs.retain(ctx, |&page| page < page_count);
+    }
+
     /// Shows the size row and the grid with its New Slide row. Section headers are the grid's group rows; their
     /// keys count on from the last page (`count + section`), so a header never shares a key with a page.
     // pdfcraft: crates/ui-egui/src/panels/pages.rs:90 `pages`, :36 `thumbnail_size`, :295 `page_drag`; deckcraft:

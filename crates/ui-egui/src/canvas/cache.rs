@@ -9,7 +9,7 @@ use super::{Arc, Color32, DocView, HashSet, PT, PageText, RenderRequest, Request
 
 /// At most this many text layers are cached beyond visible, selected and matched pages.
 /// Text layers are glyph structs, far smaller than rasters.
-pub(super) const MAX_CACHED_TEXT_PAGES: usize = 24;
+pub(super) const MAX_CACHED_TEXT_PAGES: usize = 8;
 
 /// Pages whose raster would exceed this many device pixels on a side are drawn in tiles.
 pub(crate) const TILE_THRESHOLD: f32 = 4096.0;

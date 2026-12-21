@@ -189,9 +189,41 @@ enum ParseState {
     Failed(String),
 }
 
+enum BytesSource {
+    Memory(Arc<Vec<u8>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf),
+}
+
+impl BytesSource {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(path) => std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0),
+        }
+    }
+
+    fn load(&self) -> Result<Arc<Vec<u8>>, OpenError> {
+        match self {
+            Self::Memory(bytes) => Ok(Arc::clone(bytes)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(path) => std::fs::read(path).map(Arc::new).map_err(|e| OpenError::Invalid(format!("could not read {}: {e}", path.display()))),
+        }
+    }
+
+    fn shares(&self, other: &Arc<Vec<u8>>) -> bool {
+        match self {
+            Self::Memory(bytes) => Arc::ptr_eq(bytes, other),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(_) => false,
+        }
+    }
+}
+
 struct ParsedPdfSlot {
     id: PdfId,
-    bytes: Arc<Vec<u8>>,
+    bytes: BytesSource,
     password: Option<Arc<str>>,
     state: Mutex<ParseState>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -297,7 +329,7 @@ impl ParsedPdfHandle {
     pub fn from_parsed(parsed: Arc<ParsedPdf>) -> Self {
         Self(Arc::new(ParsedPdfSlot {
             id: parsed.id(),
-            bytes: Arc::clone(parsed.bytes()),
+            bytes: BytesSource::Memory(Arc::clone(parsed.bytes())),
             password: None,
             state: Mutex::new(ParseState::Ready(parsed)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -311,7 +343,7 @@ impl ParsedPdfHandle {
     pub fn deferred(bytes: Arc<Vec<u8>>, password: Option<Arc<str>>) -> Self {
         Self(Arc::new(ParsedPdfSlot {
             id: next_pdf_id(),
-            bytes,
+            bytes: BytesSource::Memory(bytes),
             password,
             state: Mutex::new(ParseState::Empty),
             #[cfg(not(target_arch = "wasm32"))]
@@ -321,12 +353,52 @@ impl ParsedPdfHandle {
         }))
     }
 
+    /// Create a lazy handle backed by a file path on disk (for cold-hibernated clean documents).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn deferred_file(path: std::path::PathBuf, password: Option<Arc<str>>) -> Self {
+        Self(Arc::new(ParsedPdfSlot {
+            id: next_pdf_id(),
+            bytes: BytesSource::File(path),
+            password,
+            state: Mutex::new(ParseState::Empty),
+            ready: Condvar::new(),
+            next_generation: AtomicU64::new(1),
+        }))
+    }
+
     pub fn id(&self) -> PdfId {
         self.0.id
     }
 
-    pub fn bytes(&self) -> &Arc<Vec<u8>> {
-        &self.0.bytes
+    /// Whether this handle's backing byte buffer is pointer-equal to `bytes`.
+    pub fn shares_bytes(&self, bytes: &Arc<Vec<u8>>) -> bool {
+        if self.0.bytes.shares(bytes) {
+            return true;
+        }
+        self.try_get().is_some_and(|parsed| Arc::ptr_eq(parsed.bytes(), bytes))
+    }
+
+    /// Drops any ready [`ParsedPdf`] and clears its [`SharedDecodeCache`], returning the slot to
+    /// `Empty` so subsequent renders re-parse lazily on demand. Returns `true` if a parsed instance
+    /// was unloaded.
+    pub fn unload_parsed(&self) -> bool {
+        let removed = {
+            let mut state = lock(&self.0.state);
+            match &*state {
+                ParseState::Ready(_) => match std::mem::replace(&mut *state, ParseState::Empty) {
+                    ParseState::Ready(parsed) => Some(parsed),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let Some(parsed) = removed {
+            parsed.shared_cache().clear();
+            drop(parsed);
+            true
+        } else {
+            false
+        }
     }
 
     /// Return the parsed document if it is already ready, without starting a parse.
@@ -346,7 +418,11 @@ impl ParsedPdfHandle {
         };
         let mut guard = ParseGuard { slot: &self.0, generation, completed: false };
         let leader_cancel = self.make_leader_cancel(generation, stop, cancel);
-        let outcome = ParsedPdf::open_cancellable_with_id(self.0.id, Arc::clone(&self.0.bytes), self.0.password.as_deref(), Some(&leader_cancel));
+        let outcome = self
+            .0
+            .bytes
+            .load()
+            .and_then(|bytes| ParsedPdf::open_cancellable_with_id(self.0.id, bytes, self.0.password.as_deref(), Some(&leader_cancel)));
         guard.completed = true;
         self.finish_leader(generation, outcome, cancel)
     }
@@ -365,7 +441,8 @@ impl ParsedPdfHandle {
                 ParseState::Empty => {}
             }
         }
-        let outcome = ParsedPdf::open_cancellable_with_id(self.0.id, Arc::clone(&self.0.bytes), self.0.password.as_deref(), Some(cancel));
+        let outcome =
+            self.0.bytes.load().and_then(|bytes| ParsedPdf::open_cancellable_with_id(self.0.id, bytes, self.0.password.as_deref(), Some(cancel)));
         let mut state = lock(&self.0.state);
         match outcome {
             Ok(parsed) => {

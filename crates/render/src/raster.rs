@@ -436,6 +436,7 @@ pub(crate) struct VariantCaches<'a> {
 }
 
 impl<'a> VariantCaches<'a> {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_shared(SharedDecodeCache::default())
     }

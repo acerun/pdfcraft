@@ -1194,6 +1194,9 @@ impl Session {
             ParsedPdfHandle::deferred(display.clone(), doc.password.as_deref().map(Arc::from))
         };
         doc.reset_all_caches_for_new_base(runtime, bytes, display, next_parsed);
+        if let Some(editor) = doc.editor.as_ref() {
+            editor.cos.clear_caches();
+        }
         Ok(())
     }
 }

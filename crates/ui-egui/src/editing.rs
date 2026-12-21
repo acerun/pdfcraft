@@ -1918,8 +1918,8 @@ mod edit_impact_tests {
         view.apply_edit_impact(&ctx, &info, &moved, None);
         assert_ne!(view.revisions.of(3), rev_before[3]);
         assert_ne!(view.revisions.base_of(3), base_before[3]);
-        for p in 0..3 {
-            assert_eq!(view.revisions.of(p), rev_before[p], "page {p} keeps its picture");
+        for (p, &rev) in rev_before.iter().enumerate().take(3) {
+            assert_eq!(view.revisions.of(p), rev, "page {p} keeps its picture");
         }
 
         let base_1 = view.revisions.base_of(1);
@@ -1947,8 +1947,8 @@ mod edit_impact_tests {
             deleted_annotation: None,
         };
         view.apply_edit_impact(&ctx, &info, &non_visual, None);
-        for p in 0..4 {
-            assert_eq!(view.revisions.of(p), rev_after_comment[p], "non-visual edit leaves page {p} untouched");
+        for (p, &rev) in rev_after_comment.iter().enumerate().take(4) {
+            assert_eq!(view.revisions.of(p), rev, "non-visual edit leaves page {p} untouched");
         }
 
         let structural = EditImpact {
@@ -1960,8 +1960,8 @@ mod edit_impact_tests {
             deleted_annotation: None,
         };
         view.apply_edit_impact(&ctx, &info, &structural, None);
-        for p in 0..4 {
-            assert_ne!(view.revisions.of(p), rev_after_comment[p], "structural edit bumps page {p}");
+        for (p, &rev) in rev_after_comment.iter().enumerate().take(4) {
+            assert_ne!(view.revisions.of(p), rev, "structural edit bumps page {p}");
         }
     }
 }

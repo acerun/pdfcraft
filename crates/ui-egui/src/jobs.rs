@@ -222,7 +222,12 @@ mod tests {
 
         let (tx, rx) = mpsc::channel::<ThreadId>();
         let tx_first = tx.clone();
-        pool.spawn("first", Box::new(move || drop(tx_first.send(std::thread::current().id()))));
+        pool.spawn(
+            "first",
+            Box::new(move || {
+                let _ = tx_first.send(std::thread::current().id());
+            }),
+        );
         let first = rx.recv_timeout(Duration::from_secs(2)).expect("first job finished");
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -230,7 +235,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        pool.spawn("second", Box::new(move || drop(tx.send(std::thread::current().id()))));
+        pool.spawn(
+            "second",
+            Box::new(move || {
+                let _ = tx.send(std::thread::current().id());
+            }),
+        );
         let second = rx.recv_timeout(Duration::from_secs(2)).expect("second job finished");
 
         assert_eq!(first, second, "sequential jobs reuse the warm worker thread");
@@ -264,7 +274,12 @@ mod tests {
     fn idle_workers_exit_after_ttl() {
         let pool = PooledJobs::with_limits(2, Duration::from_millis(40));
         let (tx, rx) = mpsc::channel();
-        pool.spawn("short", Box::new(move || drop(tx.send(()))));
+        pool.spawn(
+            "short",
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
         rx.recv_timeout(Duration::from_secs(2)).expect("job ran");
         assert!(wait_for_workers(&pool, 0, Duration::from_secs(2)), "idle worker exited after TTL");
     }
@@ -274,7 +289,12 @@ mod tests {
         let pool = PooledJobs::with_limits(2, Duration::from_secs(60));
         let inner = Arc::clone(&pool.inner);
         let (tx, rx) = mpsc::channel();
-        pool.spawn("keep-idle", Box::new(move || drop(tx.send(()))));
+        pool.spawn(
+            "keep-idle",
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
         rx.recv_timeout(Duration::from_secs(2)).expect("job ran");
         drop(pool);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -289,7 +309,12 @@ mod tests {
         let pool = PooledJobs::with_limits(1, Duration::from_secs(5));
         pool.spawn("panic", Box::new(|| panic!("synthetic job failure")));
         let (tx, rx) = mpsc::channel();
-        pool.spawn("after", Box::new(move || drop(tx.send(()))));
+        pool.spawn(
+            "after",
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
         rx.recv_timeout(Duration::from_secs(2)).expect("subsequent job ran after a panicking job");
     }
 }

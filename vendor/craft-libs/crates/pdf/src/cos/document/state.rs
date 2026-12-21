@@ -734,6 +734,10 @@ impl ObjStmCache {
         self.lru.owned()
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.lru.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.lru.is_empty()

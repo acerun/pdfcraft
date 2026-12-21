@@ -332,6 +332,13 @@ pub struct DocView {
     /// When true, Find Next / Previous keeps the reader's horizontal scroll offset steady whenever
     /// the target match is already horizontally visible inside the viewport.
     pub keep_horizontal_on_search: bool,
+    /// Owner id of this view's `PageView` picture stores and memory slot, captured on render so
+    /// background trimming and tab close release them immediately.
+    pub(crate) page_view_owner: Option<egui::Id>,
+    /// Canvas id of this view's `PageView` for removing its cached layout entry.
+    pub(crate) page_view_canvas_id: Option<egui::Id>,
+    /// Whether this non-visible view's heavy textures and derived caches are already trimmed.
+    pub(crate) background_trimmed: bool,
 }
 
 /// What the page body works on: the pages placed this pass, the text selection, and the state of every tool,
@@ -748,6 +755,9 @@ impl DocView {
             lock_offer_dismissed: false,
             shared_review: Default::default(),
             keep_horizontal_on_search: false,
+            page_view_owner: None,
+            page_view_canvas_id: None,
+            background_trimmed: false,
         }
     }
 
@@ -830,6 +840,8 @@ impl DocView {
         fresh.shared_review = self.shared_review.clone();
         // Same view key (`pane`): the page view's remembered state and the grid's press id are still this view's.
         fresh.pane = self.pane.clone();
+        fresh.page_view_owner = self.page_view_owner;
+        fresh.page_view_canvas_id = self.page_view_canvas_id;
         *self = fresh;
         // Marks the kept pictures out of date and clamps the page to the new page count.
         self.document_changed(ctx, info);
@@ -846,6 +858,16 @@ impl DocView {
         self.document_replaced(ctx, info);
         self.view.continuous = continuous;
         self.set_redaction_state(redactions);
+    }
+
+    /// Context owner id of this view's `PageView` texture stores, once rendered at least once.
+    pub fn page_view_owner(&self) -> Option<egui::Id> {
+        self.page_view_owner
+    }
+
+    /// Whether this non-visible view's heavy textures and derived caches are currently trimmed.
+    pub fn is_background_trimmed(&self) -> bool {
+        self.background_trimmed
     }
 
     /// A second view of this document (split view), showing what this one shows.
@@ -2119,6 +2141,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
                 .border(border)
                 .pasteboard(surround)
                 .keep(&keep)
+                .picture_reach(0.5)
                 .pixel_aligned_pages()
                 .turn_per_line_event(cfg!(target_os = "windows"))
                 // Production's Go To: the page gap above the page's top.
@@ -2127,6 +2150,9 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
                 .show_at_with(ui, rect, &mut callbacks, page_before, page_body)
         })
         .inner;
+    view.page_view_owner = out.store_owner();
+    view.page_view_canvas_id = Some(out.canvas.response.id);
+    view.background_trimmed = false;
     // A primary click on the unclaimed pasteboard gives the reader its keyboard back. In
     // particular, a focused zoom editor must not keep the arrow keys after the reader clicks
     // beside a page. Canvas controls and page parts handle their own focus and are excluded.

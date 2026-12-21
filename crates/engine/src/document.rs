@@ -27,6 +27,10 @@ pub struct Document {
     pub(crate) base_display_for_bytes: Arc<Vec<u8>>,
     /// Base display bytes (signatures/form captions baked; unchanged by comment edits).
     pub(crate) base_display: Arc<Vec<u8>>,
+    /// `true` when [`Self::base_display`] omitted missing comment appearance streams so layered
+    /// rendering avoids duplicating the full PDF bytes until a single-pass caller requests
+    /// [`Self::display_bytes`].
+    pub(crate) base_display_omits_comments: bool,
     pub info: DocInfo,
     /// Shared parsed-PDF handle for [`Self::base_display`], consumed by layered renderers without
     /// evicting or reparsing on comment edits or fast incremental saves.
@@ -131,6 +135,21 @@ pub struct Document {
     /// `true` when document-level / `/OpenAction` opening scripts were deferred until Stage 2
     /// completes so Stage 1 never walks the entire page tree on the UI thread.
     pub(crate) open_scripts_pending: bool,
+    /// Metadata retained when a clean local background document is cold-hibernated (raw PDF bytes,
+    /// `editor.cos`, and parsed trees unloaded) until its tab is revisited.
+    pub(crate) hibernated: Mutex<Option<HibernatedDoc>>,
+}
+
+/// Snapshot kept while a clean local document is cold-hibernated on disk.
+#[derive(Clone)]
+pub(crate) struct HibernatedDoc {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) expected_len: usize,
+    pub(crate) was_editable: bool,
+    pub(crate) permissions: Option<pdfcraft_cos::Permissions>,
+    pub(crate) keys: Option<crate::history::Keys>,
+    pub(crate) repair_log: Vec<String>,
+    pub(crate) structure_repaired: bool,
 }
 
 /// Memoized result of [`Document::shared_review_pending`] for one reviewer identity and document
@@ -345,9 +364,87 @@ fn undrawn_notices_for_pages(
 }
 
 impl Document {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hibernated_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        let path = self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.path.clone();
+        std::fs::read(path).ok().map(Arc::new)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn hibernated_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hibernated_display_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        let (path, was_editable, reopen_pw) = {
+            let guard = self.hibernated.lock().unwrap_or_else(PoisonError::into_inner);
+            let hib = guard.as_ref()?;
+            let reopen_pw = hib.keys.as_ref().and_then(|k| k.reopen.clone()).or_else(|| self.password.clone());
+            (hib.path.clone(), hib.was_editable, reopen_pw)
+        };
+        let bytes = Arc::new(std::fs::read(path).ok()?);
+        if !was_editable {
+            return Some(bytes);
+        }
+        let Ok(cos) = pdfcraft_cos::Document::open_with_password(bytes.clone(), reopen_pw.as_deref()) else {
+            return Some(bytes);
+        };
+        let comments = pdfcraft_annot::with_missing_appearances_cached(&cos, &mut Default::default());
+        let fields = pdfcraft_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(&cos), &mut Default::default());
+        if let Some(mut display) = fields.or(comments) {
+            if !self.signatures.is_empty() {
+                let mut sigs = (*self.signatures).clone();
+                let _ = pdfcraft_sign::show_status_layers(&mut display, &mut sigs, &self.captions);
+            }
+            return Some(write_incremental(&display, &SaveOptions::default()).map(Arc::new).unwrap_or(bytes));
+        }
+        if self.signatures.is_empty() || !pdfcraft_sign::has_status_layers(&cos, &self.signatures) {
+            return Some(bytes);
+        }
+        let mut display = cos;
+        let mut sigs = (*self.signatures).clone();
+        if !pdfcraft_sign::show_status_layers(&mut display, &mut sigs, &self.captions) {
+            return Some(bytes);
+        }
+        Some(write_incremental(&display, &SaveOptions::default()).map(Arc::new).unwrap_or(bytes))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn hibernated_display_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        None
+    }
+
+    /// Whether this document is currently cold-hibernated (bytes and parser unloaded to save RAM).
+    pub fn is_hibernated(&self) -> bool {
+        self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// Whether this clean local document can be safely cold-hibernated without losing edits,
+    /// undo history, repairs, or dynamic XFA / live-script state.
+    pub(crate) fn can_hibernate(&self) -> bool {
+        if cfg!(target_arch = "wasm32") || self.is_hibernated() || self.dirty || !self.scan_complete || self.xfa.is_some() {
+            return false;
+        }
+        if !self.config.annotations.is_empty() || !self.config.appearances.is_empty() {
+            return false;
+        }
+        let Some(path) = self.path.as_deref() else { return false };
+        if !std::path::Path::new(path).is_file() {
+            return false;
+        }
+        match &self.editor {
+            Some(e) => !e.unsaved_file && !e.cos.is_modified() && e.undo.is_empty() && e.redo.is_empty() && e.as_opened.is_none(),
+            None => !self.info.encrypted || self.password.is_some(),
+        }
+    }
+
     /// The working file bytes, lazily serialized via incremental write when modified by comment
     /// edits so editing never copies the full PDF on the UI thread.
     pub fn working_bytes(&self) -> Arc<Vec<u8>> {
+        if let Some(bytes) = self.hibernated_bytes() {
+            return bytes;
+        }
         self.materialized_bytes
             .get_or_init(|| {
                 let Some(editor) = self.editor.as_ref() else {
@@ -364,12 +461,15 @@ impl Document {
     /// The single-pass display bytes (working bytes plus any synthesized missing appearances and
     /// signature status layers), lazily materialized only when non-layered callers request them.
     pub fn display_bytes(&self) -> Arc<Vec<u8>> {
+        if let Some(bytes) = self.hibernated_display_bytes() {
+            return bytes;
+        }
         self.materialized_display
             .get_or_init(|| {
                 let Some(editor) = self.editor.as_ref() else {
                     return self.base_display.clone();
                 };
-                if !editor.cos.is_modified() && Arc::ptr_eq(editor.cos.bytes(), &self.base_display_for_bytes) {
+                if !self.base_display_omits_comments && !editor.cos.is_modified() && Arc::ptr_eq(editor.cos.bytes(), &self.base_display_for_bytes) {
                     return self.base_display.clone();
                 }
                 let working = self.working_bytes();
@@ -536,6 +636,7 @@ impl Document {
         self.base_bytes = bytes.clone();
         self.base_display_for_bytes = bytes.clone();
         self.base_display = display.clone();
+        self.base_display_omits_comments = false;
         self.base_parsed = parsed;
         self.materialized_bytes = OnceLock::from(bytes);
         self.materialized_display = OnceLock::from(display);
@@ -575,7 +676,7 @@ impl Document {
             }
             let mat = self.materialized_parsed.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(handle) = mat
-                && Arc::ptr_eq(handle.bytes(), &bytes)
+                && handle.shares_bytes(&bytes)
                 && let Ok(parsed) = handle.get_or_open(&RenderCancel::none())
             {
                 return pdfcraft_render::PageRenderer::from_parsed(parsed, config);
@@ -949,18 +1050,21 @@ impl Document {
     }
 
     pub fn editable(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|h| h.was_editable)
     }
 
     /// What the opening password allows; `None` when the document is not encrypted.
     pub fn permissions(&self) -> Option<pdfcraft_cos::Permissions> {
-        self.editor.as_ref().and_then(|e| e.cos.permissions())
+        self.editor
+            .as_ref()
+            .and_then(|e| e.cos.permissions())
+            .or_else(|| self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|h| h.permissions))
     }
 
     /// The renderer opened an encrypted file that the editing parser did not, so its permission
     /// bits are unknown. Unknown is not unrestricted: printing and copying are refused.
     fn permissions_unknown(&self) -> bool {
-        self.editor.is_none() && self.info.encrypted
+        !self.editable() && self.info.encrypted
     }
 
     /// Printing is allowed (Table 22, bit 3).
@@ -1250,6 +1354,9 @@ impl Document {
     /// The file as last opened or saved, without unsaved edits: what an incremental save appends
     /// to. This stays that file when undo has restored an older snapshot.
     pub fn saved_bytes(&self) -> Arc<Vec<u8>> {
+        if let Some(bytes) = self.hibernated_bytes() {
+            return bytes;
+        }
         self.editor.as_ref().map_or_else(|| self.base_bytes.clone(), |e| e.saved.clone())
     }
 
@@ -1258,11 +1365,17 @@ impl Document {
     /// (an XFA form's layout, a page tree recovered by scanning), so a save that keeps it as
     /// its first bytes is the one that is incremental.
     pub fn file_bytes(&self) -> Arc<Vec<u8>> {
+        if let Some(bytes) = self.hibernated_bytes() {
+            return bytes;
+        }
         self.editor.as_ref().map_or_else(|| self.base_bytes.clone(), |e| e.file.clone())
     }
 
     /// Notes about damage repaired while opening (Document Properties ▸ Advanced, notices).
     pub fn repair_log(&self) -> Vec<String> {
+        if let Some(hib) = self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return hib.repair_log.clone();
+        }
         self.editor.as_ref().map(|e| e.cos.repair_log().to_vec()).unwrap_or_default()
     }
 
@@ -1270,6 +1383,9 @@ impl Document {
     /// ([`pdfcraft_cos::Document::structure_repaired`]): every note but the one that `/Perms`
     /// disagrees with `/EncryptMetadata`, which changes nothing read.
     pub fn structure_repaired(&self) -> bool {
+        if let Some(hib) = self.hibernated.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return hib.structure_repaired;
+        }
         self.editor.as_ref().is_some_and(|e| e.cos.structure_repaired())
     }
 
@@ -1347,6 +1463,50 @@ pub(crate) fn display_bytes(
         return bytes.clone();
     }
     write_display_copy(e, bytes, &display, signatures)
+}
+
+/// Build base display bytes without synthesizing missing comment appearance streams when the
+/// document can use layered comment overlays (`uses_layered_comments`). Returns `(display,
+/// omits_comments)`: when neither form-field appearances nor signature status layers require
+/// rewriting the file, returns `(bytes.clone(), true)` with zero file duplication.
+pub(crate) fn base_display_without_comments(
+    editor: Option<&mut Editor>,
+    bytes: &Arc<Vec<u8>>,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+) -> (Arc<Vec<u8>>, bool) {
+    let Some(e) = editor else {
+        for sig in signatures.iter_mut() {
+            sig.verdict_shown = false;
+        }
+        return (bytes.clone(), false);
+    };
+    let fields_probe = {
+        let mut cache = e.field_appearances.lock();
+        pdfcraft_forms::with_field_appearances_cached(&e.cos, &mut cache)
+    };
+    let needs_sigs = !signatures.is_empty() && pdfcraft_sign::has_status_layers(&e.cos, signatures);
+    if fields_probe.is_none() && !needs_sigs {
+        for sig in signatures.iter_mut() {
+            sig.verdict_shown = false;
+        }
+        return (bytes.clone(), true);
+    }
+    for sig in signatures.iter_mut() {
+        sig.verdict_shown = false;
+    }
+    let mut display = match fields_probe {
+        Some(f) => {
+            let mut cache = e.appearances.lock();
+            pdfcraft_annot::with_missing_appearances_cached(&f, &mut cache).unwrap_or(f)
+        }
+        None => {
+            let mut cache = e.appearances.lock();
+            pdfcraft_annot::with_missing_appearances_cached(&e.cos, &mut cache).unwrap_or_else(|| e.cos.clone())
+        }
+    };
+    let _ = pdfcraft_sign::show_status_layers(&mut display, signatures, captions);
+    (write_display_copy(e, bytes, &display, signatures), false)
 }
 
 /// Shared-reference display copy builder used by [`Document::display_bytes`] during lazy

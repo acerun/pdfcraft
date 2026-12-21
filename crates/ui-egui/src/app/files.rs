@@ -1248,7 +1248,15 @@ impl PdfCraftApp {
             self.cleanup_empty_group(gid);
         }
         // Another tab showing the same document (split view) keeps it open.
-        if !self.views.iter().any(|v| v.id == id) {
+        let doc_closed = !self.views.iter().any(|v| v.id == id);
+        self.pending_view_cleanup.push(crate::ClosedViewCleanup {
+            page_view_owner: view.page_view_owner,
+            page_view_canvas_id: view.page_view_canvas_id,
+            doc_closed,
+        });
+        if doc_closed {
+            self.panes.forget_doc(id);
+            self.recovered_paths.remove(&id);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let _ = self.doc_scans.reprioritize(|key, prio| (*key != id).then_some(prio));

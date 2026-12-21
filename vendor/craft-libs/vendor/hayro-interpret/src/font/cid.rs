@@ -95,34 +95,42 @@ impl Type0Font {
             .filter(|cc| cc.family != CidFamily::AdobeIdentity)
             .or_else(|| read_cid_system_info(&descendant_font));
 
-        let (font_type, fallback, _is_standard_fallback) = match FontType::new(&font_descriptor) {
-            Some(ft) => (ft, false, false),
-            None => {
-                let (query, is_standard) =
-                    if let Some((standard, _)) = select_standard_font(dict, &font_descriptor) {
-                        (FontQuery::Standard(standard), true)
-                    } else {
-                        // PdfCraft patch: the style comes from the descendant's descriptor.
-                        let mut query =
-                            FallbackFontQuery::with_descriptor(dict, Some(font_descriptor.clone()));
-                        query.character_collection = character_collection.clone();
+        let (font_type, fallback, _is_standard_fallback, cache_key) =
+            match FontType::new(&font_descriptor) {
+                Some(ft) => (ft, false, false, dict.cache_key()),
+                None => {
+                    let (query, is_standard) =
+                        if let Some((standard, _)) = select_standard_font(dict, &font_descriptor) {
+                            (FontQuery::Standard(standard), true)
+                        } else {
+                            // PdfCraft patch: the style comes from the descendant's descriptor.
+                            let mut query = FallbackFontQuery::with_descriptor(
+                                dict,
+                                Some(font_descriptor.clone()),
+                            );
+                            query.character_collection = character_collection.clone();
 
-                        warn!(
-                            "unable to load CID font {} ({:?}), attempting fallback",
-                            query.post_script_name.as_deref().unwrap_or("(no name)"),
-                            dict.obj_id()
-                        );
+                            warn!(
+                                "unable to load CID font {} ({:?}), attempting fallback",
+                                query.post_script_name.as_deref().unwrap_or("(no name)"),
+                                dict.obj_id()
+                            );
 
-                        (FontQuery::Fallback(query), false)
-                    };
+                            (FontQuery::Fallback(query), false)
+                        };
 
-                let (data, index) = font_resolver(&query)?;
-                let blob = OpenTypeFontBlob::new(data.clone(), index)
-                    .map(FontType::OpenType)
-                    .or_else(|| CffFontBlob::new(data).map(FontType::Cff))?;
-                (blob, true, is_standard)
-            }
-        };
+                    let (data, index) = font_resolver(&query)?;
+                    let raw = data.as_ref().as_ref();
+                    let head = &raw[..raw.len().min(256)];
+                    let tail = &raw[raw.len().saturating_sub(64)..];
+                    let fallback_key =
+                        crate::util::hash128(&(dict.cache_key(), index, raw.len(), head, tail));
+                    let blob = OpenTypeFontBlob::new(data.clone(), index)
+                        .map(FontType::OpenType)
+                        .or_else(|| CffFontBlob::new(data).map(FontType::Cff))?;
+                    (blob, true, is_standard, fallback_key)
+                }
+            };
 
         let default_width = descendant_font.get::<f32>(DW).unwrap_or(1000.0);
         let dw2 = descendant_font
@@ -139,7 +147,6 @@ impl Type0Font {
             .and_then(|a| read_widths2(&a))
             .unwrap_or_default();
         let cid_to_gid_map = CidToGIdMap::new(&descendant_font).unwrap_or_default();
-        let cache_key = dict.cache_key();
 
         let mut to_unicode = read_to_unicode(dict, cmap_resolver);
         let identity_to_unicode = dict

@@ -149,6 +149,7 @@ impl Session {
         if changed {
             if let Some(ed) = doc.editor.as_mut() {
                 ed.cos = prepared.merged_cos;
+                ed.cos.clear_caches();
                 ed.appearances.clear();
                 ed.undo.clear();
                 ed.redo.clear();

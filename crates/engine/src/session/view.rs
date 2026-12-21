@@ -1,7 +1,7 @@
 use super::{
-    Arc, BookmarkPage, BookmarkRow, DocId, Document, EditError, EditImpact, LayerOp, OpenError, ReadingColors, RenderCancel, RenderConfig,
-    RenderPriority, RenderRuntime, Session, SummarySort, apply_layer_state, comment_summary, local_utc_offset, outline_rows, parse_ymd,
-    use_layer_choices,
+    Arc, BookmarkPage, BookmarkRow, DocId, Document, EditError, EditImpact, LayerOp, OnceLock, OpenError, ParsedPdfHandle, ReadingColors,
+    RenderCancel, RenderConfig, RenderPriority, RenderRuntime, Session, SummarySort, apply_layer_state, comment_summary, local_utc_offset,
+    outline_rows, parse_ymd, use_layer_choices,
 };
 
 impl Session {
@@ -144,7 +144,150 @@ impl Session {
     }
 
     pub(crate) fn doc_mut(&mut self, id: DocId) -> Result<&mut Document, EditError> {
+        let _ = self.wake_document(id);
         self.docs.iter_mut().find(|d| d.id == id).ok_or(EditError::NoDocument)
+    }
+
+    /// Unloads raw PDF bytes, `editor.cos`, and parsed trees for a clean local background document
+    /// while preserving `info`, `form`, `signatures`, and viewing metadata. Returns `true` when
+    /// hibernation occurred.
+    pub fn hibernate_document(&mut self, id: DocId) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return false };
+            if !doc.can_hibernate() {
+                return false;
+            }
+            let Some(path) = doc.path.as_deref().map(std::path::PathBuf::from) else { return false };
+            doc.evict_all_parsed(&self.render_runtime);
+            let (was_editable, permissions, keys, repair_log, structure_repaired) = match doc.editor.take() {
+                Some(e) => (true, e.cos.permissions(), Some(e.keys), e.cos.repair_log().to_vec(), e.cos.structure_repaired()),
+                None => (false, None, None, Vec::new(), false),
+            };
+            let expected_len = doc.approx_file_size;
+            *doc.hibernated.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(crate::document::HibernatedDoc {
+                path: path.clone(),
+                expected_len,
+                was_editable,
+                permissions,
+                keys,
+                repair_log,
+                structure_repaired,
+            });
+            let empty = Arc::new(Vec::new());
+            doc.base_bytes = Arc::clone(&empty);
+            doc.base_display_for_bytes = Arc::clone(&empty);
+            doc.base_display = empty;
+            doc.base_display_omits_comments = true;
+            doc.base_parsed = ParsedPdfHandle::deferred_file(path, doc.config.password.clone());
+            doc.materialized_bytes = OnceLock::new();
+            doc.materialized_display = OnceLock::new();
+            *doc.materialized_parsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            doc.comment_layers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            doc.marker_scan = OnceLock::new();
+            doc.links = OnceLock::new();
+            doc.alpha = Default::default();
+            true
+        }
+    }
+
+    /// Restores a cold-hibernated document from disk without running full structure inspection.
+    /// Returns `Ok(false)` if the document was already awake.
+    pub fn wake_document(&mut self, id: DocId) -> Result<bool, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            Ok(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return Ok(false) };
+            let Some(hib) = doc.hibernated.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
+                return Ok(false);
+            };
+            let bytes = match std::fs::read(&hib.path) {
+                Ok(raw) => Arc::new(raw),
+                Err(err) => {
+                    let msg = format!("could not reopen {}: {err}", hib.path.display());
+                    *doc.hibernated.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hib);
+                    return Err(msg);
+                }
+            };
+            if bytes.len() != hib.expected_len {
+                return self.reload(id, bytes).map(|()| true).map_err(|e| e.to_string());
+            }
+            doc.evict_all_parsed(&self.render_runtime);
+            if hib.was_editable {
+                let keys = hib.keys.unwrap_or_default();
+                let reopen_pw = keys.reopen.as_deref().or(doc.password.as_deref());
+                match pdfcraft_cos::Document::open_with_password(bytes.clone(), reopen_pw) {
+                    Ok(cos) => {
+                        doc.editor = Some(crate::history::Editor {
+                            cos,
+                            saved: bytes.clone(),
+                            file: bytes.clone(),
+                            saved_keys: keys.clone(),
+                            unsaved_file: false,
+                            undo: Vec::new(),
+                            redo: Vec::new(),
+                            redaction_lineage: Arc::new(Vec::new()),
+                            saved_redaction_lineage: Arc::new(Vec::new()),
+                            keys,
+                            appearances: Default::default(),
+                            field_appearances: Default::default(),
+                            page_refs: Default::default(),
+                            text_blocks: Default::default(),
+                            as_opened: None,
+                        });
+                    }
+                    Err(err) => {
+                        doc.read_only_reason = Some(err.to_string());
+                    }
+                }
+            }
+            let (display, omits_comments) = {
+                let mut sigs = (*doc.signatures).clone();
+                let pair = crate::document::base_display_without_comments(doc.editor.as_mut(), &bytes, &mut sigs, &doc.captions);
+                doc.signatures = Arc::new(sigs);
+                pair
+            };
+            if omits_comments && let Some(editor) = doc.editor.as_ref() {
+                editor.cos.clear_caches();
+            }
+            let parsed = ParsedPdfHandle::deferred(display.clone(), doc.config.password.clone());
+            doc.base_bytes = bytes.clone();
+            doc.base_display_for_bytes = bytes.clone();
+            doc.base_display = display.clone();
+            doc.base_display_omits_comments = omits_comments;
+            doc.base_parsed = parsed.clone();
+            doc.materialized_bytes = OnceLock::from(bytes);
+            doc.materialized_display = if omits_comments { OnceLock::new() } else { OnceLock::from(display) };
+            *doc.materialized_parsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = if omits_comments { None } else { Some(parsed) };
+            Ok(true)
+        }
+    }
+
+    /// Drops parsed trees, decode caches, and COS/comment caches for a background document that
+    /// cannot be hibernated (dirty edits, unsaved file, or XFA).
+    pub fn trim_background_document(&mut self, id: DocId) {
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
+        doc.evict_all_parsed(&self.render_runtime);
+        doc.base_parsed.unload_parsed();
+        if let Some(mat) = doc.materialized_parsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+            && mat.id() != doc.base_parsed.id()
+        {
+            mat.unload_parsed();
+        }
+        doc.comment_layers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        if let Some(editor) = doc.editor.as_ref() {
+            editor.cos.clear_caches();
+            editor.appearances.clear();
+        }
     }
 
     /// Web addresses in the text of every page (Create links from URLs): (page, one rectangle
@@ -527,5 +670,103 @@ mod tests {
                 assert!((got - exp).abs() < 1e-2, "rotation {step} deg: got {r:?}, expected {expected_rect:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hibernate_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::{Edit, NewAnnotation, NoteIcon, Session, Shape, Style};
+
+    #[test]
+    fn clean_local_doc_hibernates_renders_wakes_and_refuses_hibernation_when_dirty() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pdfcraft-hibernate-{}-{n}.pdf", std::process::id()));
+        let bytes = crate::tests::fixture(4);
+        std::fs::write(&path, &bytes).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let mut session = Session::new().with_clock(|| 1_700_000_000);
+        let id = session.open("hib.pdf", Some(path_str), Arc::new(bytes.clone()), None).unwrap();
+        {
+            let doc = session.get(id).unwrap();
+            assert!(doc.can_hibernate());
+            assert!(doc.editable());
+        }
+        assert!(session.hibernate_document(id));
+        {
+            let doc = session.get(id).unwrap();
+            assert!(doc.is_hibernated());
+            assert!(doc.editable());
+            assert_eq!(doc.working_bytes().as_slice(), bytes.as_slice());
+            assert!(doc.display_bytes().len() >= bytes.len());
+        }
+        let rendered = session.render_page(id, pdfcraft_render::RenderRequest { page: 0, scale: 0.5, ..Default::default() });
+        assert!(rendered.is_ok(), "hibernated document renders via deferred_file: {rendered:?}");
+
+        assert!(session.wake_document(id).unwrap());
+        assert!(!session.get(id).unwrap().is_hibernated());
+
+        let note_shape = Shape::Note { at: [40.0, 200.0], icon: NoteIcon::Comment };
+        session
+            .apply(
+                id,
+                Edit::AddAnnotation(NewAnnotation {
+                    page: 0,
+                    style: Style::default_for(&note_shape),
+                    shape: note_shape,
+                    contents: "Hibernated wake note".into(),
+                    author: "Ada".into(),
+                }),
+            )
+            .unwrap();
+        assert!(session.get(id).unwrap().dirty);
+        assert!(!session.hibernate_document(id), "dirty documents must refuse hibernation");
+        session.trim_background_document(id);
+        let doc = session.get(id).unwrap();
+        assert_eq!(doc.info.annotations.len(), 1);
+        assert!(doc.working_bytes().len() > bytes.len());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clean_repaired_xref_doc_hibernates_preserving_repair_log_and_wakes() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pdfcraft-hibernate-repaired-{}-{n}.pdf", std::process::id()));
+        let good = crate::tests::fixture(2);
+        let mut damaged = good.clone();
+        damaged.truncate(good.windows(9).rposition(|w| w == b"startxref").unwrap());
+        damaged.extend_from_slice(b"startxref\n999999\n%%EOF\n");
+        std::fs::write(&path, &damaged).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let mut session = Session::new().with_clock(|| 1_700_000_000);
+        let id = session.open("repaired.pdf", Some(path_str), Arc::new(damaged), None).unwrap();
+        let expected_log = {
+            let doc = session.get(id).unwrap();
+            assert!(doc.structure_repaired(), "damaged xref triggers structure repair");
+            assert!(doc.can_hibernate(), "clean repaired local document should hibernate");
+            doc.repair_log()
+        };
+        assert!(!expected_log.is_empty());
+        assert!(session.hibernate_document(id));
+        {
+            let doc = session.get(id).unwrap();
+            assert!(doc.is_hibernated());
+            assert!(doc.structure_repaired(), "repair flag persists while hibernated");
+            assert_eq!(doc.repair_log(), expected_log);
+        }
+        assert!(session.wake_document(id).unwrap());
+        let doc = session.get(id).unwrap();
+        assert!(!doc.is_hibernated());
+        assert!(doc.structure_repaired());
+        assert_eq!(doc.repair_log(), expected_log);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

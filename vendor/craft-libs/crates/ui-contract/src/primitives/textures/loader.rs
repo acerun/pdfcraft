@@ -319,6 +319,38 @@ impl<K: TextureKey> TextureLoader<K> {
         self.queue.runs_inline()
     }
 
+    /// Cancels all queued and running jobs, disarms the wake, and drops finished results not yet uploaded.
+    pub fn cancel_pending(&self, ctx: &Context) {
+        self.with(ctx, |pool| {
+            pool.asked.clear();
+        });
+        let _ = self.queue.reprioritize(|_, _| None);
+        self.wake.disarm();
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(waiting);
+        while let Some(finished) = self.queue.try_recv() {
+            drop(finished);
+        }
+    }
+
+    /// Removes the loader and its backing store under `salt` from `ctx`, cancelling queued jobs outside the lock
+    /// without blocking on running worker threads.
+    pub fn remove_in_context(ctx: &Context, salt: impl Hash + Debug) {
+        let id = super::store::salt_id(&salt);
+        let removed = memory::with(ctx, |pools: &mut Pools<K>| pools.by_salt.remove(&id));
+        if let Some(pool) = removed {
+            let _ = pool.queue.reprioritize(|_, _| None);
+            pool.wake.disarm();
+            let waiting = std::mem::take(&mut *pool.waiting.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(waiting);
+            while let Some(finished) = pool.queue.try_recv() {
+                drop(finished);
+            }
+            drop(pool);
+        }
+        TextureStore::<K>::remove_in_context(ctx, &salt);
+    }
+
     /// Stops the loader's queue: waiting jobs are dropped, running ones are cancelled, and the call waits up to
     /// `timeout` for them to end. Returns whether every job has. For an app about to exit the process.
     pub fn shutdown(&self, timeout: std::time::Duration) -> bool {

@@ -27,10 +27,10 @@ pub(super) const TILE_SIZE: u32 = 512;
 pub(super) const PREVIEW_MAX_SIDE: u32 = 768;
 
 /// How far from the viewport (in view heights) preview textures stay resident in `preview_store`.
-pub(super) const PREVIEW_REACH: f32 = 12.0;
+pub(super) const PREVIEW_REACH: f32 = 1.5;
 
 /// Maximum number of upcoming pages in the scroll direction prefetched into `preview_store`.
-pub(super) const PREVIEW_PREFETCH_PAGES: usize = 8;
+pub(super) const PREVIEW_PREFETCH_PAGES: usize = 4;
 
 const MIB: usize = 1024 * 1024;
 
@@ -79,7 +79,7 @@ pub(super) struct PageStores {
 fn pages_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(BASE_MAX_SIDE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(256 * MIB, 96).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(24 * MIB, 12).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages();
     ThumbnailOptions::new().max_side(max_side).store(store)
@@ -88,7 +88,7 @@ fn pages_options(ctx: &Context) -> ThumbnailOptions {
 fn tiles_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(TILE_SIZE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(192 * MIB, 256).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(16 * MIB, 48).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages().budget(TextureBudget::new(48 * MIB, 64));
     ThumbnailOptions::new().max_side(max_side).store(store)
@@ -97,7 +97,7 @@ fn tiles_options(ctx: &Context) -> ThumbnailOptions {
 fn previews_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(PREVIEW_MAX_SIDE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(96 * MIB, 256).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(8 * MIB, 24).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages().budget(TextureBudget::new(16 * MIB, 128));
     ThumbnailOptions::new().max_side(max_side).store(store)

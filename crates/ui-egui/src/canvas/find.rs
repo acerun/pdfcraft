@@ -306,8 +306,9 @@ impl DocView {
     /// starting or cancelling off-thread search workers, and draining arrived match batches.
     pub(crate) fn sync_search(&mut self, session: &pdfcraft_engine::Session, ctx: &egui::Context, run_inline: bool) {
         if self.find.is_none() {
-            if self.search_coord.is_active() {
-                self.search_coord.cancel();
+            if self.search_coord.is_active() || self.search_coord.index().is_some() {
+                self.search_coord.invalidate_all();
+                self.search_cache = None;
             }
             return;
         }
@@ -579,7 +580,7 @@ pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, editing: bo
     let cleared_by_escape = escape && had_query && view.find.as_ref().is_some_and(|f| f.query.is_empty());
     if out.closed || cleared_by_escape {
         view.find = None;
-        view.search_coord.cancel();
+        view.search_coord.invalidate_all();
         view.search_cache = None;
         return;
     }

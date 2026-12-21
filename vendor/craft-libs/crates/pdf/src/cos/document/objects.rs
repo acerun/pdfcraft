@@ -708,6 +708,17 @@ impl Document {
         loaded
     }
 
+    /// Clears decoded object and `/ObjStm` caches to release RAM after open, scan, or save
+    /// passes without affecting `data` or uncommitted edits in `overlay`.
+    pub fn clear_caches(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut objstms) = self.objstms.lock() {
+            objstms.clear();
+        }
+    }
+
     /// Bounds for the editing cache: roomier than the scan reader's (128 objects / 8 MB)
     /// so interactive editing and multi-thousand-page tree walks stay hot without pinning
     /// an entire huge document's object graph. Only owned (decrypted/copied/tree) bytes
@@ -716,26 +727,26 @@ impl Document {
     /// Eviction pops only the least-recently-used tail entries in O(1) via [`ObjectCache`],
     /// keeping the hot working set intact instead of flushing on overflow.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) const EDITOR_CACHE_OBJECTS: usize = 16_384;
+    pub(super) const EDITOR_CACHE_OBJECTS: usize = 4_096;
     #[cfg(target_arch = "wasm32")]
     pub(super) const EDITOR_CACHE_OBJECTS: usize = 4_096;
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) const EDITOR_CACHE_BYTES: usize = 32 * 1024 * 1024;
+    pub(super) const EDITOR_CACHE_BYTES: usize = 6 * 1024 * 1024;
     #[cfg(target_arch = "wasm32")]
-    pub(super) const EDITOR_CACHE_BYTES: usize = 16 * 1024 * 1024;
+    pub(super) const EDITOR_CACHE_BYTES: usize = 6 * 1024 * 1024;
 
     /// Object streams decode to tens of kilobytes to megabytes each; keep a bounded LRU set
     /// so sequential page walks across thousands of `/ObjStm`s never suffer clear-all flushes.
     #[cfg(not(target_arch = "wasm32"))]
-    const EDITOR_OBJSTM_OBJECTS: usize = 256;
-    #[cfg(target_arch = "wasm32")]
     const EDITOR_OBJSTM_OBJECTS: usize = 64;
+    #[cfg(target_arch = "wasm32")]
+    const EDITOR_OBJSTM_OBJECTS: usize = 32;
 
     #[cfg(not(target_arch = "wasm32"))]
-    const EDITOR_OBJSTM_BYTES: usize = 32 * 1024 * 1024;
+    const EDITOR_OBJSTM_BYTES: usize = 4 * 1024 * 1024;
     #[cfg(target_arch = "wasm32")]
-    const EDITOR_OBJSTM_BYTES: usize = 16 * 1024 * 1024;
+    const EDITOR_OBJSTM_BYTES: usize = 4 * 1024 * 1024;
 
     /// Visit every current object without filling this document's editing cache.
     ///

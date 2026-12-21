@@ -76,6 +76,9 @@ impl Cache {
                 drop(locked);
                 let val = f();
                 if let Ok(mut locked) = self.0.lock() {
+                    if locked.len() >= 2048 {
+                        locked.clear();
+                    }
                     locked.insert(
                         id,
                         val.clone()
@@ -89,15 +92,15 @@ impl Cache {
     }
 }
 
-/// Default byte budget for decoded images in [`SharedDecodeCache`]: 160 MiB on desktop,
-/// 32 MiB on WebAssembly.
+/// Default byte budget for decoded images in [`SharedDecodeCache`]: 24 MiB on desktop
+/// (fits a 2400×3200 RGB scan page at ~22 MiB during zoomed tile panning), 16 MiB on WebAssembly.
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_DECODED_IMAGE_BYTES: usize = 160 << 20;
+const DEFAULT_DECODED_IMAGE_BYTES: usize = 24 << 20;
 #[cfg(target_arch = "wasm32")]
-const DEFAULT_DECODED_IMAGE_BYTES: usize = 32 << 20;
+const DEFAULT_DECODED_IMAGE_BYTES: usize = 16 << 20;
 
-/// Default byte budget for decoded content streams in [`SharedDecodeCache`] (16 MiB).
-const DEFAULT_DECODED_CONTENT_BYTES: usize = 16 << 20;
+/// Default byte budget for decoded content streams in [`SharedDecodeCache`] (4 MiB).
+const DEFAULT_DECODED_CONTENT_BYTES: usize = 4 << 20;
 
 type ExtensionMap = Vec<(TypeId, Arc<dyn Any + Send + Sync>)>;
 
@@ -122,12 +125,21 @@ impl Default for SharedDecodeCache {
 
 impl SharedDecodeCache {
     /// Create a new shared decode cache with an image pixel budget of `max_image_bytes` and a
-    /// bounded 16 MiB content-stream cache.
+    /// bounded 4 MiB content-stream cache.
     pub fn new(max_image_bytes: usize) -> Self {
         Self {
             images: DecodedImageCache::with_budget(max_image_bytes),
             content: DecodedContentCache::new(DEFAULT_DECODED_CONTENT_BYTES),
             extensions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Drops all cached decoded images, content streams, and extensions to reclaim memory.
+    pub fn clear(&self) {
+        self.images.clear();
+        self.content.clear();
+        if let Ok(mut locked) = self.extensions.lock() {
+            locked.clear();
         }
     }
 
@@ -288,6 +300,14 @@ impl DecodedContentCache {
     #[cfg(test)]
     fn bytes(&self) -> usize {
         self.inner.lock().map(|l| l.bytes).unwrap_or(0)
+    }
+
+    fn clear(&self) {
+        if let Ok(mut locked) = self.inner.lock() {
+            locked.map.clear();
+            locked.lru.clear();
+            locked.bytes = 0;
+        }
     }
 }
 
@@ -744,6 +764,14 @@ impl DecodedImageCache {
         Self {
             inner: Arc::new(Mutex::new(DecodedImageCacheInner::new(max_bytes))),
             preview: false,
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut locked) = self.inner.lock() {
+            locked.map.clear();
+            locked.lru.clear();
+            locked.bytes = 0;
         }
     }
 

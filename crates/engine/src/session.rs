@@ -91,6 +91,7 @@ impl Default for Session {
 impl Session {
     /// Borrow document `id` mutably alongside the session's shared render runtime.
     pub(crate) fn doc_and_runtime_mut(&mut self, id: DocId) -> Result<(&mut Document, &RenderRuntime), EditError> {
+        let _ = self.wake_document(id);
         let doc = self.docs.iter_mut().find(|d| d.id == id).ok_or(EditError::NoDocument)?;
         Ok((doc, &self.render_runtime))
     }
@@ -99,6 +100,10 @@ impl Session {
     /// font scanning or content edits marked the cached list stale. Uses the already-open COS
     /// graph directly without re-opening or re-parsing the file.
     pub fn ensure_fonts_loaded(&mut self, id: DocId) {
+        if !self.docs.iter().any(|d| d.id == id && (!d.fonts_loaded || d.fonts_stale)) {
+            return;
+        }
+        let _ = self.wake_document(id);
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id && (!d.fonts_loaded || d.fonts_stale)) else {
             return;
         };
@@ -106,6 +111,7 @@ impl Session {
             && (!editor.cos.base_structure_repaired() || editor.cos.rebuilt_unlinked_update())
         {
             doc.info.fonts = pdfcraft_render::inspect_fonts_from_cos(&editor.cos);
+            editor.cos.clear_caches();
         } else if let Ok(info) = pdfcraft_render::inspect(doc.working_bytes(), doc.password.as_deref()) {
             doc.info.fonts = info.fonts;
         }
@@ -116,6 +122,10 @@ impl Session {
     /// Populate [`pdfcraft_render::DocInfo::transitions`] on demand when a progressive open
     /// skipped page transition scanning. Uses the already-open COS graph directly.
     pub fn ensure_transitions_loaded(&mut self, id: DocId) {
+        if !self.docs.iter().any(|d| d.id == id && !d.transitions_loaded) {
+            return;
+        }
+        let _ = self.wake_document(id);
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id && !d.transitions_loaded) else {
             return;
         };
@@ -123,6 +133,7 @@ impl Session {
             && (!editor.cos.base_structure_repaired() || editor.cos.rebuilt_unlinked_update())
         {
             doc.info.transitions = pdfcraft_render::inspect_transitions_from_cos(&editor.cos);
+            editor.cos.clear_caches();
         } else if let Ok(info) = pdfcraft_render::inspect(doc.working_bytes(), doc.password.as_deref()) {
             doc.info.transitions = info.transitions;
         }

@@ -89,9 +89,9 @@ impl PageRevisions {
 }
 
 /// Maximum number of base rasters kept in a view's [`BaseRasterCache`].
-const BASE_RASTER_MAX_ENTRIES: usize = 6;
-/// Maximum total RGBA bytes kept in a view's [`BaseRasterCache`] (48 MiB).
-const BASE_RASTER_MAX_BYTES: usize = 48 * 1024 * 1024;
+const BASE_RASTER_MAX_ENTRIES: usize = 2;
+/// Maximum total RGBA bytes kept in a view's [`BaseRasterCache`] (16 MiB).
+const BASE_RASTER_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct BaseRasterKey {
@@ -534,28 +534,47 @@ impl LayeredRenderJob {
         if cancel.is_cancelled() {
             return Err(LoadFailure::Missing);
         }
+        let cache_eligible = !self.passes.is_empty() && !self.spec.effective_preview && self.spec.tile.is_none();
+        if !cache_eligible {
+            if self.passes.is_empty()
+                && let Some((width, height, base_rgba)) = self.base_cache.as_ref().and_then(|c| c.get(&self.base_key))
+            {
+                let size = [width as usize, height as usize];
+                let expected = size[0].saturating_mul(size[1]).saturating_mul(4);
+                if size[0] > 0 && size[1] > 0 && base_rgba.len() == expected {
+                    return Ok(LoadedPicture::Image(ColorImage::from_rgba_premultiplied(size, &base_rgba)));
+                }
+            }
+            let (width, height, rgba) = self.render_base(cancel)?;
+            let size = [width as usize, height as usize];
+            let expected = size[0].saturating_mul(size[1]).saturating_mul(4);
+            if size[0] == 0 || size[1] == 0 || rgba.len() != expected {
+                return Err(LoadFailure::Unreadable);
+            }
+            if self.passes.is_empty() {
+                return Ok(LoadedPicture::Image(texture_image(size, rgba)));
+            }
+            let mut dst_words = rgba.into_words();
+            let dst_bytes = bytemuck::cast_slice_mut::<u32, u8>(&mut dst_words);
+            for (multiply, pdf) in &self.passes {
+                self.composite_pass(cancel, (width, height), *multiply, pdf, dst_bytes)?;
+            }
+            return Ok(LoadedPicture::Image(texture_image(size, Pixels::from(dst_words))));
+        }
         let (width, height, base_rgba) = self.load_base(cancel)?;
         let size = [width as usize, height as usize];
         let expected_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
         if size[0] == 0 || size[1] == 0 || base_rgba.len() != expected_bytes {
             return Err(LoadFailure::Unreadable);
         }
-        let image = if self.passes.is_empty() {
-            ColorImage::from_rgba_premultiplied(size, &base_rgba)
-        } else {
-            let mut dst_rgba = base_rgba.to_vec();
-            for (multiply, pdf) in &self.passes {
-                self.composite_pass(cancel, (width, height), *multiply, pdf, &mut dst_rgba)?;
-            }
-            ColorImage::from_rgba_premultiplied(size, &dst_rgba)
-        };
-        Ok(LoadedPicture::Image(image))
+        let mut dst_rgba = base_rgba.to_vec();
+        for (multiply, pdf) in &self.passes {
+            self.composite_pass(cancel, (width, height), *multiply, pdf, &mut dst_rgba)?;
+        }
+        Ok(LoadedPicture::Image(ColorImage::from_rgba_premultiplied(size, &dst_rgba)))
     }
 
-    fn load_base(&self, cancel: &Cancel) -> Result<(u32, u32, Arc<Pixels>), LoadFailure> {
-        if let Some(cached) = self.base_cache.as_ref().and_then(|c| c.get(&self.base_key)) {
-            return Ok(cached);
-        }
+    fn render_base(&self, cancel: &Cancel) -> Result<(u32, u32, Pixels), LoadFailure> {
         let base_config = RenderConfig { hide_comments: true, ..self.config.clone() };
         let req = RenderRequest {
             page: self.spec.page,
@@ -583,11 +602,19 @@ impl LayeredRenderJob {
         if out.width == 0 || out.height == 0 {
             return Err(LoadFailure::Unreadable);
         }
-        let rgba = Arc::new(out.rgba);
-        if let Some(cache) = &self.base_cache {
-            cache.insert(self.base_key, out.width, out.height, Arc::clone(&rgba));
+        Ok((out.width, out.height, out.rgba))
+    }
+
+    fn load_base(&self, cancel: &Cancel) -> Result<(u32, u32, Arc<Pixels>), LoadFailure> {
+        if let Some(cached) = self.base_cache.as_ref().and_then(|c| c.get(&self.base_key)) {
+            return Ok(cached);
         }
-        Ok((out.width, out.height, rgba))
+        let (width, height, pixels) = self.render_base(cancel)?;
+        let rgba = Arc::new(pixels);
+        if let Some(cache) = &self.base_cache {
+            cache.insert(self.base_key, width, height, Arc::clone(&rgba));
+        }
+        Ok((width, height, rgba))
     }
 
     fn composite_pass(&self, cancel: &Cancel, dims: (u32, u32), multiply: bool, pdf: &Arc<Vec<u8>>, dst_rgba: &mut [u8]) -> Result<(), LoadFailure> {

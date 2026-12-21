@@ -68,11 +68,7 @@ fn count_inner(source: ExportSource, pages: &[usize], options: Options, mut prog
     let Some(&first_page) = pages.first() else {
         return Ok(report);
     };
-    let mut renderer = match source
-        .parsed
-        .as_ref()
-        .filter(|h| std::sync::Arc::ptr_eq(h.bytes(), &source.bytes))
-        .and_then(|h| h.get_or_open(&RenderCancel::none()).ok())
+    let mut renderer = match source.parsed.as_ref().filter(|h| h.shares_bytes(&source.bytes)).and_then(|h| h.get_or_open(&RenderCancel::none()).ok())
     {
         Some(parsed) => PageRenderer::from_parsed(parsed, source.config),
         None => PageRenderer::new(source.bytes, source.config),
