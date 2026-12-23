@@ -655,7 +655,12 @@ const MAX_PAGE_ANNOTATIONS: usize = 10_000;
 /// then `/PV` as the page opens, `/PC` then `/PI` as it closes). Other kinds of action, and
 /// actions chained with `/Next`, are left out.
 pub fn page_scripts(doc: &Document, page: usize, event: PageEvent) -> Vec<PageScript> {
-    let Some(page_ref) = crate::page_refs(doc).get(page).copied() else { return Vec::new() };
+    crate::page_refs(doc).get(page).map_or_else(Vec::new, |page_ref| page_scripts_at(doc, *page_ref, event))
+}
+
+/// [`page_scripts`] of the page object `page_ref`, for a caller that found the page without
+/// reading the whole page tree.
+pub fn page_scripts_at(doc: &Document, page_ref: ObjRef, event: PageEvent) -> Vec<PageScript> {
     let page_obj = doc.get(page_ref);
     let Some(pd) = page_obj.as_dict() else { return Vec::new() };
     let (own, keys): (&[u8], [&[u8]; 2]) = match event {

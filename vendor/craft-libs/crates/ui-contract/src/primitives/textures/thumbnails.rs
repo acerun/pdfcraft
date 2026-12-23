@@ -36,6 +36,9 @@ pub struct ThumbRequest {
     /// (`false`, the default). Included in the picture's revision so a preview and a sharp picture at the same side
     /// never collide in the same store.
     pub preview: bool,
+    /// Scheduling priority the store requested this picture at (defaults to [`Priority::VISIBLE`]).
+    /// Not included in the cache revision, so a prefetched texture is reused as-is when it scrolls into view.
+    pub priority: Priority,
 }
 
 /// Requested sides are multiples of this many pixels.
@@ -52,7 +55,7 @@ impl ThumbRequest {
         let pixels = points * pixels_per_point;
         let steps = if pixels.is_finite() { (pixels / SIZE_STEP as f32).ceil().max(1.0) as u32 } else { 1 };
         let side = steps.saturating_mul(SIZE_STEP).min(MAX_TEXTURE / SIZE_STEP * SIZE_STEP);
-        ThumbRequest { side, pixels_per_point, region: None, preview: false }
+        ThumbRequest { side, pixels_per_point, region: None, preview: false, priority: Priority::VISIBLE }
     }
 
     /// The request for a picture shown texel for texel, `points` long on its longer side on a screen of
@@ -62,7 +65,7 @@ impl ThumbRequest {
     pub fn exact(points: f32, pixels_per_point: f32) -> ThumbRequest {
         let pixels = points * pixels_per_point;
         let side = if pixels.is_finite() { pixels.round().clamp(1.0, MAX_TEXTURE as f32) as u32 } else { 1 };
-        ThumbRequest { side, pixels_per_point, region: None, preview: false }
+        ThumbRequest { side, pixels_per_point, region: None, preview: false, priority: Priority::VISIBLE }
     }
 
     /// The request for the part `region` of the frame (fractions of the frame, 0 to 1).
@@ -75,6 +78,13 @@ impl ThumbRequest {
     #[must_use]
     pub const fn preview(mut self, preview: bool) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Sets the scheduling priority carried to [`ThumbSource::render`].
+    #[must_use]
+    pub const fn priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
         self
     }
 }
@@ -413,6 +423,20 @@ impl<K: TextureKey> Thumbnails<K> {
         }
     }
 
+    /// Returns `key`'s cached or already-in-flight state (promoting an in-flight job to `priority`)
+    /// without starting a new render job when nothing is cached or queued.
+    pub fn existing_state(&self, ctx: &Context, source: &dyn ThumbSource<K>, key: &K, request: &ThumbRequest, priority: Priority) -> TextureState {
+        let max_side = self.lock().options.max_side;
+        let side = request.side.min((max_side / SIZE_STEP * SIZE_STEP).max(SIZE_STEP));
+        let request = ThumbRequest { side, priority, ..*request };
+        let revision = Revision::of(&(source.revision(key, &request), side, region_bits(request.region), request.preview));
+        match self.loader.ask(ctx, key, revision, priority) {
+            Some(TextureState::Loading { stand_in, .. }) => TextureState::Loading { stand_in, waited: self.loader.waited(ctx, key) },
+            Some(settled) => settled,
+            None => self.loader.cache().state(ctx, key, revision),
+        }
+    }
+
     /// Requests, resolves and paints the thumbnail of `key` in `rect`: a [`ThumbRequest::for_cell`] at the rect's longer
     /// side and the display scale, [`state`](Self::state) at `Priority::VISIBLE`, and [`paint`](Self::paint) with the
     /// default [`ThumbPaint`], or with the checker off and `paper` under it when `paper` is set. Returns whether the
@@ -430,7 +454,7 @@ impl<K: TextureKey> Thumbnails<K> {
     fn resolve(&self, ctx: &Context, source: &dyn ThumbSource<K>, key: &K, request: &ThumbRequest, priority: Priority) -> TextureState {
         let max_side = self.lock().options.max_side;
         let side = request.side.min((max_side / SIZE_STEP * SIZE_STEP).max(SIZE_STEP));
-        let request = ThumbRequest { side, ..*request };
+        let request = ThumbRequest { side, priority, ..*request };
         let revision = Revision::of(&(source.revision(key, &request), side, region_bits(request.region), request.preview));
         if let Some(state) = self.loader.ask(ctx, key, revision, priority) {
             return state;

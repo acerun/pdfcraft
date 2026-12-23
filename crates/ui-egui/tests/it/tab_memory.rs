@@ -86,3 +86,61 @@ fn background_tabs_trim_and_hibernate_and_closing_reclaims_texture_stores() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fast_wheel_scroll_keeps_active_pages_populated_and_still_trims_on_tab_switch() {
+    let (dir, files) = temp_pdf_files(2);
+    let large_path = dir.join("doc_12.pdf");
+    let large_bytes = crate::support::fixtures::pdf_pages(12);
+    std::fs::write(&large_path, &large_bytes).expect("write 12-page pdf");
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = crate::control::new_app();
+        app.set_option(&cc.egui_ctx, "language", "en").unwrap();
+        app
+    });
+
+    let ctx = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx, "doc_12.pdf", Some(large_path.to_string_lossy().into_owned()), large_bytes).expect("open 12-page tab");
+    crate::support::settle(&mut h);
+    h.run_steps(4);
+
+    let owner0 = h.state().views[0].page_view_owner().expect("owner captured for doc_12");
+    let doc0 = h.state().views[0].id;
+    let initial_page = h.state().views[0].current();
+    let vp = h.state().views[0].viewport_rect().center();
+    h.input_mut().events.extend([egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(vp)]);
+    h.step();
+
+    for _ in 0..25 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -5.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.step();
+    }
+    crate::support::settle(&mut h);
+    h.run_steps(4);
+
+    let scrolled_page = h.state().views[0].current();
+    assert!(scrolled_page > initial_page, "fast wheel scroll should advance page ({initial_page} -> {scrolled_page})");
+    assert!(!h.state().views[0].visible_page_rects().is_empty(), "visible page rects remain populated after fast wheel scroll");
+    let (_, active_bytes) = PageView::peek_stored_textures(&ctx, owner0).expect("active store exists");
+    assert!(active_bytes > 0, "active tab holds uploaded textures after fast wheel scroll");
+
+    let (name1, path1, bytes1) = &files[1];
+    h.state_mut().open_bytes(&ctx, name1, Some(path1.to_string_lossy().into_owned()), bytes1.clone()).expect("open second tab");
+    crate::support::settle(&mut h);
+    h.run_steps(4);
+
+    assert!(h.state().views[0].is_background_trimmed(), "doc_12 tab should be trimmed after switching away");
+    assert!(h.state().session.get(doc0).unwrap().is_hibernated(), "doc_12 should be hibernated after switching away");
+    let (entries, _) = PageView::peek_stored_textures(&ctx, owner0).expect("bg store keeps preview slot");
+    assert!(entries <= 1, "background tab should retain at most 1 preview texture, got {entries}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

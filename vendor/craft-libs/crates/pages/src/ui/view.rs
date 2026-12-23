@@ -19,8 +19,8 @@ pub(crate) mod stories;
 
 use self::motion::{MotionDecision, MotionSample, MotionState};
 use self::pictures::{
-    BASE_MAX_SIDE, PREVIEW_PREFETCH_PAGES, PREVIEW_REACH, PageDrawMeta, PageMetrics, PagePictures, PageStores, TileGrid, page_stores,
-    preview_request,
+    BASE_MAX_SIDE, PREVIEW_MAX_SIDE, PREVIEW_PREFETCH_PAGES, PREVIEW_REACH, PageDrawMeta, PageMetrics, PagePictures, PageStores, TileGrid,
+    page_stores, preview_request,
 };
 use super::access::AccessDescriber;
 use crate::layout::{
@@ -1418,6 +1418,7 @@ fn run_pass(
                 ratio,
                 pointer_zoom,
                 travel,
+                reach,
             },
             &stores,
             &mut mem.motion,
@@ -1586,6 +1587,7 @@ struct PicturePass<'a> {
     ratio: f64,
     pointer_zoom: bool,
     travel: f64,
+    reach: f32,
 }
 
 struct ResolvedPictures {
@@ -1628,8 +1630,10 @@ fn resolve_page_pictures(
         }
         let preview = if picture.shown().is_some() {
             TextureState::Missing
-        } else {
+        } else if hold_page || side_px > PREVIEW_MAX_SIDE {
             stores.previews.state(ctx, pass.source, &page, &preview_req, Priority::VISIBLE)
+        } else {
+            stores.previews.existing_state(ctx, pass.source, &page, &preview_req, Priority::VISIBLE)
         };
         let picture_revision = matches!(picture, TextureState::Ready(_)).then(|| pass.source.page_revision(page)).flatten();
         let mut placed = PlacedPage::new(page, rect, pass.drawn.scale * pass.ratio, band).showing(picture);
@@ -1639,7 +1643,8 @@ fn resolve_page_pictures(
     }
 
     let near = near_pages(pass.drawn, &pass.visible, pass.count, &pass.layout_options, pass.travel, decision.scroll_dir);
-    if !decision.pause_sharp_prefetch(pass.pointer_zoom) {
+    let sharp_prefetch_active = !decision.pause_sharp_prefetch(pass.pointer_zoom);
+    if sharp_prefetch_active {
         stores.pages.hold(false);
         let kept = pass.keep.iter().copied().filter(|page| *page < pass.count && !pass.rows.contains(page) && !near.contains(page));
         for page in near.iter().copied().chain(kept) {
@@ -1651,9 +1656,13 @@ fn resolve_page_pictures(
         }
     }
 
-    let preview_ahead = preview_prefetch_pages(pass.state.continuous, &pass.visible, pass.count, decision.scroll_dir);
+    let preview_ahead =
+        if pass.reach > 0.0 { preview_prefetch_pages(pass.state.continuous, &pass.visible, pass.count, decision.scroll_dir) } else { Vec::new() };
     if pass.state.continuous && (decision.scroll_held || pass.travel != 0.0) {
         for &page in &preview_ahead {
+            if sharp_prefetch_active && near.contains(&page) {
+                continue;
+            }
             let _ = stores.previews.state(ctx, pass.source, &page, &preview_req, Priority::NEAR);
         }
     }
@@ -1729,7 +1738,7 @@ fn pages_in_rect(placed: &Placed, rect: DocRect) -> Vec<usize> {
     (start..end).filter(|&page| overlaps(band_rect(&placed.layout, page), rect)).collect()
 }
 
-/// Up to `PREVIEW_PREFETCH_PAGES` pages ahead in `scroll_dir` for the fast 384 px preview tier.
+/// Up to `PREVIEW_PREFETCH_PAGES` pages ahead in `scroll_dir` for the fast 1280 px preview tier.
 fn preview_prefetch_pages(continuous: bool, visible: &Range<usize>, count: usize, scroll_dir: i8) -> Vec<usize> {
     if !continuous || visible.is_empty() || count == 0 {
         return Vec::new();
@@ -2633,8 +2642,8 @@ fn nearest_page(layout: &PagedLayout, p: Point) -> Option<usize> {
     best.map(|(page, _)| page)
 }
 
-/// The pages near what shows: in continuous mode, directional prefetch of 1 row ahead in the scroll direction
-/// followed by 1 row behind (further pages ahead are covered by the lightweight 768 px preview tier);
+/// The pages near what shows: in continuous mode, directional prefetch of 2 rows ahead while scrolling
+/// (or 1 row ahead and 1 row behind at rest; further pages ahead are covered by the lightweight 1280 px preview tier);
 /// in non-continuous mode, the neighbouring rows of the single shown row.
 fn near_pages(placed: &Placed, visible: &Range<usize>, count: usize, options: &LayoutOptions, travel: f64, scroll_dir: i8) -> Vec<usize> {
     if options.continuous {
@@ -2642,8 +2651,8 @@ fn near_pages(placed: &Placed, visible: &Range<usize>, count: usize, options: &L
             return Vec::new();
         }
         let columns = placed.layout.columns.max(1);
-        let ahead = columns;
-        let behind = columns;
+        let moving = travel.abs() > OFFSET_EPSILON;
+        let (ahead, behind) = if moving { (2 * columns, 0) } else { (columns, columns) };
         let forward = if travel > 0.0 {
             true
         } else if travel < 0.0 {

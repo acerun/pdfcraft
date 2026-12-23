@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use craft::behavior::kurbo::Size;
 use craft::host::queue::Cancel;
 use craft::pages::ui::{PageRevision, PageSource};
-use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
+use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Priority, Revision, ThumbRender, ThumbRequest, ThumbSource};
 use egui::ColorImage;
 use pdfcraft_engine::{DocId, Document, Session};
 use pdfcraft_render::{
@@ -397,12 +397,20 @@ impl<'a> DocPages<'a> {
             h: (part.1 * f64::from(scale)).ceil().max(1.0) as u32,
         });
         let effective_preview = self.effective_preview(request, print);
-        let priority = if tile.is_some() {
-            RenderPriority::Tile
-        } else if print.is_some() || effective_preview {
+        let priority = if print.is_some() || self.preview {
+            RenderPriority::Thumbnail
+        } else if request.priority >= Priority::VISIBLE {
+            if tile.is_some() {
+                RenderPriority::Tile
+            } else if effective_preview {
+                RenderPriority::VisiblePreview
+            } else {
+                RenderPriority::Visible
+            }
+        } else if effective_preview {
             RenderPriority::Thumbnail
         } else {
-            RenderPriority::Visible
+            RenderPriority::Prefetch
         };
         let region_bits = region.map(|r| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()]);
         Ok(PageRenderSpec { page, scale, tile, effective_preview, priority, rotation: self.rotation, region_bits })
@@ -965,5 +973,50 @@ mod tests {
         assert!(cache.get(&key(0)).is_none(), "forgotten page is removed");
         cache.clear();
         assert!(cache.get(&key(BASE_RASTER_MAX_ENTRIES)).is_none(), "clear drops all entries");
+    }
+
+    #[test]
+    fn doc_pages_priority_mapping_keeps_revisions_shared_and_ranks_visible_above_prefetch() {
+        let mut session = Session::new();
+        let blank = session.create_blank(200.0, 300.0, 1).expect("blank page");
+        let doc_id = session.open_new("prio.pdf", blank).expect("open doc");
+        let doc_pages = DocPages::new(&session, doc_id);
+        let thumb_pages = DocPages::new(&session, doc_id).preview(true);
+
+        let visible_sharp = ThumbRequest::exact(1024.0, 1.0).priority(Priority::VISIBLE);
+        let near_sharp = visible_sharp.priority(Priority::NEAR);
+        let visible_preview = ThumbRequest::for_cell(1280.0, 1.0).preview(true).priority(Priority::VISIBLE);
+        let near_preview = visible_preview.priority(Priority::NEAR);
+        let region = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 0.5));
+        let visible_tile = ThumbRequest::exact(512.0, 1.0).region(region).priority(Priority::VISIBLE);
+        let near_tile = visible_tile.priority(Priority::NEAR);
+
+        assert_eq!(
+            doc_pages.revision(&0usize, &visible_sharp),
+            doc_pages.revision(&0usize, &near_sharp),
+            "priority must not alter the texture cache revision"
+        );
+        assert_eq!(
+            doc_pages.revision(&0usize, &visible_preview),
+            doc_pages.revision(&0usize, &near_preview),
+            "preview priority must not alter the texture cache revision"
+        );
+
+        let prio_vis = doc_pages.page_render_spec(0, &visible_sharp, None).expect("visible sharp spec").priority;
+        let prio_vis_preview = doc_pages.page_render_spec(0, &visible_preview, None).expect("visible preview spec").priority;
+        let prio_tile = doc_pages.page_render_spec(0, &visible_tile, None).expect("visible tile spec").priority;
+        let prio_near_sharp = doc_pages.page_render_spec(0, &near_sharp, None).expect("near sharp spec").priority;
+        let prio_near_tile = doc_pages.page_render_spec(0, &near_tile, None).expect("near tile spec").priority;
+        let prio_near_preview = doc_pages.page_render_spec(0, &near_preview, None).expect("near preview spec").priority;
+        let prio_sidebar = thumb_pages.page_render_spec(0, &visible_sharp, None).expect("sidebar thumb spec").priority;
+
+        assert_eq!(prio_vis, RenderPriority::Visible);
+        assert_eq!(prio_vis_preview, RenderPriority::VisiblePreview);
+        assert_eq!(prio_tile, RenderPriority::Tile);
+        assert_eq!(prio_near_sharp, RenderPriority::Prefetch);
+        assert_eq!(prio_near_tile, RenderPriority::Prefetch);
+        assert_eq!(prio_near_preview, RenderPriority::Thumbnail);
+        assert_eq!(prio_sidebar, RenderPriority::Thumbnail);
+        assert!(prio_vis > prio_vis_preview && prio_vis_preview > prio_tile && prio_tile > prio_near_sharp && prio_near_sharp > prio_near_preview);
     }
 }

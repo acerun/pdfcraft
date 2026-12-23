@@ -20,7 +20,7 @@ A customized desktop fork of [PdfCraft](https://github.com/storytold/pdfcraft) b
 - Layered comment editing with incremental save (`uses_layered_comments`, `EditImpact`).
 - Generation-cached UI projections (`DocUiIndex`, `CachedComments`, `CachedBookmarks`, `CachedSearchResults`) avoiding per-frame O(N) scans.
 - Off-thread `SearchCoordinator` with a compact `SearchIndex` and watermark-aware cache keys.
-- `SharedDecodeCache`, `vello_cpu` glyph outline caching, and sharp discrete-wheel scrolling (`PREVIEW_MAX_SIDE = 768`) with fast-scroll settle wakeups.
+- `SharedDecodeCache`, `vello_cpu` glyph outline caching, and sharp discrete-wheel scrolling (`PREVIEW_MAX_SIDE = 1280`) with fast-scroll settle wakeups.
 
 ### Reading & Review Workspace UX
 - **Review dock layout**: Bookmarks docked left (`280pt`, rail-free), Comments docked right (`320pt`), Tools initially closed, empty column headers hidden.

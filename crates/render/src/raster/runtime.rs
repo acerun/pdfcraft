@@ -55,12 +55,14 @@ pub enum RenderPriority {
     Background = 0,
     Text = 1,
     Thumbnail = 2,
-    Tile = 3,
-    Visible = 4,
+    Prefetch = 3,
+    Tile = 4,
+    VisiblePreview = 5,
+    Visible = 6,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const PRIORITY_COUNT: usize = 5;
+const PRIORITY_COUNT: usize = 7;
 
 fn default_worker_count() -> usize {
     #[cfg(target_arch = "wasm32")]
@@ -69,7 +71,7 @@ fn default_worker_count() -> usize {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).div_ceil(2).clamp(1, 2)
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).div_ceil(2).clamp(2, 4)
     }
 }
 
@@ -1407,10 +1409,71 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<RenderRuntime>();
         assert_send_sync::<RenderJobHandle>();
-        assert!(RenderPriority::Visible > RenderPriority::Tile);
-        assert!(RenderPriority::Tile > RenderPriority::Thumbnail);
+        assert!(RenderPriority::Visible > RenderPriority::VisiblePreview);
+        assert!(RenderPriority::VisiblePreview > RenderPriority::Tile);
+        assert!(RenderPriority::Tile > RenderPriority::Prefetch);
+        assert!(RenderPriority::Prefetch > RenderPriority::Thumbnail);
         assert!(RenderPriority::Thumbnail > RenderPriority::Text);
         assert!(RenderPriority::Text > RenderPriority::Background);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn queue_pops_all_priorities_in_strict_order_ahead_of_affinity() {
+        let parsed = ParsedPdf::open(test_pdf_two_pages(), None).expect("parses test PDF");
+        let pdf_id = parsed.id();
+        let handle = ParsedPdfHandle::from_parsed(parsed);
+        let mut queue = QueueState::default();
+
+        // Push lowest-to-highest, assigning page 0 (matching bound affinity) to low-priority jobs
+        // and page 1 to higher-priority jobs to confirm priority strictly outranks affinity.
+        let ordered = [
+            (RenderPriority::Background, 0usize),
+            (RenderPriority::Text, 0),
+            (RenderPriority::Thumbnail, 0),
+            (RenderPriority::Prefetch, 1),
+            (RenderPriority::Tile, 1),
+            (RenderPriority::VisiblePreview, 1),
+            (RenderPriority::Visible, 1),
+        ];
+        for (priority, page) in ordered {
+            let req = RenderRequest { page, scale: 1.0, tag: priority as u64, ..Default::default() };
+            let sender = ReplySender::new(OneShot::new());
+            queue.push(
+                priority,
+                QueuedJob {
+                    pdf_id,
+                    page,
+                    seq: 0,
+                    parsed: handle.clone(),
+                    config: RenderConfig::default(),
+                    kind: JobKind::Render(req),
+                    cancel: RenderCancel::none(),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    reply: JobReply::Render { request: req, sender },
+                },
+            );
+        }
+
+        let mut popped_tags = Vec::new();
+        while let (Some(job), cancelled) = queue.pop_best(Some(pdf_id), Some(0)) {
+            assert!(cancelled.is_empty());
+            if let JobKind::Render(req) = job.kind {
+                popped_tags.push(req.tag);
+            }
+        }
+        assert_eq!(
+            popped_tags,
+            vec![
+                RenderPriority::Visible as u64,
+                RenderPriority::VisiblePreview as u64,
+                RenderPriority::Tile as u64,
+                RenderPriority::Prefetch as u64,
+                RenderPriority::Thumbnail as u64,
+                RenderPriority::Text as u64,
+                RenderPriority::Background as u64,
+            ]
+        );
     }
 
     #[test]

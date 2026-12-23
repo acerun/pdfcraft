@@ -1,5 +1,5 @@
 //! The leaves of the page view: `PageMetrics`, which carries the view's spacing from the style, and `PagePictures`,
-//! which paints the two-tier progressive LOD (384 px preview fallback + sharp base page) and fixed `512×512`
+//! which paints the two-tier progressive LOD (1280 px preview fallback + sharp base page) and fixed `512×512`
 //! high-zoom tile pyramid over the page frames.
 
 use super::{PageSource, PlacedPage};
@@ -24,13 +24,13 @@ pub(super) const BASE_MAX_SIDE: u32 = 2048;
 pub(super) const TILE_SIZE: u32 = 512;
 
 /// Maximum longest side (in physical pixels) of a fast progressive LOD preview texture.
-pub(super) const PREVIEW_MAX_SIDE: u32 = 768;
+pub(super) const PREVIEW_MAX_SIDE: u32 = 1280;
 
 /// How far from the viewport (in view heights) preview textures stay resident in `preview_store`.
-pub(super) const PREVIEW_REACH: f32 = 1.5;
+pub(super) const PREVIEW_REACH: f32 = 2.0;
 
 /// Maximum number of upcoming pages in the scroll direction prefetched into `preview_store`.
-pub(super) const PREVIEW_PREFETCH_PAGES: usize = 4;
+pub(super) const PREVIEW_PREFETCH_PAGES: usize = 6;
 
 const MIB: usize = 1024 * 1024;
 
@@ -64,12 +64,12 @@ impl ThumbSource<TileKey> for TileSource<'_> {
 pub(super) struct PageDrawMeta {
     /// Unsnapped physical pixel size `(w, h)` of the page at the current zoom (pan-invariant).
     pub(super) pixel_size: (u32, u32),
-    /// Fast 384 px preview state from `preview_store` for smooth GPU upscaling while sharp loads.
+    /// Fast 1280 px preview state from `preview_store` for smooth GPU upscaling while sharp loads.
     pub(super) preview: TextureState,
 }
 
 /// The page view's three picture stores: sharp whole pages (capped at `BASE_MAX_SIDE`), fixed
-/// `512×512` high-zoom tiles, and fast 384 px progressive LOD previews.
+/// `512×512` high-zoom tiles, and fast 1280 px progressive LOD previews.
 pub(super) struct PageStores {
     pub(super) pages: Thumbnails<usize>,
     pub(super) tiles: Thumbnails<TileKey>,
@@ -79,7 +79,7 @@ pub(super) struct PageStores {
 fn pages_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(BASE_MAX_SIDE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(24 * MIB, 12).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(64 * MIB, 16).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages();
     ThumbnailOptions::new().max_side(max_side).store(store)
@@ -88,7 +88,7 @@ fn pages_options(ctx: &Context) -> ThumbnailOptions {
 fn tiles_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(TILE_SIZE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(16 * MIB, 48).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(32 * MIB, 64).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages().budget(TextureBudget::new(48 * MIB, 64));
     ThumbnailOptions::new().max_side(max_side).store(store)
@@ -97,7 +97,7 @@ fn tiles_options(ctx: &Context) -> ThumbnailOptions {
 fn previews_options(ctx: &Context) -> ThumbnailOptions {
     let max_side = texture_side(ctx).min(PREVIEW_MAX_SIDE);
     #[cfg(not(target_arch = "wasm32"))]
-    let store = TextureStoreOptions::pages().budget(TextureBudget::new(8 * MIB, 24).uploads(24, 32 * MIB));
+    let store = TextureStoreOptions::pages().budget(TextureBudget::new(32 * MIB, 32).uploads(24, 32 * MIB));
     #[cfg(target_arch = "wasm32")]
     let store = TextureStoreOptions::pages().budget(TextureBudget::new(16 * MIB, 128));
     ThumbnailOptions::new().max_side(max_side).store(store)
@@ -112,7 +112,7 @@ pub(super) fn page_stores(ctx: &Context, owner: Id) -> PageStores {
     }
 }
 
-/// Builds a 384 px progressive preview request for a screen with scale `ppp`.
+/// Builds a 1280 px progressive preview request for a screen with scale `ppp`.
 pub(super) fn preview_request(ppp: f32) -> ThumbRequest {
     let safe_ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
     ThumbRequest::for_cell(PREVIEW_MAX_SIDE as f32 / safe_ppp, safe_ppp).preview(true)
@@ -294,7 +294,7 @@ impl<'a> PagePictures<'a> {
         let paint = ThumbPaint::default().paper(self.paper).states(StateLook::Captioned);
         // Painting precedence:
         // 1. Sharp page (or its cached stand-in while a higher resolution renders),
-        // 2. Cached 384 px preview GPU-upscaled smoothly (zero blank "Rendering..." flash),
+        // 2. Cached 1280 px preview GPU-upscaled smoothly (zero blank "Rendering..." flash),
         // 3. Crisp paper placeholder (or failure/loading caption when nothing is cached yet).
         if placed.picture.shown().is_none()
             && !matches!(placed.picture, TextureState::Failed { .. } | TextureState::Empty)

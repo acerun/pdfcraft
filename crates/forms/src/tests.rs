@@ -8500,6 +8500,7 @@ fn page_scripts_are_the_pages_own_then_each_annotations_in_order() {
     let got: Vec<(Option<&str>, &str)> = close.iter().map(|s| (s.field.as_deref(), s.script.trim())).collect();
     assert_eq!(got, [(None, "close()"), (Some("anim"), "stop();")], "a URI action is not a script");
     assert!(page_scripts(&doc, 1, PageEvent::Open).is_empty(), "no such page");
+    assert_eq!(page_scripts_at(&doc, ObjRef::new(3, 0), PageEvent::Open), page_scripts(&doc, 0, PageEvent::Open), "the page found by its object");
 }
 
 #[test]

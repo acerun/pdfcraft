@@ -324,11 +324,15 @@ impl Session {
         let before = doc.live.page.replace(page);
         let Some(cos) = doc.editor.as_ref().map(|e| e.cos.clone()) else { return run };
         use pdfcraft_forms::PageEvent;
+        // This runs on every page scrolled past, so the page is looked up by `/Count` rather than by
+        // walking the page tree, which reads every page object of the document.
+        let on_page =
+            |p: usize, event| pdfcraft_annot::page_ref(&cos, p).map_or_else(|_| Vec::new(), |r| pdfcraft_forms::page_scripts_at(&cos, r, event));
         let mut scripts: Vec<(&str, pdfcraft_forms::PageScript)> = Vec::new();
         if let Some(p) = before {
-            scripts.extend(pdfcraft_forms::page_scripts(&cos, p, PageEvent::Close).into_iter().map(|s| ("Close", s)));
+            scripts.extend(on_page(p, PageEvent::Close).into_iter().map(|s| ("Close", s)));
         }
-        scripts.extend(pdfcraft_forms::page_scripts(&cos, page, PageEvent::Open).into_iter().map(|s| ("Open", s)));
+        scripts.extend(on_page(page, PageEvent::Open).into_iter().map(|s| ("Open", s)));
         for (name, s) in scripts {
             let event = pdfcraft_js::Event { kind: "Page".into(), target: s.field, ..pdfcraft_js::Event::doc(name) };
             self.live_step(id, &s.script, event, None, &mut run);

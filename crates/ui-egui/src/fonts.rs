@@ -26,12 +26,19 @@ fn current_platform() -> FontPolicyPlatform {
     if cfg!(target_os = "windows") { FontPolicyPlatform::Windows } else { FontPolicyPlatform::Other }
 }
 
-/// The tweak of the app's own face `name`: on Windows JetBrains Mono renders without symmetric
-/// smoothing, which keeps its vertical stems sharp at low pixel densities.
+/// The tweak of the app's own face `name`. On Windows:
+///
+/// - Inter is drawn unhinted. Hinting rounds letter heights up to whole pixels and leaves their widths alone, so at
+///   100 % scaling a 13 pt capital is 11 px tall instead of 9.5 and the interface looks narrow and stretched.
+/// - JetBrains Mono renders without symmetric smoothing, which keeps its vertical stems sharp at low pixel densities.
 fn primary_tweak(platform: FontPolicyPlatform, name: &str) -> FontTweak {
     let mut tweak = FontTweak::default();
-    if platform == FontPolicyPlatform::Windows && name == "JetBrainsMono" {
-        tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() });
+    if platform == FontPolicyPlatform::Windows {
+        if name == "JetBrainsMono" {
+            tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() });
+        } else {
+            tweak.hinting = Some(false);
+        }
     }
     tweak
 }
@@ -147,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_hinting_changes_only_the_jetbrains_symmetric_rendering_field() {
+    fn windows_draws_inter_unhinted_and_jetbrains_mono_without_symmetric_rendering() {
         for name in ["Inter", "Inter-Medium", "Inter-SemiBold", "JetBrainsMono"] {
             assert_eq!(primary_tweak(FontPolicyPlatform::Other, name), FontTweak::default(), "non-Windows {name}");
             let windows = primary_tweak(FontPolicyPlatform::Windows, name);
@@ -160,8 +167,28 @@ mod tests {
                     }
                 );
             } else {
-                assert_eq!(windows, FontTweak::default(), "Windows {name}");
+                assert_eq!(windows, FontTweak { hinting: Some(false), ..FontTweak::default() }, "Windows {name}");
             }
+        }
+    }
+
+    #[test]
+    fn windows_interface_letters_keep_their_height_at_100_percent_scaling() {
+        // The height in pixels, and the place, of each letter's image.
+        let letters = |platform, name: &str, bytes: &'static [u8]| {
+            let mut defs = FontDefinitions::empty();
+            defs.font_data.insert(name.to_owned(), Arc::new(own_face(platform, name, bytes)));
+            defs.families.insert(FontFamily::Proportional, vec![name.to_owned()]);
+            let mut fonts = Fonts::new(TextOptions::default(), defs);
+            let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap("HEX".to_owned(), FontId::proportional(13.0), Color32::WHITE);
+            let glyphs: Vec<_> = galley.rows.iter().flat_map(|row| row.glyphs.iter()).collect();
+            (glyphs.iter().map(|g| g.uv_rect.size.y).collect::<Vec<_>>(), glyphs.iter().map(|g| (g.pos.x, g.pos.y)).collect::<Vec<_>>())
+        };
+        for (name, bytes) in [("Inter", pdfcraft_fonts::INTER_REGULAR), ("Inter-Medium", INTER_MEDIUM), ("Inter-SemiBold", INTER_SEMIBOLD)] {
+            let (hinted, hinted_at) = letters(FontPolicyPlatform::Other, name, bytes);
+            let (windows, windows_at) = letters(FontPolicyPlatform::Windows, name, bytes);
+            assert!(windows.iter().zip(&hinted).all(|(w, h)| w < h), "{name}: {windows:?} px, hinted {hinted:?} px");
+            assert_eq!(windows_at, hinted_at, "{name}: the layout stays");
         }
     }
 

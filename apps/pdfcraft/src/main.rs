@@ -1003,6 +1003,10 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
     setup.device_descriptor = std::sync::Arc::new(move |adapter| {
         let mut descriptor = device_descriptor(adapter);
         descriptor.required_limits = surface_texture_limits(descriptor.required_limits, &adapter.limits());
+        // wgpu's default hint reserves a 128 MiB texture heap and a 64 MiB upload heap up front. A
+        // viewer's few page textures never fill them, and an integrated GPU takes both from RAM.
+        // (On Iris Xe wgpu allocates each resource by itself, so there the hint changes nothing.)
+        descriptor.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
         descriptor
     });
     let power_chosen = std::env::var_os("WGPU_POWER_PREF").is_some();

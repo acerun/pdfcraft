@@ -13,10 +13,10 @@ const ZOOM_SETTLE_SECS: f64 = 0.120;
 const RESIZE_SETTLE_SECS: f64 = 0.100;
 
 /// Cooldown window after fast scrolling or a scrollbar drag ends before submitting sharp renders (seconds).
-const SCROLL_SETTLE_SECS: f64 = 0.045;
+const SCROLL_SETTLE_SECS: f64 = 0.025;
 
 /// Vertical scroll velocity EMA threshold, in viewports per second, above which sharp/tile renders pause.
-const FAST_SCROLL_VIEWPORTS_PER_SEC: f64 = 12.0;
+const FAST_SCROLL_VIEWPORTS_PER_SEC: f64 = 24.0;
 
 /// Minimum time window (seconds) used to turn a single scroll delta into an instantaneous velocity,
 /// preventing discrete mouse-wheel ticks from spiking the EMA and triggering blurry preview hold.
@@ -26,7 +26,7 @@ const SCROLL_VEL_MIN_DT: f64 = 0.050;
 const SCROLL_VEL_EMA_ALPHA: f64 = 0.35;
 
 /// Exponential decay time constant (seconds) for scroll velocity while stationary.
-const SCROLL_VEL_DECAY_SECS: f64 = 0.030;
+const SCROLL_VEL_DECAY_SECS: f64 = 0.022;
 
 /// Frame gap (seconds) above which stale scroll velocity resets before sampling a new move.
 const SCROLL_VEL_RESET_DT: f64 = 0.25;
@@ -63,7 +63,7 @@ pub(super) struct MotionDecision {
 impl MotionDecision {
     /// Whether sharp whole-page rendering for a visible page should be held this pass.
     ///
-    /// Fast scrolling and active pointer zooms hold every page (relying on the fast 384 px
+    /// Fast scrolling and active pointer zooms hold every page (relying on the fast 1280 px
     /// preview tier). Zoom/resize settle debounces hold pages that already have a settled sharp
     /// texture so they GPU-scale smoothly without holding back first-frame/unseen renders.
     pub(super) fn hold_sharp_page(&self, pointer_zoom: bool, has_settled: bool) -> bool {

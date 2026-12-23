@@ -115,6 +115,20 @@ fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the
     assert_eq!(s.next_timer(id), None);
 }
 
+/// The page is found by `/Count`; a page tree whose count is wrong is walked instead, so its
+/// page actions still run.
+#[test]
+fn page_actions_run_in_a_page_tree_with_a_wrong_count() {
+    let pdf = animation_pdf();
+    let count = pdf.windows(8).position(|w| w == b"/Count 2").expect("the page tree's count");
+    let mut wrong = pdf;
+    wrong[count + 7] = b'0';
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(wrong), None).unwrap();
+    s.show_page(id, 0, 1000.0);
+    assert_eq!(s.next_timer(id), Some(1100.0));
+}
+
 #[test]
 fn a_button_that_shows_a_frame_changes_the_document_and_the_views_frame_gives_way() {
     let mut s = Session::new();

@@ -2,6 +2,7 @@
 //! first time a visible character of that script has no glyph, instead of every candidate face
 //! being installed up front. It covers CJK and every other script the same way.
 
+mod bytes;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 
@@ -16,6 +17,7 @@ use egui::{Context, FontData, Shape};
 use skrifa::MetadataProvider as _;
 use skrifa::raw::{FileRef, TableProvider as _};
 
+use self::bytes::FontBytes;
 use super::faces::{baseline_fallback, set_weight};
 use super::script::{EMOJI, MATH, SYMBOLS, script_of};
 use super::stack::is_cjk;
@@ -113,8 +115,8 @@ const MAX_FONT_BYTES: u64 = 128 << 20;
 /// is read once; a script whose candidates are exhausted is not tried again until the fonts are
 /// reinstalled.
 ///
-/// The loader retains no font bytes: a file is read once, checked, and handed to egui as owned data, one
-/// face per file. Memory is bounded by `MAX_FONT_BYTES` per file and [`MAX_SCRIPT_READS`] files per script,
+/// The loader retains no font bytes: a file is opened once, checked, and handed to egui (mapped read-only on
+/// Windows, owned data elsewhere), one face per file. Memory is bounded by `MAX_FONT_BYTES` per file and [`MAX_SCRIPT_READS`] files per script,
 /// so there is no blob budget to enforce. In a collection the face is chosen by character-map coverage, then by
 /// the Han region's family, and a face whose tables are malformed is skipped.
 pub struct OnDemandFonts {
@@ -253,8 +255,8 @@ impl OnDemandFonts {
             }
             let name = format!("on-demand-{}", self.registered.len());
             log::info!("UI font fallback: registered {} (face {index}) for {script} as {name}", path.display());
-            self.registered.push((name.clone(), path, index));
-            let mut data = FontData::from_owned(bytes);
+            self.registered.push((name.clone(), path.clone(), index));
+            let mut data = bytes.into_font_data(path);
             data.index = index;
             return Some((name, data));
         }
@@ -341,12 +343,12 @@ fn face_script(c: char) -> Option<&'static str> {
 }
 
 /// A font file's bytes, or `None` for a missing, empty, oversized or unreadable file.
-fn read_font(path: &Path) -> Option<Vec<u8>> {
+fn read_font(path: &Path) -> Option<FontBytes> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
         return None;
     }
-    std::fs::read(path).ok()
+    FontBytes::open(path, meta.len())
 }
 
 /// Whether the text engine can parse the file: it is a font or a collection with a face.

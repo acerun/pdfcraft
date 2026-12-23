@@ -126,6 +126,23 @@ fn a_candidate_is_read_once_per_install() {
     assert_eq!(files.checks(), 4, "one more read of each readable candidate per install");
 }
 
+/// A large font is mapped on Windows instead of read; it draws the same, and again after a reinstall.
+#[trial]
+fn a_large_font_draws_again_after_a_reinstall() {
+    let mut large = ARABIC.to_vec();
+    large.resize(2 << 20, 0);
+    let path = write("arabic-large.ttf", &large);
+    let files = Files::new(vec![("Arab", vec![path.clone()])]);
+    let mut frames = Frames::new();
+    for _ in 0..2 {
+        install(&frames, &files);
+        show(&mut frames, "ع");
+        assert!(draws(&frames, 'ع'));
+        assert_eq!(registered(&frames), [(path.clone(), 0)]);
+    }
+    assert_eq!(files.checks(), 2, "one read per install");
+}
+
 /// A collection of `faces`, with each face's table directory rewritten for offsets from the start of the collection.
 fn collection(faces: &[&[u8]]) -> Vec<u8> {
     let tables = |font: &[u8]| u16::from_be_bytes([font[4], font[5]]) as usize;
