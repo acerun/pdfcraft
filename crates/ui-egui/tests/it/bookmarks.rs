@@ -548,3 +548,84 @@ fn cutting_a_subtree_too_deep_to_copy_keeps_it() {
     assert!(toast.contains("so nothing was cut"), "{toast}");
     assert!(h.state().bookmark_clipboard.is_some(), "the copy is still on the bookmark clipboard");
 }
+
+#[test]
+fn double_clicking_bookmark_title_toggles_children() {
+    const NESTED: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R >> endobj
+10 0 obj << /Type /Outlines /First 11 0 R /Last 13 0 R /Count 6 >> endobj
+11 0 obj << /Title (Part I) /Parent 10 0 R /Next 12 0 R /First 21 0 R /Last 21 0 R /Count -2 /Dest [3 0 R /Fit] >> endobj
+12 0 obj << /Title (Part II) /Parent 10 0 R /Prev 11 0 R /Next 13 0 R /First 23 0 R /Last 23 0 R /Count 1 /Dest [4 0 R /Fit] >> endobj
+13 0 obj << /Title (Appendix) /Parent 10 0 R /Prev 12 0 R /Dest [4 0 R /Fit] >> endobj
+21 0 obj << /Title (Chapter 1) /Parent 11 0 R /First 22 0 R /Last 22 0 R /Count -1 /Dest [3 0 R /Fit] >> endobj
+22 0 obj << /Title (Section 1.1) /Parent 21 0 R /Dest [4 0 R /Fit] >> endobj
+23 0 obj << /Title (Chapter 2) /Parent 12 0 R /Dest [4 0 R /Fit] >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+    let mut h = harness();
+    let ctx_h = h.ctx.clone();
+    h.state_mut().open_bytes(&ctx_h, "nested.pdf", None, NESTED.to_vec()).unwrap();
+    h.run_steps(4);
+
+    let shown = |h: &Harness<'static, PdfCraftApp>, t: &str| h.query_by_label(t).is_some();
+    let double_click_title = |h: &mut Harness<'static, PdfCraftApp>, title: &str| {
+        let at = h.get_by_label(title).rect().center();
+        crate::support::input::double_click(h, at);
+        h.run_steps(2);
+    };
+
+    assert!(shown(&h, "Part I") && shown(&h, "Part II") && shown(&h, "Chapter 2") && shown(&h, "Appendix"));
+    assert!(!shown(&h, "Chapter 1") && !shown(&h, "Section 1.1"));
+
+    // Double-clicking a collapsed parent title expands its immediate children.
+    double_click_title(&mut h, "Part I");
+    assert!(shown(&h, "Chapter 1"), "double-click expands closed parent");
+    assert!(!shown(&h, "Section 1.1"), "nested closed child stays collapsed");
+
+    // Double-clicking a nested parent expands its children too.
+    double_click_title(&mut h, "Chapter 1");
+    assert!(shown(&h, "Section 1.1"), "double-click expands nested parent");
+
+    // Double-clicking an expanded parent title collapses it again.
+    double_click_title(&mut h, "Part I");
+    assert!(!shown(&h, "Chapter 1") && !shown(&h, "Section 1.1"), "double-click collapses open parent");
+
+    // Double-clicking an initially open parent collapses it and navigates to its page on the first click.
+    double_click_title(&mut h, "Part II");
+    assert!(!shown(&h, "Chapter 2"), "double-click collapses initially open parent");
+    let active = h.state().active.unwrap();
+    assert_eq!(h.state().views[active].current(), 1, "first click still navigated to Part II's page");
+
+    // Double-clicking again expands it back.
+    double_click_title(&mut h, "Part II");
+    assert!(shown(&h, "Chapter 2"), "second double-click re-expands parent");
+
+    // With Follow current page enabled, double-clicking to collapse stays collapsed.
+    h.state_mut().bookmarks_follow = true;
+    h.run_steps(3);
+    assert!(shown(&h, "Chapter 2"));
+    double_click_title(&mut h, "Part II");
+    h.run_steps(3);
+    assert!(!shown(&h, "Chapter 2"), "follow mode does not immediately re-expand after double-click collapse");
+
+    // Double-clicking a leaf bookmark keeps it visible and does not panic or alter groups.
+    double_click_title(&mut h, "Appendix");
+    assert!(shown(&h, "Appendix"));
+    assert!(!shown(&h, "Chapter 2"));
+
+    // Double-clicking during search leaves the stored open state untouched once cleared.
+    h.state_mut().bookmarks_follow = false;
+    h.get_by_label("Search").click();
+    h.run_steps(1);
+    h.get_by_label("Search").type_text("Chapter 2");
+    h.run_steps(3);
+    assert!(shown(&h, "Part II") && shown(&h, "Chapter 2"));
+    double_click_title(&mut h, "Part II");
+    h.get_by_label("Clear").click();
+    h.run_steps(3);
+    assert!(!shown(&h, "Chapter 2"), "double-click during search does not alter stored open state");
+}

@@ -741,6 +741,7 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
 
     let menu_id = list_id.with("target");
     let mut target: Option<Arc<[usize]>> = ui.data(|d| d.get_temp::<Option<Arc<[usize]>>>(menu_id)).flatten();
+    let activation_clicks = out.activation_clicks;
     for event in out.events {
         match event {
             CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => {
@@ -751,7 +752,14 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
             }
             CollectionEvent::Activate(path) => {
                 view.bookmarks_selected = Some(Arc::clone(&path));
-                if let Some(item) = item_at(outline, &path) {
+                let double_click = activation_clicks > 0 && activation_clicks.is_multiple_of(2);
+                if double_click && !searching && rows.row(&path).is_some_and(|r| r.has_children) {
+                    let key = path.to_vec();
+                    let open = !view.bookmarks_open.is_open(&key);
+                    view.bookmarks_open.set(&key, open);
+                    view.bookmarks_open_gen = view.bookmarks_open_gen.wrapping_add(1);
+                    ui.ctx().request_repaint();
+                } else if let Some(item) = item_at(outline, &path) {
                     let page = rows.row(&path).and_then(|r| r.page).or(item.page);
                     result.nav = match (page, &item.action) {
                         (Some(p), _) => Some(Nav::Dest(p, item.view)),

@@ -2,7 +2,6 @@
 
 A customized desktop fork of [PdfCraft](https://github.com/storytold/pdfcraft) by the ArtCraft team, focused on fast technical-document reading, annotation review, and SMB Shared Review (compatible with Acrobat shared-review workflows).
 
-- **Repository:** [github.com/acerun/pdfcraft](https://github.com/acerun/pdfcraft)
 - **Upstream:** [github.com/storytold/pdfcraft](https://github.com/storytold/pdfcraft) (see [README.upstream.md](README.upstream.md) for the full upstream showcase and documentation)
 - **Version scheme:** `<upstream>-review.<n>` (current: `0.23.1-review.1`)
 - **License:** `MIT OR Apache-2.0` (code). Note: ArtCraft brand marks in `docs/brand/` are trademarks of the ArtCraft Team under `docs/brand/LICENSE-brand.txt` and are omitted from this fork's UI and README.
