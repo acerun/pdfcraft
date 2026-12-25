@@ -42,6 +42,12 @@ Upstream Craft organization rules are archived in [AGENTS.upstream.md](AGENTS.up
   - **Do NOT set `panic = "abort"`**: `crates/engine/src/doc_state.rs` and `crates/ui-egui/src/frame_guard.rs` rely on `catch_unwind`.
   - **Do NOT use `lto = "fat"`** on 16 GB hosts: fat LTO allocates >12 GB private RAM and thrashes the pagefile.
   - **Do NOT pack with UPX**: triggers corporate AV false positives and slows cold start.
+- **Portable zip & GitLab Release publishing**:
+  - Package `target/x86_64-pc-windows-msvc/dist/pdfcraft-<ver>-windows-x86_64.zip` containing `pdfcraft.exe`, `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, and `README.md`.
+  - After pushing the annotated tag `v<ver>`, publish the zip to the configured GitLab remote via the global `gitlab` skill (`gl_cli.py publish-release`), which auto-detects the GitLab push URL from `git remote -v`, streams the zip to Generic Package Registry (`pdfcraft @ <ver>`), attaches a browser-session download link (`/-/package_files/<id>/download`) with `direct_asset_path` (`/-/releases/v<ver>/downloads/<filename>`), pulls notes from the annotated tag, and appends SHA-256 checksums. Always run `--dry-run` and confirm before publishing (Rule 5); keep the personal PAT in `~/.config/gitlab/.env`, never in the repo:
+    ```powershell
+    python "<gitlab-skill>/scripts/gl_cli.py" publish-release --tag v<ver> --file "target/x86_64-pc-windows-msvc/dist/pdfcraft-<ver>-windows-x86_64.zip" --replace-package --dry-run
+    ```
 
 ## Checks
 
