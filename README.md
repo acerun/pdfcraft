@@ -3,7 +3,7 @@
 A customized desktop fork of [PdfCraft](https://github.com/storytold/pdfcraft) by the ArtCraft team, focused on fast technical-document reading, annotation review, and SMB Shared Review (compatible with Acrobat shared-review workflows).
 
 - **Upstream:** [github.com/storytold/pdfcraft](https://github.com/storytold/pdfcraft) (see [README.upstream.md](README.upstream.md) for the full upstream showcase and documentation)
-- **Version scheme:** `<upstream>-review.<n>` (current: `0.23.1-review.1`)
+- **Version scheme:** `<upstream>-review.<n>` (current: `0.23.1-review.4`)
 - **License:** `MIT OR Apache-2.0` (code). Note: ArtCraft brand marks in `docs/brand/` are trademarks of the ArtCraft Team under `docs/brand/LICENSE-brand.txt` and are omitted from this fork's UI and README.
 
 ---
@@ -28,6 +28,7 @@ A customized desktop fork of [PdfCraft](https://github.com/storytold/pdfcraft) b
 - **Watermark visibility toggle**: `view.watermarks` button in the mode bar (hidden by default) suppressing watermark annotations, marked content, OCGs, Form XObjects, and untagged diagonal translucent/light-tinted text across rendering, text copy-paste, and search.
 - **Visual comment filter**: chip-and-swatch filter popover with Euclidean RGB (`<= 16`) color swatch clustering and suppressed redundant floating speech-bubble icons.
 - **Navigation & Search polish**: virtualized wheel scrolling in the Search sidebar, `Enter`/`Shift+Enter` and Prev/Next match stepping, `Ctrl+Shift+F` selection prefill, zoom-preserving horizontal centering on search/bookmark/link jumps, and Mouse Back/Forward (`Extra1`/`Extra2`) + `Alt+Left`/`Alt+Right` history navigation.
+- **Distinct active document tab**: recessed `SurfaceKind::Background` title bar and split-pane tab strip with an elevated, accent-framed active tab, 3pt top accent bar (bottom group-coloured bar inside tab groups), and accent-tinted document icon in both light and dark themes.
 - **Clean local desktop defaults**: official update checks and upstream community welcome chrome disabled; **Help ▸ About** displays the fork version, plain-text upstream attribution, and a brief fork summary.
 
 ---

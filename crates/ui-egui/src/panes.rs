@@ -19,7 +19,10 @@ use std::collections::{HashMap, HashSet};
 
 use craft::quit::CloseScope;
 use craft::ui::canvas::{PanePress, SplitAt, SplitLayout, SplitViews, TabDropTarget};
-use craft::ui::contract::Bind; // PLAN: assumed path of `Bind` through the facade
+use craft::ui::contract::{Bind, ShowContainer as _}; // PLAN: assumed path of `Bind` through the facade
+use craft::ui::layout_components::Stack;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::{SurfaceKind, rgba_color};
 use pdfcraft_engine::DocId;
 
 use crate::PdfCraftApp;
@@ -479,7 +482,10 @@ pub(crate) fn page_area(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         .show_panes(ui, |ui, _, pane| {
             let place = if pane.index == 0 { Place::Main } else { Place::Second };
             if place == Place::Second {
-                strip(app, ui, place);
+                let shown = Stack::new().fill_width().surface(SurfaceKind::Background).show(ui, |ui, _| strip(app, ui, place));
+                let divider = rgba_color(Env::of(ui).tokens.color.line.divider);
+                let rect = shown.output.rect;
+                ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, divider));
             }
             let room = ui.available_rect_before_wrap();
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(room).id_salt("body"));

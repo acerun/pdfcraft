@@ -18,7 +18,10 @@ use craft::ui::contract::{
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::env::Env;
 use craft::ui::runtime::windows::{self, WindowAction, WindowHost};
+use craft::ui::style::{DataColor, rgba_color};
 use craft::ui::tabs::{Tab, TabStrip, TabStripOutput};
 use craft::window::policy::Frame;
 
@@ -55,10 +58,20 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
     } else {
         app.pane_front(place).and_then(|i| app.views.get(i)).map(|v| StripTab::View(v.pane.key))
     };
+    let focused_pane = is_focused_pane(app, place);
+    let (accent, panel_fill, text_normal) = {
+        let colors = &Env::of(ui).tokens.color;
+        (rgba_color(colors.accent.solid), rgba_color(colors.surface.panel), rgba_color(colors.text.normal))
+    };
+    let active_icon_color = selected
+        .as_ref()
+        .and_then(|sel| active_tab_group_color(app, sel))
+        .map_or(accent, |group_color| readable_icon_color(group_color, panel_fill, text_normal));
     let strip_label = if place == Place::Main { tl!("Documents") } else { tl!("Split view documents") }.to_string();
     let source = keyed(&entries, |entry: &StripEntry| entry.key.clone()).with_text(|entry: &StripEntry| Cow::Borrowed(entry.label.as_str()));
     let item_count = entries.len();
     let entries_ref = &entries;
+    let selected_ref = &selected;
     let wheel_viewport = ui.scope_id().with(("document tab wheel viewport", place));
     let make_strip = || {
         let mut strip = TabStrip::new(strip_label.clone())
@@ -89,7 +102,11 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
                 tab = tab.modified();
             }
             if let Some(icon) = &item.icon {
-                tab = tab.icon(icon.clone());
+                let mut spec = IconSpec::svg(icon.clone());
+                if focused_pane && selected_ref.as_ref() == Some(&item.key) {
+                    spec = spec.data_color(DataColor::new(active_icon_color));
+                }
+                tab = tab.icon(spec);
             }
             if let Some(tooltip) = &item.tooltip {
                 tab = tab.tooltip(tooltip.clone());
@@ -100,6 +117,7 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
 
     let shown = show_strip_row(ui, place, entries.len(), make_strip, show_strip);
     let Ok(output) = shown else { return };
+    paint_active_tab_chrome(app, ui, place, selected.as_ref(), &output.tab_rects);
     let group_rects = paint_group_overlays(app, ui, &output.tab_rects);
     let response = output.response.response.clone();
     handle_strip_output(app, ui, place, &entries, output);
@@ -274,6 +292,114 @@ fn window_drag_gap(ui: &mut egui::Ui, strip: egui::Rect, occupied: egui::Rect) {
         } else if handle.drag_started_by(egui::PointerButton::Primary) {
             host.act(viewport, WindowAction::StartMove);
         }
+    }
+}
+
+fn is_focused_pane(app: &PdfCraftApp, place: Place) -> bool {
+    match place {
+        Place::Main => app.combine_showing() || app.active.and_then(|i| app.views.get(i)).is_some_and(|v| v.pane.place == Place::Main),
+        Place::Second => !app.combine_showing() && app.active.and_then(|i| app.views.get(i)).is_some_and(|v| v.pane.place == Place::Second),
+    }
+}
+
+fn active_tab_group_color(app: &PdfCraftApp, tab: &StripTab) -> Option<egui::Color32> {
+    let StripTab::View(key) = *tab else { return None };
+    let gid = app.tab_with_key(key).and_then(|i| app.views.get(i)).and_then(|v| v.group)?;
+    app.group(gid).map(|g| g.color.color32())
+}
+
+fn readable_icon_color(color: egui::Color32, background: egui::Color32, fallback: egui::Color32) -> egui::Color32 {
+    let lum = |c: egui::Color32| {
+        let lin = |v: u8| {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let contrast = |a: egui::Color32, b: egui::Color32| {
+        let (x, y) = (lum(a) + 0.05, lum(b) + 0.05);
+        x.max(y) / x.min(y)
+    };
+    (0..=4).map(|step| color.lerp_to_gamma(fallback, step as f32 / 4.0)).find(|&c| contrast(c, background) >= 3.0).unwrap_or(fallback)
+}
+
+/// Elevates the active document tab above inactive tabs with a connected skirt, subtle accent wash,
+/// 3-sided frame, and crisp accent indicator bar (top for ungrouped tabs, bottom for grouped tabs
+/// whose top edge carries the group colour strip).
+fn paint_active_tab_chrome(app: &PdfCraftApp, ui: &egui::Ui, place: Place, selected: Option<&StripTab>, tab_rects: &[(StripTab, egui::Rect)]) {
+    let Some(selected) = selected else { return };
+    let Some((_, rect)) = tab_rects.iter().find(|(key, _)| key == selected) else { return };
+    let rect = *rect;
+    if !rect.is_positive() {
+        return;
+    }
+    let env = Env::of(ui);
+    let colors = &env.tokens.color;
+    let panel_fill = rgba_color(colors.surface.panel);
+    let accent = rgba_color(colors.accent.solid);
+    let border = rgba_color(colors.line.border);
+    let radius = env.tokens.shape.radius.control.round().clamp(0.0, 255.0) as u8;
+    let group_color = active_tab_group_color(app, selected);
+    let top_radius = if group_color.is_some() { egui::CornerRadius::ZERO } else { egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 } };
+    let dark = panel_fill.r() < 128;
+    let focused = is_focused_pane(app, place);
+    let indicator = group_color.unwrap_or(accent);
+
+    // Extend the active tab's panel surface cleanly down to the title bar's bottom edge so its
+    // square bottom corners connect to the toolbar below instead of floating above a strip gap.
+    let clip_bottom = ui.clip_rect().bottom();
+    let bottom =
+        if place == Place::Main && clip_bottom > rect.bottom() && (clip_bottom - rect.bottom()) <= 8.0 { clip_bottom } else { rect.bottom() };
+    let full_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), bottom));
+    let painter = ui.painter();
+
+    if bottom > rect.bottom() {
+        let skirt = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), bottom));
+        painter.rect_filled(skirt, egui::CornerRadius::ZERO, panel_fill);
+    }
+
+    if group_color.is_some() && radius > 0 {
+        // Fill the tiny top corner cutouts behind the straight group bar so the grouped active tab
+        // meets its group rail squarely with no background notches.
+        let r = f32::from(radius);
+        let corner_h = r.min(full_rect.height());
+        let corner_w = r.min(full_rect.width() * 0.5);
+        let left_cap = egui::Rect::from_min_size(full_rect.min, egui::vec2(corner_w, corner_h));
+        let right_cap = egui::Rect::from_min_size(egui::pos2(full_rect.right() - corner_w, full_rect.top()), egui::vec2(corner_w, corner_h));
+        painter.rect_filled(left_cap, egui::CornerRadius::ZERO, panel_fill);
+        painter.rect_filled(right_cap, egui::CornerRadius::ZERO, panel_fill);
+    }
+
+    if focused {
+        let wash_alpha = if dark { 28 } else { 15 };
+        let wash = egui::Color32::from_rgba_unmultiplied(indicator.r(), indicator.g(), indicator.b(), wash_alpha);
+        painter.rect_filled(full_rect, top_radius, wash);
+    }
+
+    // 3-sided frame (left, top, right) with open bottom matching the rounded top corners.
+    let border_color = if focused { border.lerp_to_gamma(indicator, 0.40) } else { border };
+    let border_rect = egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.right(), full_rect.bottom() + 2.0));
+    painter.with_clip_rect(ui.clip_rect().intersect(full_rect)).rect_stroke(
+        border_rect,
+        top_radius,
+        egui::Stroke::new(1.0, border_color),
+        egui::StrokeKind::Inside,
+    );
+
+    let bar_color = if focused { indicator } else { border.lerp_to_gamma(indicator, 0.35) };
+    if group_color.is_some() {
+        // Grouped tabs keep their continuous top colour strip; mark the active tab along the bottom edge,
+        // sitting cleanly above the title bar's 1px bottom divider rule.
+        let bar_bottom = if place == Place::Main && bottom > rect.bottom() { (bottom - 1.0).max(rect.bottom()) } else { full_rect.bottom() };
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(full_rect.left(), (bar_bottom - 2.5).max(full_rect.top())),
+            egui::pos2(full_rect.right(), bar_bottom),
+        );
+        painter.rect_filled(bar, egui::CornerRadius::ZERO, bar_color);
+    } else {
+        // Clip a rounded-top rect to the top 3pt cap so the accent bar follows the tab's top corners exactly.
+        let cap_clip = egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.right(), (full_rect.top() + 3.0).min(full_rect.bottom())));
+        painter.with_clip_rect(ui.clip_rect().intersect(cap_clip)).rect_filled(full_rect, top_radius, bar_color);
     }
 }
 

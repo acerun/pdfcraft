@@ -185,6 +185,111 @@ fn open_stays_next_to_the_last_document_tab_in_each_reading_direction() {
     }
 }
 
+/// With multiple PDFs open, the active document tab stands out at a glance in both light and dark
+/// themes (distinct elevated surface + top accent bar), follows tab switches, and remains clearly
+/// marked inside a tab group without overwriting the group's top colour bar.
+#[test]
+fn active_document_tab_is_visually_distinct_from_inactive_tabs() {
+    use egui::accesskit::Role;
+
+    let names = ["YTM32B1HB0x_DS_v0.1_review.pdf", "SCH_YTM32B1HB0_EVB_Q.pdf", "YTM32B1HB0x_RM_v0.1_internal.pdf"];
+    let px = |img: &image::RgbaImage, p: egui::Pos2| -> [u8; 4] {
+        let x = (p.x.round() as u32).min(img.width().saturating_sub(1));
+        let y = (p.y.round() as u32).min(img.height().saturating_sub(1));
+        img.get_pixel(x, y).0
+    };
+    let channel_diff = |a: [u8; 4], b: [u8; 4]| -> u8 { a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])) };
+    let save_preview = |img: &image::RgbaImage, name: &str| {
+        if let Ok(dir) = std::env::var("PDFCRAFT_SAVE_TAB_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let crop_h = 180.min(img.height());
+            let cropped = image::imageops::crop_imm(img, 0, 0, img.width(), crop_h).to_image();
+            cropped.save(std::path::Path::new(&dir).join(name)).expect("save tab preview");
+        }
+    };
+
+    for theme in ["light", "dark"] {
+        let mut h = harness(move |app| {
+            for name in names {
+                app.open_bytes(&egui::Context::default(), name, None, FIXTURE.to_vec()).unwrap();
+            }
+        });
+        h.set_option("theme", theme).unwrap();
+        h.run_steps(6);
+
+        let first = h.get_by_role_and_label(Role::Tab, names[0]).rect();
+        let active = h.get_by_role_and_label(Role::Tab, names[2]).rect();
+        let pixels = h.render().unwrap();
+        save_preview(&pixels, &format!("tabs-{theme}.png"));
+
+        // Top accent bar is blue on the active tab and neutral on inactive tabs.
+        let active_top = px(&pixels, egui::pos2(active.center().x, active.top() + 1.0));
+        let inactive_top = px(&pixels, egui::pos2(first.center().x, first.top() + 1.0));
+        assert!(active_top[2] > active_top[0].saturating_add(40), "{theme}: active tab top bar should show blue accent, got {active_top:?}");
+        assert!(inactive_top[2].abs_diff(inactive_top[0]) <= 12, "{theme}: inactive tab top edge should stay neutral, got {inactive_top:?}");
+
+        // Elevated active tab background differs visibly from the recessed strip under inactive tabs.
+        let active_bg = px(&pixels, egui::pos2(active.left() + 5.0, active.bottom() - 3.0));
+        let inactive_bg = px(&pixels, egui::pos2(first.left() + 5.0, first.bottom() - 3.0));
+        assert!(
+            channel_diff(active_bg, inactive_bg) >= 12,
+            "{theme}: active tab bg {active_bg:?} must clearly differ from inactive tab bg {inactive_bg:?}"
+        );
+
+        // Clicking the first tab moves the accent bar and elevated surface to it.
+        h.get_by_role_and_label(Role::Tab, names[0]).click();
+        h.run_steps(5);
+        let switched = h.render().unwrap();
+        let first_top_after = px(&switched, egui::pos2(first.center().x, first.top() + 1.0));
+        let third_top_after = px(&switched, egui::pos2(active.center().x, active.top() + 1.0));
+        assert!(
+            first_top_after[2] > first_top_after[0].saturating_add(40),
+            "{theme}: newly selected first tab should get the accent bar, got {first_top_after:?}"
+        );
+        assert!(
+            third_top_after[2].abs_diff(third_top_after[0]) <= 12,
+            "{theme}: previously active tab should lose the accent bar, got {third_top_after:?}"
+        );
+
+        // Inside a tab group, the active tab keeps the group's top strip and marks itself cleanly along the bottom.
+        let gid = h.state_mut().create_tab_group("Spec".into(), pdfcraft_ui_egui::TabGroupColor::Green);
+        h.state_mut().add_tab_to_group(1, gid);
+        h.state_mut().add_tab_to_group(2, gid);
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::Tab, names[2]).click();
+        // Move the pointer off the tab so a hover tooltip does not cover its bottom edge.
+        h.hover_at(egui::pos2(10.0, 100.0));
+        h.run_steps(6);
+
+        let grouped_inactive = h.get_by_role_and_label(Role::Tab, names[1]).rect();
+        let grouped_active = h.get_by_role_and_label(Role::Tab, names[2]).rect();
+        let grouped_pixels = h.render().unwrap();
+        save_preview(&grouped_pixels, &format!("tabs-grouped-{theme}.png"));
+
+        let title_bar_bottom = h.get_by_role_and_label(Role::Group, "Title Bar").rect().bottom();
+        let bottom_y = if title_bar_bottom > grouped_active.bottom() && (title_bar_bottom - grouped_active.bottom()) <= 8.0 {
+            title_bar_bottom - 2.5
+        } else {
+            grouped_active.bottom() - 1.5
+        };
+        let grouped_active_top = px(&grouped_pixels, egui::pos2(grouped_active.center().x, grouped_active.top() + 1.0));
+        let grouped_active_bot = px(&grouped_pixels, egui::pos2(grouped_active.center().x, bottom_y));
+        let grouped_inactive_bot = px(&grouped_pixels, egui::pos2(grouped_inactive.center().x, bottom_y));
+        assert!(
+            grouped_active_top[1] > grouped_active_top[0].saturating_add(30),
+            "{theme}: grouped active tab keeps its green top group bar, got {grouped_active_top:?}"
+        );
+        assert!(
+            grouped_active_bot[1] > grouped_active_bot[0].saturating_add(30),
+            "{theme}: grouped active tab shows its green bottom active bar, got {grouped_active_bot:?}"
+        );
+        assert!(
+            grouped_inactive_bot[1].abs_diff(grouped_inactive_bot[0]) <= 12,
+            "{theme}: grouped inactive sibling should not have the bottom active bar, got {grouped_inactive_bot:?}"
+        );
+    }
+}
+
 /// Starting the app makes its Home and navigation rail icons available to the renderer.
 #[test]
 fn app_start_registers_its_icons() {

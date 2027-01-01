@@ -12,6 +12,7 @@ use craft::ui::runtime::env::WindowKey;
 use craft::ui::runtime::windows::{WindowHit, WindowHost};
 use craft::ui::runtime::{cursor, pointer};
 use craft::ui::shell::{AppShell, Slot, TitleBar};
+use craft::ui::style::SurfaceKind;
 
 use crate::panes::Place;
 use crate::{PdfCraftApp, side_panels};
@@ -126,6 +127,7 @@ fn title_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let embedded = app.embedded;
     let show_discord = !embedded && app.show_brand_welcome;
     let out = TitleBar::new()
+        .surface(SurfaceKind::Background)
         .trailing(|ui, _| {
             // One click to the community, from anywhere in the app (hidden in embedded mode, #2490).
             if show_discord {
